@@ -21,6 +21,13 @@ import { pushNotification } from '../services/notificationService';
 import { PremiumInitialAvatar } from './PremiumInitialAvatar';
 import { getUstadzTitle, formatSupervisorDisplayName } from '../services/ustadzTitle';
 import {
+  getHalaqahMembersForSupervisor,
+  readUserHalaqahOverrides,
+  readDeletedStudentIds,
+  readUnifiedHalaqahs,
+  normalizeHalaqahName
+} from '../services/halaqahUtils';
+import {
   DailyTask,
   ActiveUser,
   IbadahDirective,
@@ -68,61 +75,137 @@ export default function AdminScreen({
   const [selectedStudentDetail, setSelectedStudentDetail] = useState<any | null>(null);
   const [studentSearchQuery, setStudentSearchQuery] = useState('');
 
+  const [userHalaqahOverrides, setUserHalaqahOverrides] = useState<Record<string, string>>(() =>
+    readUserHalaqahOverrides()
+  );
+  const [deletedStudentIds, setDeletedStudentIds] = useState<string[]>(() =>
+    Array.from(readDeletedStudentIds())
+  );
+  const [unifiedHalaqahs, setUnifiedHalaqahs] = useState(() => readUnifiedHalaqahs());
+
+  useEffect(() => {
+    const refreshFromStorage = () => {
+      setUserHalaqahOverrides(readUserHalaqahOverrides());
+      setDeletedStudentIds(Array.from(readDeletedStudentIds()));
+      setUnifiedHalaqahs(readUnifiedHalaqahs());
+    };
+    window.addEventListener('noorworship_halaqah_updated', refreshFromStorage);
+    window.addEventListener('storage', refreshFromStorage);
+    return () => {
+      window.removeEventListener('noorworship_halaqah_updated', refreshFromStorage);
+      window.removeEventListener('storage', refreshFromStorage);
+    };
+  }, []);
+
+  const { members: ownHalaqahRawMembers, context: supervisorContext } = useMemo(
+    () =>
+      getHalaqahMembersForSupervisor(activeUser, registeredUsers, {
+        overrides: userHalaqahOverrides,
+        deletedIds: new Set(deletedStudentIds),
+        unifiedHalaqahs
+      }),
+    [activeUser, registeredUsers, userHalaqahOverrides, deletedStudentIds, unifiedHalaqahs]
+  );
+
+  const effectiveSupervisor = supervisorContext.effectiveActiveUser || activeUser;
+  const resolvedActiveHalaqah =
+    supervisorContext.canonicalHalaqahName || activeUser?.halaqah || 'Halaqah Peserta';
+
   const isUstadzOrNonMemberAccount = React.useCallback(
     (u?: { id?: string; name?: string; role?: string }) => {
       if (!u) return true;
-      if (u.role && u.role !== 'member') return true;
-      if (u.id && (u.id === activeUser?.id || u.id.startsWith('ustadz-') || u.id.startsWith('user-ustadz-'))) {
+      const roleNorm = (u.role || 'member').trim().toLowerCase();
+      if (roleNorm !== 'member') return true;
+      if (
+        u.id &&
+        (u.id === effectiveSupervisor?.id ||
+          u.id.startsWith('ustadz-') ||
+          u.id.startsWith('user-ustadz-'))
+      ) {
         return true;
       }
       const cleanName = (u.name || '').trim();
       if (/^(ustadz\/ah|ustadzah|ustadz|ust\.?)\s+/i.test(cleanName)) return true;
-      if (activeUser?.name && cleanName.toLowerCase() === activeUser.name.trim().toLowerCase()) {
-        return true;
-      }
       return false;
     },
-    [activeUser?.id, activeUser?.name]
+    [effectiveSupervisor?.id]
   );
+
+  const ownHalaqahStudents = useMemo(() => {
+    return ownHalaqahRawMembers.map((u) => ({
+      id: u.id,
+      name: u.name,
+      avatar: u.avatar || 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=150',
+      halaqah: u.halaqah || resolvedActiveHalaqah,
+      totalXp: u.totalXp || 0,
+      streakDays: u.streakDays || 0,
+      tajweedAcc: 0,
+      role: 'member',
+      supervisor: formatSupervisorDisplayName(
+        (u as any).supervisor || effectiveSupervisor?.name,
+        effectiveSupervisor?.gender
+      ),
+      phone: (u as any).phone || ''
+    }));
+  }, [ownHalaqahRawMembers, resolvedActiveHalaqah, effectiveSupervisor?.name, effectiveSupervisor?.gender]);
 
   const allStudentsList = useMemo(() => {
     const map = new Map<string, any>();
+    ownHalaqahStudents.forEach((st) => map.set(st.id, st));
     if (registeredUsers && registeredUsers.length > 0) {
       registeredUsers.forEach((u) => {
         if (isUstadzOrNonMemberAccount(u)) return;
+        if (map.has(u.id)) return;
         map.set(u.id, {
           id: u.id,
           name: u.name,
           avatar: u.avatar || 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=150',
-          halaqah: u.halaqah || activeUser?.halaqah || 'Tanpa Halaqah',
+          halaqah:
+            userHalaqahOverrides[u.id] !== undefined
+              ? userHalaqahOverrides[u.id]
+              : u.halaqah || resolvedActiveHalaqah || 'Tanpa Halaqah',
           totalXp: u.totalXp || 0,
           streakDays: u.streakDays || 0,
           tajweedAcc: 0,
           role: 'member',
-          supervisor: formatSupervisorDisplayName((u as any).supervisor || activeUser?.name, activeUser?.gender),
+          supervisor: formatSupervisorDisplayName(
+            (u as any).supervisor || effectiveSupervisor?.name,
+            effectiveSupervisor?.gender
+          ),
           phone: (u as any).phone || ''
         });
       });
     }
     return Array.from(map.values());
-  }, [registeredUsers, activeUser?.halaqah, activeUser?.name, activeUser?.gender, isUstadzOrNonMemberAccount]);
+  }, [
+    ownHalaqahStudents,
+    registeredUsers,
+    userHalaqahOverrides,
+    resolvedActiveHalaqah,
+    effectiveSupervisor?.name,
+    effectiveSupervisor?.gender,
+    isUstadzOrNonMemberAccount
+  ]);
 
   const halaqahGroups = useMemo(() => {
     const groups: Record<string, any[]> = {};
     allStudentsList.forEach((st) => {
       if (st.role !== 'member') return;
-      const h = st.halaqah || activeUser?.halaqah || 'Tanpa Halaqah';
+      const h = st.halaqah || resolvedActiveHalaqah || 'Tanpa Halaqah';
       if (!groups[h]) groups[h] = [];
       groups[h].push(st);
     });
     return Object.entries(groups).map(([halaqahName, members]) => ({
       halaqahName,
       members,
-      supervisor: formatSupervisorDisplayName(members[0]?.supervisor || activeUser?.name, activeUser?.gender),
+      supervisor: formatSupervisorDisplayName(
+        members[0]?.supervisor || effectiveSupervisor?.name,
+        effectiveSupervisor?.gender
+      ),
       avgTajweed: 0,
       compliance: 0
     }));
-  }, [allStudentsList, activeUser?.halaqah, activeUser?.name, activeUser?.gender]);
+  }, [allStudentsList, resolvedActiveHalaqah, effectiveSupervisor?.name, effectiveSupervisor?.gender]);
   
   const [editingDirective, setEditingDirective] = useState<IbadahDirective | null>(null);
   const [taskToDelete, setTaskToDelete] = useState<{ id: string; title: string; category?: string; xp?: number } | null>(null);
@@ -676,7 +759,7 @@ export default function AdminScreen({
               <span className="text-[10px] sm:text-[11px] text-[#86af99] font-medium leading-tight">Karyawan Peserta</span>
               <div className="flex items-baseline flex-wrap gap-x-1 gap-y-0 mt-1 sm:mt-0.5">
                 <span className="text-base sm:text-lg font-bold text-white tabular-nums leading-none">
-                  {allStudentsList.filter((s) => s.role === 'member' && s.halaqah === activeUser?.halaqah).length}
+                  {ownHalaqahStudents.length}
                 </span>
                 <span className="text-[10px] sm:text-xs text-[#92f7c3] font-semibold leading-tight">Anggota</span>
               </div>
@@ -696,7 +779,7 @@ export default function AdminScreen({
               <span className="text-[10px] sm:text-[11px] text-[#86af99] font-medium leading-tight">Sesi Presensi</span>
               <div className="flex items-baseline flex-wrap gap-x-1 gap-y-0 mt-1 sm:mt-0.5">
                 <span className="text-base sm:text-lg font-bold text-white tabular-nums leading-none">
-                  {(attendanceSessions || []).filter((s) => s.halaqahName === activeUser?.halaqah).length}
+                  {(attendanceSessions || []).filter((s) => normalizeHalaqahName(s.halaqahName) === normalizeHalaqahName(resolvedActiveHalaqah)).length}
                 </span>
                 <span className="text-[10px] sm:text-xs text-[#92f7c3] font-semibold leading-tight">Sesi</span>
               </div>
@@ -745,7 +828,7 @@ export default function AdminScreen({
           }`}
         >
           <span className="material-symbols-outlined text-[18px] shrink-0">groups</span>
-          <span className="truncate max-w-full">Peserta ({allStudentsList.filter(s => s.role === 'member' && (!activeUser.halaqah || s.halaqah === activeUser.halaqah)).length})</span>
+          <span className="truncate max-w-full">Peserta ({ownHalaqahStudents.length})</span>
         </button>
       </div>
 
@@ -772,10 +855,10 @@ export default function AdminScreen({
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-2 border-b border-[#f1f3ff]">
               <div className="min-w-0">
                 <h3 className="text-sm font-bold text-[#141b2b] leading-snug">
-                  Daftar Karyawan Peserta {activeUser.halaqah || 'Halaqah Al-Fajr'}
+                  Daftar Karyawan Peserta {resolvedActiveHalaqah || 'Halaqah Al-Fajr'}
                 </h3>
                 <p className="text-[11px] sm:text-xs text-[#414844] mt-0.5">
-                  Total {allStudentsList.filter(s => s.role === 'member' && (!activeUser.halaqah || s.halaqah === activeUser.halaqah)).length} karyawan resmi di bawah bimbingan Anda
+                  Total {ownHalaqahStudents.length} karyawan resmi di bawah bimbingan Anda
                 </p>
               </div>
               <div className="relative w-full sm:w-60 shrink-0">
@@ -793,8 +876,8 @@ export default function AdminScreen({
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-              {allStudentsList
-                .filter(s => s.role === 'member' && (!activeUser.halaqah || s.halaqah === activeUser.halaqah) && (!studentSearchQuery.trim() || s.name.toLowerCase().includes(studentSearchQuery.toLowerCase())))
+              {ownHalaqahStudents
+                .filter((s) => !studentSearchQuery.trim() || s.name.toLowerCase().includes(studentSearchQuery.toLowerCase()))
                 .map((member) => (
                   <div
                     key={member.id}

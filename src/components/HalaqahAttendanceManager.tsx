@@ -9,6 +9,12 @@ import {
 } from '../types';
 import { PremiumInitialAvatar } from './PremiumInitialAvatar';
 import { getUstadzTitle, formatSupervisorDisplayName } from '../services/ustadzTitle';
+import {
+  getHalaqahMembersForSupervisor,
+  readUserHalaqahOverrides,
+  readDeletedStudentIds,
+  readUnifiedHalaqahs
+} from '../services/halaqahUtils';
 
 const INDONESIAN_MONTHS = [
   'Januari',
@@ -37,6 +43,15 @@ const formatIndonesianDateFull = (isoDate: string): string => {
   const dayName = INDONESIAN_DAYS_FULL[d.getDay()] || '';
   const monthName = INDONESIAN_MONTHS[month - 1] || '';
   return `${dayName}, ${day} ${monthName} ${year}`;
+};
+
+const formatDateDDMMYYYY = (isoDate: string): string => {
+  if (!isoDate || isoDate === '-') return '-';
+  const match = isoDate.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (match) {
+    return `${match[3]}-${match[2]}-${match[1]}`;
+  }
+  return isoDate;
 };
 
 const HALAQAH_TIME_PRESETS = [
@@ -118,19 +133,43 @@ export const HalaqahAttendanceManager: React.FC<HalaqahAttendanceManagerProps> =
   onDeleteSession,
   onShowToast
 }) => {
-  // Target Halaqah that this Ustadz/ah leads (default to activeUser.halaqah)
-  const targetHalaqah = activeUser.halaqah || 'Halaqah Al-Fajr';
-  const ustadzRoleLabel = getUstadzTitle(activeUser);
-  const ustadzDisplayName = formatSupervisorDisplayName(activeUser.name, activeUser.gender);
+  const [userHalaqahOverrides, setUserHalaqahOverrides] = useState<Record<string, string>>(() =>
+    readUserHalaqahOverrides()
+  );
+  const [deletedStudentIds, setDeletedStudentIds] = useState<string[]>(() =>
+    Array.from(readDeletedStudentIds())
+  );
+  const [unifiedHalaqahs, setUnifiedHalaqahs] = useState(() => readUnifiedHalaqahs());
 
-  // Get members belonging to this halaqah
-  const halaqahMembers = useMemo(() => {
-    return registeredUsers.filter(
-      (u) =>
-        u.role === 'member' &&
-        (u.halaqah === targetHalaqah || (!u.halaqah && targetHalaqah === 'Halaqah Al-Fajr'))
-    );
-  }, [registeredUsers, targetHalaqah]);
+  useEffect(() => {
+    const refreshFromStorage = () => {
+      setUserHalaqahOverrides(readUserHalaqahOverrides());
+      setDeletedStudentIds(Array.from(readDeletedStudentIds()));
+      setUnifiedHalaqahs(readUnifiedHalaqahs());
+    };
+    window.addEventListener('noorworship_halaqah_updated', refreshFromStorage);
+    window.addEventListener('storage', refreshFromStorage);
+    return () => {
+      window.removeEventListener('noorworship_halaqah_updated', refreshFromStorage);
+      window.removeEventListener('storage', refreshFromStorage);
+    };
+  }, []);
+
+  const { members: halaqahMembers, context: supervisorContext } = useMemo(
+    () =>
+      getHalaqahMembersForSupervisor(activeUser, registeredUsers, {
+        overrides: userHalaqahOverrides,
+        deletedIds: new Set(deletedStudentIds),
+        unifiedHalaqahs
+      }),
+    [activeUser, registeredUsers, userHalaqahOverrides, deletedStudentIds, unifiedHalaqahs]
+  );
+
+  // Target Halaqah that this Ustadz/ah leads
+  const effectiveSupervisor = supervisorContext.effectiveActiveUser || activeUser;
+  const targetHalaqah = supervisorContext.canonicalHalaqahName || activeUser.halaqah || 'Halaqah Al-Fajr';
+  const ustadzRoleLabel = getUstadzTitle(effectiveSupervisor);
+  const ustadzDisplayName = formatSupervisorDisplayName(effectiveSupervisor.name, effectiveSupervisor.gender);
 
   // View state: 'create' for taking attendance, 'history' for past records
   const [activeSubTab, setActiveSubTab] = useState<'create' | 'history'>('create');
@@ -574,7 +613,7 @@ export const HalaqahAttendanceManager: React.FC<HalaqahAttendanceManagerProps> =
                 Presensi {targetHalaqah}
               </h2>
               <p className="text-[11px] sm:text-xs text-[#86af99] mt-0.5 leading-snug break-words">
-                {ustadzRoleLabel} Pembimbing: <strong>{ustadzDisplayName}</strong> • Kode: <span className="font-mono text-[#fed488] font-bold">{activeUser.halaqahCode || 'HF-4092'}</span>
+                {ustadzRoleLabel} Pembimbing: <strong>{ustadzDisplayName}</strong>
               </p>
             </div>
           </div>
@@ -1363,7 +1402,7 @@ export const HalaqahAttendanceManager: React.FC<HalaqahAttendanceManagerProps> =
                           {session.halaqahName}
                         </span>
                         <span className="text-xs text-[#717973] font-medium">
-                          📅 {session.date} • ⏰ {session.timeStr}
+                          📅 {formatDateDDMMYYYY(session.date)} • ⏰ {session.timeStr}
                         </span>
                         <span className="inline-flex items-center gap-1 text-[10px] font-bold text-[#00452c] bg-[#e9fbf2] px-2 py-0.5 rounded-full border border-[#92f7c3]/50">
                           <span className="w-1.5 h-1.5 rounded-full bg-[#00452c]" />
@@ -1378,16 +1417,16 @@ export const HalaqahAttendanceManager: React.FC<HalaqahAttendanceManagerProps> =
                       </p>
                     </div>
 
-                    <div className="flex items-center gap-2 shrink-0" onClick={(e) => e.stopPropagation()}>
-                      <div className="text-right">
-                        <span className="text-base font-extrabold text-[#00452c] block">
+                    <div className="flex items-center justify-end gap-2 shrink-0 w-full sm:w-auto ml-auto" onClick={(e) => e.stopPropagation()}>
+                      <div className="text-left">
+                        <span className="text-base font-extrabold text-[#00452c] block text-left">
                           {session.presentCount}/{session.totalMembers} Hadir
                         </span>
-                        <span className="text-[11px] font-bold text-[#717973]">
+                        <span className="text-[11px] font-bold text-[#717973] block text-left">
                           Tingkat: {session.attendanceRate}%
                         </span>
                       </div>
-                      <div className="flex items-center gap-1.5">
+                      <div className="flex items-center justify-end gap-1.5">
                         <button
                           type="button"
                           onClick={() => handleEditSession(session)}

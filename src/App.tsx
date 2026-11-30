@@ -1581,6 +1581,29 @@ export default function App() {
     setRegisteredUsers((prev) => deduplicateActiveUsers([newUser, ...prev]).unique);
 
     try {
+      const rawDel = localStorage.getItem('noorworship_deleted_student_ids_prod_v1');
+      if (rawDel) {
+        const parsedDel = JSON.parse(rawDel);
+        if (Array.isArray(parsedDel)) {
+          const cleanNameLower = formattedName.trim().toLowerCase();
+          const cleaned = parsedDel.filter(
+            (x: string) => x !== newUser.id && String(x).trim().toLowerCase() !== cleanNameLower
+          );
+          localStorage.setItem('noorworship_deleted_student_ids_prod_v1', JSON.stringify(cleaned));
+        }
+      }
+      const rawOv = localStorage.getItem('noorworship_user_halaqah_overrides_prod_v1');
+      if (rawOv) {
+        const parsedOv = JSON.parse(rawOv);
+        if (parsedOv && typeof parsedOv === 'object' && parsedOv[newUser.id] !== undefined) {
+          delete parsedOv[newUser.id];
+          localStorage.setItem('noorworship_user_halaqah_overrides_prod_v1', JSON.stringify(parsedOv));
+        }
+      }
+    } catch {}
+    window.dispatchEvent(new Event('noorworship_halaqah_updated'));
+
+    try {
       await setDoc(doc(db, 'users', newUser.id), sanitizeFirestoreData(newUser), { merge: true });
     } catch (e) {
       console.error('Error registering santri in Firestore:', e);
@@ -1976,6 +1999,14 @@ export default function App() {
         return u;
       })
     );
+    if (activeUser && activeUser.id === studentId) {
+      setActiveUser((prev) => ({
+        ...prev,
+        halaqah: newHalaqah,
+        ...(newHalaqahCode ? { halaqahCode: newHalaqahCode } : {})
+      }));
+    }
+    window.dispatchEvent(new Event('noorworship_halaqah_updated'));
   };
 
   const handleRenameHalaqahForAll = async (oldName: string, newName: string, newCode?: string) => {
@@ -1997,6 +2028,14 @@ export default function App() {
         return u;
       })
     );
+    if (activeUser?.halaqah && activeUser.halaqah.trim().toLowerCase() === cleanOld) {
+      setActiveUser((prev) => ({
+        ...prev,
+        halaqah: newName,
+        ...(newCode ? { halaqahCode: newCode } : {})
+      }));
+    }
+    window.dispatchEvent(new Event('noorworship_halaqah_updated'));
   };
 
   const handleSelectUser = (selected: ActiveUser) => {

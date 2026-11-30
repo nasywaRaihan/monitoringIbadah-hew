@@ -1,10 +1,13 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { RECITATION_AYAHS, RecitationAyah, AyahWord } from '../data/recitationVerses';
+import { ALL_QURAN_SURAHS, SurahCatalogItem } from '../data/surahCatalog';
+import { getCachedSurahSync, loadSurahById } from '../services/quranSurahLoader';
 import { ActiveUser } from '../types';
 import { logRecitationToSheets } from '../services/googleSheets';
 import { downloadPerColumnCSV } from '../services/csvExport';
 import {
   runLocalTarteelModel,
+  buildAcousticEvaluationResult,
   QuranEvaluationJSON,
   isArabicWordMatch,
   normalizeArabic,
@@ -192,18 +195,67 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
     setCustomUstadzNote('');
     onShowToast(`Sesi ujian mengaji untuk ${student.name} dimulai. Tekan mikrofon saat karyawan siap melantunkan.`);
   };
-  // Target Ayah selection state (defaults to first item in RECITATION_AYAHS, e.g. Surah An-Nas)
-  const [selectedAyahId, setSelectedAyahId] = useState<string>(RECITATION_AYAHS[0].id);
+  // Cache of loaded full surahs (pre-seeded with bundled surahs, lazily populated for all 114 surahs)
+  const [surahCache, setSurahCache] = useState<Record<string, RecitationAyah>>(() => {
+    const initialMap: Record<string, RecitationAyah> = {};
+    RECITATION_AYAHS.forEach((item) => {
+      initialMap[item.id] = item;
+    });
+    return initialMap;
+  });
+
+  // Target Ayah selection state (sorted 1..114, defaults to Surah 1 Al-Fatihah)
+  const [selectedAyahId, setSelectedAyahId] = useState<string>(ALL_QURAN_SURAHS[0].id);
   const [surahSearchQuery, setSurahSearchQuery] = useState<string>('');
+  const [surahFilterGroup, setSurahFilterGroup] = useState<'all' | 'juz30' | 'pilihan'>('all');
+  const [isSurahDropdownOpen, setIsSurahDropdownOpen] = useState<boolean>(false);
+  const [isLoadingSurah, setIsLoadingSurah] = useState<boolean>(false);
   const [startAyahNum, setStartAyahNum] = useState<number>(1);
-  const [endAyahNum, setEndAyahNum] = useState<number>(RECITATION_AYAHS[0].ayahNumber);
+  const [endAyahNum, setEndAyahNum] = useState<number>(ALL_QURAN_SURAHS[0].ayahNumber);
+
+  const surahDropdownRef = useRef<HTMLDivElement | null>(null);
+  const surahSearchInputRef = useRef<HTMLInputElement | null>(null);
+  const activeSurahItemRef = useRef<HTMLButtonElement | null>(null);
+
+  // Close surah dropdown on outside click or Escape key
+  useEffect(() => {
+    if (!isSurahDropdownOpen) return;
+
+    const handleClickOutside = (event: MouseEvent) => {
+      if (surahDropdownRef.current && !surahDropdownRef.current.contains(event.target as Node)) {
+        setIsSurahDropdownOpen(false);
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setIsSurahDropdownOpen(false);
+      }
+    };
+
+    document.addEventListener('mousedown', handleClickOutside);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handleClickOutside);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [isSurahDropdownOpen]);
+
+  // Focus search input & scroll active surah into view when dropdown opens
+  useEffect(() => {
+    if (!isSurahDropdownOpen) return;
+    const timer = window.setTimeout(() => {
+      surahSearchInputRef.current?.focus();
+      activeSurahItemRef.current?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    }, 40);
+    return () => window.clearTimeout(timer);
+  }, [isSurahDropdownOpen]);
 
   // Strip any leading numbers like "114. " or "[114] " from surah names
   const formatCleanSurahName = (rawName: string): string => {
     return (rawName || '').replace(/^\s*(?:\[\d+\]\s*|\d+\.\s*)+/, '').trim();
   };
 
-  // Normalize Latin surah search query so "al baqoroh" matches "Surah Al-Baqarah"
+  // Normalize Latin surah search query so "al baqoroh" matches "Al-Baqarah"
   const normalizeSurahLatinSearch = (text: string): string => {
     return (text || '')
       .toLowerCase()
@@ -219,24 +271,55 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
       .replace(/q/g, 'k');
   };
 
-  const filteredSurahs = useMemo(() => {
-    if (!surahSearchQuery.trim()) return RECITATION_AYAHS;
+  const FEATURED_SURAH_NUMBERS = useMemo(
+    () => new Set([1, 2, 18, 32, 36, 55, 56, 67, 78, 87, 93, 94, 97, 108, 112, 113, 114]),
+    []
+  );
+
+  const filteredSurahs: SurahCatalogItem[] = useMemo(() => {
+    const baseList = ALL_QURAN_SURAHS.filter((item) => {
+      if (surahFilterGroup === 'juz30') return item.surahNumber >= 78;
+      if (surahFilterGroup === 'pilihan') return FEATURED_SURAH_NUMBERS.has(item.surahNumber);
+      return true;
+    });
+
+    if (!surahSearchQuery.trim()) return baseList;
     const rawQ = surahSearchQuery.toLowerCase().trim();
+    const cleanedQueryWithoutRange = rawQ
+      .replace(/ayat\s*\d+(?:\s*[-–]\s*\d+)?/g, '')
+      .replace(/\b\d+\s*[-–]\s*\d+\b/g, '')
+      .trim();
     const normQ = normalizeSurahLatinSearch(rawQ);
-    return RECITATION_AYAHS.filter((item) => {
+    const numericOnly = /^\d+$/.test(rawQ) ? parseInt(rawQ, 10) : null;
+
+    return baseList.filter((item) => {
+      if (numericOnly !== null) {
+        return item.surahNumber === numericOnly || String(item.surahNumber).startsWith(rawQ);
+      }
       const cleanName = formatCleanSurahName(item.surahName).toLowerCase();
       const normName = normalizeSurahLatinSearch(cleanName);
       return (
+        (cleanedQueryWithoutRange.length > 0 && cleanName.includes(cleanedQueryWithoutRange)) ||
         cleanName.includes(rawQ) ||
         (normQ.length > 0 && normName.includes(normQ)) ||
+        item.revelationType.toLowerCase().includes(rawQ) ||
         item.surahArabic.includes(rawQ)
       );
     });
-  }, [surahSearchQuery]);
+  }, [surahSearchQuery, surahFilterGroup, FEATURED_SURAH_NUMBERS]);
+
+  const selectedCatalogSurah: SurahCatalogItem = useMemo(() => {
+    return ALL_QURAN_SURAHS.find((s) => s.id === selectedAyahId) || ALL_QURAN_SURAHS[0];
+  }, [selectedAyahId]);
 
   const baseSurah: RecitationAyah = useMemo(() => {
-    return RECITATION_AYAHS.find((a) => a.id === selectedAyahId) || RECITATION_AYAHS[0];
-  }, [selectedAyahId]);
+    return (
+      surahCache[selectedAyahId] ||
+      getCachedSurahSync(selectedAyahId) ||
+      RECITATION_AYAHS.find((a) => a.id === 'surah-001') ||
+      RECITATION_AYAHS[0]
+    );
+  }, [selectedAyahId, surahCache]);
 
   const effectiveStartAyah = Math.max(1, Math.min(startAyahNum, baseSurah.ayahNumber));
   const effectiveEndAyah = Math.max(effectiveStartAyah, Math.min(endAyahNum, baseSurah.ayahNumber));
@@ -290,8 +373,12 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
     return currentAyah.words.map((w, idx) => {
       const currentVerseNum = w.ayahNumber || 1;
       const nextWord = currentAyah.words[idx + 1];
+      const prevWord = idx > 0 ? currentAyah.words[idx - 1] : undefined;
       const isEndOfVerse = !nextWord || (nextWord.ayahNumber || 1) !== currentVerseNum;
-      return detectWordTajweedRules(w.arabic, nextWord?.arabic, isEndOfVerse);
+      const sameAyahPrevWord =
+        prevWord && (prevWord.ayahNumber || 1) === currentVerseNum ? prevWord.arabic : undefined;
+      const sameAyahNextWord = !isEndOfVerse ? nextWord?.arabic : undefined;
+      return detectWordTajweedRules(w.arabic, sameAyahNextWord, isEndOfVerse, sameAyahPrevWord);
     });
   }, [currentAyah]);
 
@@ -327,8 +414,13 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
     setIsSubmitted(false);
   };
 
-  // Switch Surah handler
-  const handleSelectAyah = (ayahId: string, customStart?: number, customEnd?: number) => {
+  // Switch Surah handler (supports all 114 surahs with lazy dataset loading)
+  const handleSelectAyah = async (
+    ayahId: string,
+    customStart?: number,
+    customEnd?: number,
+    closeDropdown: boolean = true
+  ) => {
     if (isRecording) {
       onShowToast('Hentikan rekaman terlebih dahulu sebelum mengganti surah.');
       return;
@@ -341,8 +433,23 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
       userAudioRef.current.pause();
       setIsPlayingUserAudio(false);
     }
-    setSelectedAyahId(ayahId);
-    const chosen = RECITATION_AYAHS.find((a) => a.id === ayahId);
+
+    let chosen = surahCache[ayahId] || getCachedSurahSync(ayahId);
+    if (!chosen) {
+      setIsLoadingSurah(true);
+      try {
+        chosen = await loadSurahById(ayahId);
+        setSurahCache((prev) => ({ ...prev, [chosen!.id]: chosen! }));
+      } catch (err) {
+        console.error('Gagal memuat surah:', err);
+        onShowToast('Gagal memuat ayat surah. Periksa koneksi lalu coba lagi.');
+        setIsLoadingSurah(false);
+        return;
+      } finally {
+        setIsLoadingSurah(false);
+      }
+    }
+
     if (chosen) {
       // If user typed a range in search query like "al baqoroh ayat 1-5", apply that range;
       // otherwise default long surahs (>10 ayahs) to Ayat 1-5 and short surahs to all ayahs
@@ -362,6 +469,7 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
           ? Math.min(5, chosen.ayahNumber)
           : chosen.ayahNumber;
 
+      setSelectedAyahId(chosen.id);
       setStartAyahNum(defaultStart);
       setEndAyahNum(defaultEnd);
       setUstadzFeedback(chosen.ustadzNote);
@@ -376,9 +484,13 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
       setRecordedAudioBlob(null);
       setRecordSeconds(0);
       setIsSubmitted(false);
+      if (closeDropdown) {
+        setIsSurahDropdownOpen(false);
+        setSurahSearchQuery('');
+      }
       const cleanChosenName = formatCleanSurahName(chosen.surahName);
       onShowToast(
-        `🎯 Target: ${cleanChosenName} (Ayat ${defaultStart}${defaultEnd !== defaultStart ? `–${defaultEnd}` : ''}). Silakan dengarkan Qari atau tekan mikrofon.`
+        `🎯 Target: ${chosen.surahNumber}. ${cleanChosenName} (Ayat ${defaultStart}${defaultEnd !== defaultStart ? `–${defaultEnd}` : ''}). Silakan dengarkan Qari atau tekan mikrofon.`
       );
     }
   };
@@ -640,37 +752,10 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
       );
       const hasSpeechRecognition = Boolean(SpeechRecognition);
 
-      // Helper to pick the ASR alternative that best matches the target Quranic words in order
-      const targetArabicWords = (currentAyah.words || []).map((w) => w.arabic);
+      // Always use the primary ASR transcript without biasing towards the target ayah
+      // so mispronunciations or wrong harakat are never auto-corrected to the target word.
       const chooseBestAlternativeText = (resultItem: any): string => {
-        const primaryText = (resultItem[0]?.transcript || '').trim();
-        const altCount = resultItem.length || 1;
-        if (altCount <= 1 || targetArabicWords.length === 0) return primaryText;
-
-        let bestText = primaryText;
-        let bestMatchCount = -1;
-
-        for (let a = 0; a < altCount; a++) {
-          const candidate = (resultItem[a]?.transcript || '').trim();
-          if (!candidate) continue;
-          const tokens = candidate.split(/\s+/).filter(Boolean);
-          let matchScore = 0;
-          let searchFrom = 0;
-          for (const tok of tokens) {
-            for (let t = searchFrom; t < targetArabicWords.length; t++) {
-              if (isArabicWordMatch(targetArabicWords[t], tok)) {
-                matchScore++;
-                searchFrom = t + 1;
-                break;
-              }
-            }
-          }
-          if (matchScore > bestMatchCount) {
-            bestMatchCount = matchScore;
-            bestText = candidate;
-          }
-        }
-        return bestText;
+        return (resultItem[0]?.transcript || '').trim();
       };
 
       // Deduplicate cumulative results produced by Android Chrome's webkitSpeechRecognition
@@ -715,7 +800,7 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
           // avoids the Android cumulative duplication bug and prevents mic timeouts
           recognition.continuous = !isMobileDevice;
           recognition.interimResults = true;
-          recognition.maxAlternatives = 5;
+          recognition.maxAlternatives = 1;
           recognition.lang = 'ar-SA';
 
           const markVoiceActive = () => {
@@ -793,92 +878,89 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
         }
       }
 
-      // IMPORTANT FOR MOBILE (HP):
-      // Only open concurrent getUserMedia if we are on Desktop OR if SpeechRecognition is unavailable.
-      // Opening getUserMedia simultaneously on Android/iOS steals the hardware microphone from SpeechRecognition!
-      if (!isMobileDevice || !hasSpeechRecognition) {
-        let stream: MediaStream | null = null;
+      // Open getUserMedia to capture the raw audio waveform so server-side phonetic analysis
+      // can verify every harakat (Fathah, Kasrah, Dhammah, Tanwin, Sukun, Tasydid) directly from voice audio.
+      let stream: MediaStream | null = null;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+          },
+        });
+      } catch (micErr) {
+        console.warn('Microphone permission request:', micErr);
+      }
+
+      if (stream) {
+        const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
+        const audioCtx = new AudioCtx();
+        audioContextRef.current = audioCtx;
+
+        const analyser = audioCtx.createAnalyser();
+        analyser.fftSize = 64;
+        analyserRef.current = analyser;
+
+        mediaStreamRef.current = stream;
+        const source = audioCtx.createMediaStreamSource(stream);
+        source.connect(analyser);
+
         try {
-          stream = await navigator.mediaDevices.getUserMedia({
-            audio: {
-              echoCancellation: true,
-              noiseSuppression: true,
-              autoGainControl: true,
-            },
-          });
-        } catch (micErr) {
-          console.warn('Microphone permission request:', micErr);
+          audioChunksRef.current = [];
+          const recorder = new MediaRecorder(stream);
+          recorder.ondataavailable = (e) => {
+            if (e.data.size > 0) {
+              audioChunksRef.current.push(e.data);
+            }
+          };
+          recorder.onstop = () => {
+            const audioBlob = new Blob(audioChunksRef.current, { type: recorder.mimeType || 'audio/webm' });
+            setRecordedAudioBlob(audioBlob);
+            const url = URL.createObjectURL(audioBlob);
+            setRecordedAudioUrl(url);
+          };
+          recorder.start(100);
+          mediaRecorderRef.current = recorder;
+        } catch (recErr) {
+          console.warn('MediaRecorder init error', recErr);
         }
 
-        if (stream) {
-          const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
-          const audioCtx = new AudioCtx();
-          audioContextRef.current = audioCtx;
+        // Spectrum analyzer visualizer loop
+        const bufferLength = analyser.frequencyBinCount;
+        const dataArray = new Uint8Array(bufferLength);
 
-          const analyser = audioCtx.createAnalyser();
-          analyser.fftSize = 64;
-          analyserRef.current = analyser;
+        const updateSpectrum = () => {
+          if (!analyserRef.current) return;
+          analyserRef.current.getByteFrequencyData(dataArray);
 
-          mediaStreamRef.current = stream;
-          const source = audioCtx.createMediaStreamSource(stream);
-          source.connect(analyser);
-
-          try {
-            audioChunksRef.current = [];
-            const recorder = new MediaRecorder(stream);
-            recorder.ondataavailable = (e) => {
-              if (e.data.size > 0) {
-                audioChunksRef.current.push(e.data);
-              }
-            };
-            recorder.onstop = () => {
-              const audioBlob = new Blob(audioChunksRef.current, { type: 'audio/webm' });
-              setRecordedAudioBlob(audioBlob);
-              const url = URL.createObjectURL(audioBlob);
-              setRecordedAudioUrl(url);
-            };
-            recorder.start(100);
-            mediaRecorderRef.current = recorder;
-          } catch (recErr) {
-            console.warn('MediaRecorder init error', recErr);
+          let sum = 0;
+          const bars: number[] = [];
+          const step = Math.max(1, Math.floor(bufferLength / 24));
+          for (let i = 0; i < 24; i++) {
+            const val = dataArray[i * step] || 0;
+            sum += val;
+            const barHeight = Math.max(6, Math.min(60, Math.round((val / 255) * 60 + 6)));
+            bars.push(barHeight);
           }
 
-          // Spectrum analyzer visualizer loop
-          const bufferLength = analyser.frequencyBinCount;
-          const dataArray = new Uint8Array(bufferLength);
+          const avgVolume = sum / 24;
+          if (avgVolume > maxVolumeRef.current) {
+            maxVolumeRef.current = avgVolume;
+          }
+          if (avgVolume > 13) {
+            voicedFramesCountRef.current += 1;
+          }
 
-          const updateSpectrum = () => {
-            if (!analyserRef.current) return;
-            analyserRef.current.getByteFrequencyData(dataArray);
+          setVisualizerBars(bars);
+          animationFrameRef.current = requestAnimationFrame(updateSpectrum);
+        };
 
-            let sum = 0;
-            const bars: number[] = [];
-            const step = Math.max(1, Math.floor(bufferLength / 24));
-            for (let i = 0; i < 24; i++) {
-              const val = dataArray[i * step] || 0;
-              sum += val;
-              const barHeight = Math.max(6, Math.min(60, Math.round((val / 255) * 60 + 6)));
-              bars.push(barHeight);
-            }
-
-            const avgVolume = sum / 24;
-            if (avgVolume > maxVolumeRef.current) {
-              maxVolumeRef.current = avgVolume;
-            }
-            if (avgVolume > 13) {
-              voicedFramesCountRef.current += 1;
-            }
-
-            setVisualizerBars(bars);
-            animationFrameRef.current = requestAnimationFrame(updateSpectrum);
-          };
-
-          updateSpectrum();
-        }
+        updateSpectrum();
       }
 
       setIsRecording(true);
-      onShowToast(`Mikrofon aktif! Bacalah ${currentAyah.surahName} secara berurutan dengan tartil...`);
+      onShowToast(`Mikrofon aktif! Bacalah ${currentAyah.surahName} secara berurutan dengan harakat & tartil yang tepat...`);
     } catch (err: any) {
       console.error('Audio capture error', err);
       setIsRecording(true);
@@ -899,16 +981,16 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
     });
   };
 
-  // Evaluate a specific transcript directly (either from microphone speech recognition or manual/Groq input)
-  const applyTranscriptEvaluation = (transcriptToEvaluate: string, durationSec: number = 12) => {
-    const cleanText = (transcriptToEvaluate || '').trim();
-    const data = runLocalTarteelModel(currentAyah, durationSec, cleanText, true, 60);
-
+  const applyEvaluationDataToState = (data: ReturnType<typeof runLocalTarteelModel>) => {
     setIsSilenceDetected(false);
     setOverallScore(data.overallScore);
     setMakhrajScore(data.makhrajScore);
     setTajweedScore(data.tajweedScore);
     setFluencyScore(data.fluencyScore);
+    if (data.transcribedArabic) {
+      setSpeechTranscript(data.transcribedArabic);
+      speechTranscriptRef.current = data.transcribedArabic;
+    }
     if (data.evaluationJson) {
       setEvaluationJson(data.evaluationJson);
     }
@@ -928,13 +1010,19 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
     setIsEvaluated(true);
     setIsSubmitted(false);
 
-    const statusLabel = data.evaluationJson?.status_kelulusan || (data.overallScore >= 85 ? 'Lulus' : 'Perlu Perbaikan');
-    onShowToast(
-      `Evaluasi Selesai! Skor Akurasi: ${data.overallScore}% (${statusLabel}).`
-    );
+    const statusLabel =
+      data.evaluationJson?.status_kelulusan || (data.overallScore >= 85 ? 'Lulus' : 'Perlu Perbaikan');
+    onShowToast(`Evaluasi Selesai! Skor Akurasi: ${data.overallScore}% (${statusLabel}).`);
   };
 
-  // Stop Recording and Run Word-by-Word Recitation Analyzer
+  // Evaluate a specific transcript directly (either from microphone speech recognition or manual input)
+  const applyTranscriptEvaluation = (transcriptToEvaluate: string, durationSec: number = 12) => {
+    const cleanText = (transcriptToEvaluate || '').trim();
+    const data = runLocalTarteelModel(currentAyah, durationSec, cleanText, true, 60);
+    applyEvaluationDataToState(data);
+  };
+
+  // Stop Recording and Run Word-by-Word + Harakat Recitation Analyzer
   const stopRecordingAndAnalyze = async () => {
     isRecordingActiveRef.current = false;
     setIsRecording(false);
@@ -983,13 +1071,15 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
       speechTranscript ||
       ''
     ).trim();
+    const hasAudioBlob = audioChunksRef.current.length > 0;
     const hasVoice =
       Boolean(capturedTranscript.length > 0) ||
       peakVolume >= 12 ||
-      voicedFrames >= 5;
+      voicedFrames >= 5 ||
+      (hasAudioBlob && duration >= 2);
 
     // If completely silent, immediately flag silence and score 0
-    if (!hasVoice || (duration < 1.5 && !capturedTranscript)) {
+    if (!hasVoice || (duration < 1.5 && !capturedTranscript && !hasAudioBlob)) {
       setIsAnalyzing(false);
       const silentData = runLocalTarteelModel(currentAyah, 0, '', false, 0);
       setIsSilenceDetected(true);
@@ -1009,25 +1099,59 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
 
     setIsAnalyzing(true);
     setIsSilenceDetected(false);
-    setAnalysisStep('Membandingkan Teks Ayat Asli dengan Teks Hasil Transkripsi Suara Pengguna...');
+    setAnalysisStep('Memeriksa ketepatan harakat (Fathah, Kasrah, Dhammah, Sukun, Tasydid), makhraj & tajwid dari suara Anda...');
 
     try {
-      await new Promise((r) => setTimeout(r, 350));
+      let base64Audio: string | null = null;
+      let audioMimeType = 'audio/webm';
 
       if (audioChunksRef.current.length > 0) {
-        const audioBlob = new Blob(audioChunksRef.current, { type: 'audio/webm' });
+        audioMimeType = mediaRecorderRef.current?.mimeType || 'audio/webm';
+        const audioBlob = new Blob(audioChunksRef.current, { type: audioMimeType });
         setRecordedAudioBlob(audioBlob);
         const url = URL.createObjectURL(audioBlob);
         setRecordedAudioUrl(url);
         try {
-          await blobToBase64(audioBlob);
+          base64Audio = await blobToBase64(audioBlob);
         } catch (e) {
           console.warn('Base64 conversion failed', e);
         }
       }
 
-      setAnalysisStep('Mengevaluasi kata demi kata secara berurutan (Tartil & Tajwid)...');
-      await new Promise((r) => setTimeout(r, 350));
+      // First try deep acoustic phonetic + harakat verification via /api/tilawah/evaluate-audio
+      if (base64Audio) {
+        try {
+          const response = await fetch('/api/tilawah/evaluate-audio', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              audioBase64: base64Audio,
+              mimeType: audioMimeType,
+              surahName: `${currentAyah.surahName} (${activeAyahRangeLabel})`,
+              targetWords: currentAyah.words.map((w) => w.arabic),
+              browserTranscript: capturedTranscript,
+            }),
+          });
+
+          if (response.ok) {
+            const acousticPayload = await response.json();
+            if (Array.isArray(acousticPayload?.detail_kata) && acousticPayload.detail_kata.length > 0) {
+              const mergedResult = buildAcousticEvaluationResult(
+                currentAyah,
+                acousticPayload,
+                capturedTranscript
+              );
+              applyEvaluationDataToState(mergedResult);
+              return;
+            }
+          }
+        } catch (apiErr) {
+          console.warn('Acoustic harakat API fallback to local evaluator:', apiErr);
+        }
+      }
+
+      setAnalysisStep('Mengevaluasi kata demi kata dan ketepatan harakat secara berurutan...');
+      await new Promise((r) => setTimeout(r, 250));
 
       applyTranscriptEvaluation(capturedTranscript, duration);
     } finally {
@@ -2046,13 +2170,6 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
 
           <div className="flex items-center gap-1.5 sm:gap-2 flex-wrap justify-end shrink-0">
             <button
-              onClick={onBack}
-              className="px-3 py-1.5 rounded-full bg-white/10 hover:bg-white/20 text-white text-xs font-bold transition-all flex items-center gap-1 cursor-pointer"
-            >
-              <span className="material-symbols-outlined text-[15px]">arrow_back</span>
-              <span>Dashboard HX</span>
-            </button>
-            <button
               onClick={() => setDeptHxViewMode('students')}
               className="px-3 py-1.5 rounded-full bg-[#c1ecd4] hover:bg-[#a0dbb9] text-[#002114] text-xs font-bold transition-all flex items-center gap-1 cursor-pointer shadow-xs"
             >
@@ -2092,84 +2209,209 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
       )}
 
       {/* Compact Surah & Ayah Range Selection Bar */}
-      <div className="bg-white rounded-2xl p-3 sm:p-3.5 shadow-sm border border-[#1b4332]/10 space-y-2.5">
-        <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-center">
-          <div className="sm:col-span-5 relative">
-            <span className="material-symbols-outlined absolute left-3 top-1/2 -translate-y-1/2 text-[18px] text-[#414844]">
-              search
-            </span>
-            <input
-              type="text"
-              value={surahSearchQuery}
-              onChange={(e) => {
-                const val = e.target.value;
-                setSurahSearchQuery(val);
-                // If user types e.g. "al baqoroh ayat 1-5", auto-select matching surah and apply range
-                const rangeMatch = val.match(/(\d+)\s*[-–]\s*(\d+)/);
-                const normVal = normalizeSurahLatinSearch(val);
-                if (normVal.length >= 4) {
-                  const found = RECITATION_AYAHS.find((item) =>
-                    normalizeSurahLatinSearch(formatCleanSurahName(item.surahName)).includes(normVal)
-                  );
-                  if (found && (found.id !== selectedAyahId || rangeMatch)) {
-                    const sNum = rangeMatch
-                      ? Math.max(1, Math.min(parseInt(rangeMatch[1], 10), found.ayahNumber))
-                      : found.id !== selectedAyahId
-                      ? 1
-                      : startAyahNum;
-                    const eNum = rangeMatch
-                      ? Math.max(sNum, Math.min(parseInt(rangeMatch[2], 10), found.ayahNumber))
-                      : found.id !== selectedAyahId
-                      ? found.ayahNumber > 10
-                        ? Math.min(5, found.ayahNumber)
-                        : found.ayahNumber
-                      : endAyahNum;
-                    setSelectedAyahId(found.id);
-                    setStartAyahNum(sNum);
-                    setEndAyahNum(eNum);
-                  }
-                }
-              }}
-              placeholder="Cari surah (misal: Al-Baqarah ayat 1-5, An-Nas)..."
-              className="w-full pl-9 pr-8 py-2 bg-[#f8f9ff] border border-[#1b4332]/15 rounded-xl text-xs text-[#141b2b] placeholder-[#414844]/60 focus:outline-none focus:ring-2 focus:ring-[#00452c]"
-            />
-            {surahSearchQuery && (
-              <button
-                type="button"
-                onClick={() => setSurahSearchQuery('')}
-                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[#414844] hover:text-[#141b2b]"
-              >
-                <span className="material-symbols-outlined text-[16px]">close</span>
-              </button>
-            )}
-          </div>
-
-          <div className="sm:col-span-7 relative">
-            <select
-              value={selectedAyahId}
-              onChange={(e) => handleSelectAyah(e.target.value)}
-              className="w-full pl-3 pr-8 py-2 bg-[#012d1d] border border-[#012d1d] rounded-xl text-xs font-bold text-[#fed488] appearance-none focus:outline-none focus:ring-2 focus:ring-[#00452c] cursor-pointer"
-            >
-              {filteredSurahs.map((item) => {
-                const cleanName = formatCleanSurahName(item.surahName);
-                const cleanWordCount = item.words.filter(
-                  (w) => !/^[\u06D6-\u06ED\u06DD\u06DE\u06E9]+$/.test(w.arabic)
-                ).length;
-                return (
-                  <option
-                    key={item.id}
-                    value={item.id}
-                    className="bg-[#012d1d] text-white py-1.5 font-medium"
-                  >
-                    {cleanName} - {item.ayahNumber} Ayat - {cleanWordCount} Kata
-                  </option>
-                );
-              })}
-            </select>
-            <div className="absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none text-[#fed488] flex items-center">
-              <span className="material-symbols-outlined text-[20px]">arrow_drop_down</span>
+      <div className="bg-white rounded-2xl p-3.5 sm:p-4 shadow-sm border border-[#1b4332]/10 space-y-3">
+        {/* Custom Elegant 114-Surah Selector Dropdown */}
+        <div className="relative" ref={surahDropdownRef}>
+          <button
+            type="button"
+            onClick={() => setIsSurahDropdownOpen((prev) => !prev)}
+            aria-expanded={isSurahDropdownOpen}
+            aria-haspopup="listbox"
+            className="w-full flex items-center justify-between gap-3 px-4 py-3 bg-[#012d1d] hover:bg-[#053825] border border-[#1b4332]/30 rounded-2xl text-left transition-all cursor-pointer group focus:outline-none focus:ring-2 focus:ring-[#00452c]/50"
+          >
+            <div className="flex items-center gap-3.5 min-w-0">
+              <div className="w-10 h-10 rounded-xl bg-[#fed488]/12 border border-[#fed488]/25 flex items-center justify-center shrink-0">
+                <span className="text-sm font-bold text-[#fed488] tabular-nums">
+                  {String(selectedCatalogSurah.surahNumber).padStart(2, '0')}
+                </span>
+              </div>
+              <div className="min-w-0">
+                <div className="flex items-center gap-2">
+                  <span className="text-[15px] font-bold text-[#fed488] truncate tracking-tight">
+                    {selectedCatalogSurah.surahName}
+                  </span>
+                  {isLoadingSurah && (
+                    <span className="material-symbols-outlined text-[15px] text-[#fed488] animate-spin">
+                      progress_activity
+                    </span>
+                  )}
+                </div>
+                <p className="text-[11px] text-[#c1ecd4]/80 font-medium truncate mt-0.5">
+                  {selectedCatalogSurah.revelationType} · {selectedCatalogSurah.ayahNumber} Ayat ·{' '}
+                  {selectedCatalogSurah.wordCount.toLocaleString('id-ID')} Kata
+                </p>
+              </div>
             </div>
-          </div>
+
+            <div className="flex items-center gap-3 shrink-0">
+              <span
+                className="font-amiri text-xl sm:text-2xl text-[#fed488]/95 leading-none hidden xs:inline"
+                dir="rtl"
+              >
+                {selectedCatalogSurah.surahArabic}
+              </span>
+              <span
+                className={`material-symbols-outlined text-[22px] text-[#fed488] transition-transform duration-200 ${
+                  isSurahDropdownOpen ? 'rotate-180' : ''
+                }`}
+              >
+                expand_more
+              </span>
+            </div>
+          </button>
+
+          {isSurahDropdownOpen && (
+            <div
+              role="listbox"
+              aria-label="Daftar 114 Surah Al-Qur'an"
+              className="absolute left-0 right-0 top-[calc(100%+8px)] z-50 bg-white rounded-2xl border border-[#1b4332]/15 shadow-[0_20px_50px_-14px_rgba(1,45,29,0.22)] overflow-hidden"
+            >
+              {/* Search & Filter Header */}
+              <div className="p-3 bg-[#f8f9ff] border-b border-[#1b4332]/10 space-y-2.5">
+                <div className="relative">
+                  <span className="material-symbols-outlined absolute left-3 top-1/2 -translate-y-1/2 text-[18px] text-[#414844]">
+                    search
+                  </span>
+                  <input
+                    ref={surahSearchInputRef}
+                    type="text"
+                    value={surahSearchQuery}
+                    onChange={(e) => setSurahSearchQuery(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && filteredSurahs.length > 0) {
+                        e.preventDefault();
+                        handleSelectAyah(filteredSurahs[0].id);
+                      }
+                    }}
+                    placeholder="Cari nama surah, nomor 1–114, atau ayat (cth: Yasin 1-10)..."
+                    className="w-full pl-9 pr-9 py-2.5 bg-white border border-[#1b4332]/15 rounded-xl text-xs text-[#141b2b] placeholder-[#414844]/60 focus:outline-none focus:ring-2 focus:ring-[#00452c]"
+                  />
+                  {surahSearchQuery && (
+                    <button
+                      type="button"
+                      onClick={() => setSurahSearchQuery('')}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[#414844] hover:text-[#141b2b] p-0.5 cursor-pointer"
+                      aria-label="Bersihkan pencarian"
+                    >
+                      <span className="material-symbols-outlined text-[16px]">close</span>
+                    </button>
+                  )}
+                </div>
+
+                {/* Filter Tabs (Clean Typographic Segmentation) */}
+                <div className="flex items-center gap-4 border-b border-[#1b4332]/8 px-1">
+                  {[
+                    { key: 'all', label: 'Semua Surah (114)' },
+                    { key: 'juz30', label: 'Juz 30 (78–114)' },
+                    { key: 'pilihan', label: 'Surah Pilihan' }
+                  ].map((tab) => {
+                    const isActiveTab = surahFilterGroup === tab.key;
+                    return (
+                      <button
+                        key={tab.key}
+                        type="button"
+                        onClick={() => setSurahFilterGroup(tab.key as 'all' | 'juz30' | 'pilihan')}
+                        className={`pb-2 text-[11px] font-semibold transition-colors border-b-2 -mb-[1px] cursor-pointer whitespace-nowrap ${
+                          isActiveTab
+                            ? 'border-[#00452c] text-[#012d1d]'
+                            : 'border-transparent text-[#414844]/75 hover:text-[#012d1d]'
+                        }`}
+                      >
+                        {tab.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Scrollable Ordered Surah List (1 -> 114) */}
+              <div className="max-h-[340px] overflow-y-auto divide-y divide-[#f1f3ff]">
+                {filteredSurahs.length === 0 ? (
+                  <div className="py-10 px-4 text-center space-y-1.5">
+                    <span className="material-symbols-outlined text-[28px] text-[#414844]/40">
+                      menu_book
+                    </span>
+                    <p className="text-xs font-semibold text-[#141b2b]">
+                      Surah tidak ditemukan
+                    </p>
+                    <p className="text-[11px] text-[#414844]">
+                      Coba ketik nomor 1–114 atau nama latin seperti Al-Kahfi, Yasin, atau Al-Mulk.
+                    </p>
+                  </div>
+                ) : (
+                  filteredSurahs.map((item) => {
+                    const isSelected = item.id === selectedAyahId;
+                    return (
+                      <button
+                        key={item.id}
+                        ref={isSelected ? activeSurahItemRef : undefined}
+                        type="button"
+                        role="option"
+                        aria-selected={isSelected}
+                        onClick={() => handleSelectAyah(item.id)}
+                        className={`w-full px-4 py-3 flex items-center justify-between gap-3 text-left transition-colors cursor-pointer ${
+                          isSelected
+                            ? 'bg-[#eff7f3] border-l-[3px] border-l-[#00452c]'
+                            : 'hover:bg-[#f8f9ff] border-l-[3px] border-l-transparent'
+                        }`}
+                      >
+                        <div className="flex items-center gap-3 min-w-0">
+                          <span
+                            className={`w-8 text-center text-xs font-bold tabular-nums shrink-0 ${
+                              isSelected ? 'text-[#00452c]' : 'text-[#414844]/70'
+                            }`}
+                          >
+                            {item.surahNumber}.
+                          </span>
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-1.5">
+                              <span
+                                className={`text-[13px] font-bold truncate ${
+                                  isSelected ? 'text-[#012d1d]' : 'text-[#141b2b]'
+                                }`}
+                              >
+                                {item.surahName}
+                              </span>
+                            </div>
+                            <p className="text-[11px] text-[#414844]/80 truncate mt-0.5">
+                              {item.revelationType} · {item.ayahNumber} Ayat ·{' '}
+                              {item.wordCount.toLocaleString('id-ID')} Kata
+                            </p>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-2.5 shrink-0">
+                          <span
+                            className={`font-amiri text-xl leading-none ${
+                              isSelected ? 'text-[#00452c]' : 'text-[#141b2b]/85'
+                            }`}
+                            dir="rtl"
+                          >
+                            {item.surahArabic}
+                          </span>
+                          {isSelected && (
+                            <span className="material-symbols-outlined text-[18px] text-[#00452c]">
+                              check_circle
+                            </span>
+                          )}
+                        </div>
+                      </button>
+                    );
+                  })
+                )}
+              </div>
+
+              {/* Quiet Footer Summary */}
+              <div className="px-4 py-2 bg-[#f8f9ff] border-t border-[#1b4332]/10 flex items-center justify-between text-[11px] text-[#414844]">
+                <span>
+                  Menampilkan {filteredSurahs.length} dari {ALL_QURAN_SURAHS.length} surah (Urut 1–114)
+                </span>
+                <span className="hidden sm:inline text-[#414844]/70">
+                  Enter untuk pilih · Esc tutup
+                </span>
+              </div>
+            </div>
+          )}
         </div>
 
         {/* Ayah Range Selector Row (Tentukan Jumlah / Batas Ayat, misal Ayat 1-5) */}
@@ -2287,20 +2529,19 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
           </div>
 
           <span className="text-[11px] font-bold text-[#00452c] bg-[#c1ecd4]/60 px-2.5 py-1 rounded-full">
-            {currentAyah.surahName} - {activeAyahRangeLabel} - {currentAyah.words.length} Kata
+            surat {selectedCatalogSurah.surahName} - Ayat{' '}
+            {effectiveStartAyah === effectiveEndAyah
+              ? effectiveStartAyah
+              : `${effectiveStartAyah} sampai ${effectiveEndAyah}`}{' '}
+            - {currentAyah.words.length} kata
           </span>
         </div>
       </div>
 
       {/* Main Target Ayah & Recitation Input Card */}
       <section className="bg-white rounded-2xl p-4 sm:p-5 shadow-sm border border-[#1b4332]/10 space-y-4">
-        {/* Header: Surah Name & Audio Qari Reference */}
-        <div className="flex items-center justify-between gap-2 flex-wrap pb-3 border-b border-[#f1f3ff]">
-          <div className="flex items-center gap-2 flex-wrap">
-            <span className="text-xs text-[#012d1d] bg-[#c1ecd4] px-3 py-1 rounded-full font-bold">
-              {currentAyah.surahName} - {activeAyahRangeLabel} - {currentAyah.words.length} Kata
-            </span>
-          </div>
+        {/* Header: Audio Qari Reference */}
+        <div className="flex items-center justify-end gap-2 flex-wrap pb-3 border-b border-[#f1f3ff]">
 
           <button
             type="button"

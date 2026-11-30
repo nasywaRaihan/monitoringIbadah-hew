@@ -373,7 +373,7 @@ export const LeaderboardScreen: React.FC<LeaderboardScreenProps> = ({
         >
           <span className="material-symbols-outlined text-[17px]">public</span>
           <span>
-            {isDeptHX ? 'Nasional (Seluruh Karyawan)' : 'Nasional & Global'}
+            Global
           </span>
         </button>
       </div>
@@ -615,7 +615,7 @@ export const LeaderboardScreen: React.FC<LeaderboardScreenProps> = ({
                 </h3>
                 <p className="text-[11px] text-[#717973] leading-snug mt-0.5">
                   {scope === 'global'
-                    ? `Menampilkan total ${nationalLeaderboard.length} karyawan terakumulasi dari seluruh halaqah se-Indonesia`
+                    ? `Menampilkan total ${nationalLeaderboard.length} karyawan terakumulasi dari seluruh halaqah`
                     : `Menampilkan ${singleHalaqahLeaderboard.length} santri aktif terdaftar pada ${activeHalaqahTarget}`}
                 </p>
               </div>

@@ -2,7 +2,15 @@ import { RECITATION_AYAHS, RecitationAyah, AyahWord } from '../data/recitationVe
 
 export interface DetectedTajweedRule {
   name: string;
-  category: 'Ghunnah' | 'Nun Sukun & Tanwin' | 'Mim Sukun' | 'Qalqalah' | 'Alif Lam' | 'Mad' | 'Tafkhim & Tarqiq';
+  category:
+    | 'Ghunnah'
+    | 'Nun Sukun & Tanwin'
+    | 'Mim Sukun'
+    | 'Qalqalah'
+    | 'Alif Lam'
+    | 'Mad'
+    | 'Tafkhim & Tarqiq'
+    | 'Huruf Lin';
   description: string;
   colorClass: string;
 }
@@ -30,33 +38,101 @@ const IDGHAM_BILAGHUNNAH_LETTERS = new Set(['ل', 'ر']);
 const IDZHAR_HALQI_LETTERS = new Set(['ء', 'أ', 'إ', 'آ', 'ه', 'ع', 'ح', 'غ', 'خ']);
 const QALQALAH_LETTERS = new Set(['ق', 'ط', 'ب', 'ج', 'د']);
 const SYAMSIYAH_LETTERS = new Set(['ت', 'ث', 'د', 'ذ', 'ر', 'ز', 'س', 'ش', 'ص', 'ض', 'ط', 'ظ', 'ل', 'ن']);
-const QAMARIYAH_LETTERS = new Set(['ا', 'أ', 'إ', 'آ', 'ب', 'ج', 'ح', 'خ', 'ع', 'غ', 'ف', 'ق', 'ك', 'م', 'و', 'ه', 'ي']);
+const QAMARIYAH_LETTERS = new Set(['ء', 'أ', 'إ', 'آ', 'ا', 'ب', 'ج', 'ح', 'خ', 'ع', 'غ', 'ف', 'ق', 'ك', 'م', 'و', 'ه', 'ي']);
 
-function getFirstBaseArabicLetter(word?: string): string {
-  if (!word) return '';
-  const stripped = word.replace(/[\u064B-\u065F\u0670\u06D6-\u06ED\u0640\s]/g, '');
-  // If starts with Alif Wasl + Lam (ال), return first letter, or for nun sukun across word return actual first pronounced letter
-  if (stripped.startsWith('ال') && stripped.length >= 3) {
-    return stripped[1];
-  }
-  return stripped[0] || '';
-}
-
-function getLastBaseArabicLetter(word?: string): string {
-  if (!word) return '';
-  const stripped = word.replace(/[\u064B-\u065F\u0670\u06D6-\u06ED\u0640\s]/g, '');
-  return stripped[stripped.length - 1] || '';
+interface ArabicLetterToken {
+  char: string;
+  marks: string;
 }
 
 /**
- * Automatically detects Quranic Tajwid rules present in an Arabic word (and across word boundary to nextWord).
+ * Tokenize an Uthmani Arabic word into base letters and their attached diacritic/orthographic marks.
+ */
+function tokenizeArabicWordLetters(word: string): ArabicLetterToken[] {
+  const tokens: ArabicLetterToken[] = [];
+  if (!word) return tokens;
+  const cleaned = word.replace(/[\u0640\s]/g, '');
+  for (const ch of cleaned) {
+    if (/[\u0621-\u063A\u0641-\u064A\u066E-\u066F\u0671]/.test(ch)) {
+      tokens.push({ char: ch, marks: '' });
+    } else if (tokens.length > 0) {
+      tokens[tokens.length - 1].marks += ch;
+    }
+  }
+  return tokens;
+}
+
+function getFirstBaseArabicLetter(word?: string): string {
+  if (!word) return '';
+  const tokens = tokenizeArabicWordLetters(word);
+  if (tokens.length === 0) return '';
+  // If starts with Alif Wasl + Lam (ال / ٱل), return 'ل'
+  if (
+    tokens.length >= 3 &&
+    (tokens[0].char === 'ا' || tokens[0].char === 'ٱ') &&
+    tokens[1].char === 'ل'
+  ) {
+    return 'ل';
+  }
+  // If starts with bare Alif 'ا' that is NOT Alif Lam (e.g. انزل without hamzah), treat as Hamzah 'أ'
+  if (tokens[0].char === 'ا') {
+    return 'أ';
+  }
+  return tokens[0].char;
+}
+
+function doesWordEndWithKasrah(word?: string): boolean {
+  if (!word) return false;
+  const tokens = tokenizeArabicWordLetters(word);
+  if (tokens.length === 0) return false;
+  const last = tokens[tokens.length - 1];
+  return last.marks.includes('\u0650') || last.marks.includes('\u064D');
+}
+
+function doesWordEndWithNunOrTanwin(word?: string): boolean {
+  if (!word) return false;
+  const tokens = tokenizeArabicWordLetters(word);
+  if (tokens.length === 0) return false;
+  const last = tokens[tokens.length - 1];
+  const prev = tokens.length >= 2 ? tokens[tokens.length - 2] : null;
+  const hasTanwin =
+    /[\u064B\u064C\u064D\u08F0-\u08F2]/.test(last.marks) ||
+    Boolean(
+      prev &&
+        (last.char === 'ا' || last.char === 'ى') &&
+        /[\u064B\u064C\u064D\u08F0-\u08F2]/.test(prev.marks)
+    );
+  const hasNunSukun =
+    last.char === 'ن' &&
+    !/[\u064E\u064F\u0650\u064B\u064C\u064D\u0651\u0670\u0653]/.test(last.marks);
+  return hasTanwin || hasNunSukun;
+}
+
+function doesWordEndWithMimSukun(word?: string): boolean {
+  if (!word) return false;
+  const tokens = tokenizeArabicWordLetters(word);
+  if (tokens.length === 0) return false;
+  const last = tokens[tokens.length - 1];
+  return (
+    last.char === 'م' &&
+    !/[\u064E\u064F\u0650\u064B\u064C\u064D\u0651\u0670\u0653]/.test(last.marks)
+  );
+}
+
+/**
+ * Automatically detects Quranic Tajwid rules present in an Uthmani Arabic word
+ * (considering previous word context, next word boundary, and waqaf at end of verse).
  */
 export function detectWordTajweedRules(
   wordArabic: string,
   nextWordArabic?: string,
-  isEndOfVerse: boolean = false
+  isEndOfVerse: boolean = false,
+  prevWordArabic?: string
 ): DetectedTajweedRule[] {
   if (!wordArabic) return [];
+  const letters = tokenizeArabicWordLetters(wordArabic);
+  if (letters.length === 0) return [];
+
   const rules: DetectedTajweedRule[] = [];
   const addRule = (rule: DetectedTajweedRule) => {
     if (!rules.some((r) => r.name === rule.name)) {
@@ -64,96 +140,220 @@ export function detectWordTajweedRules(
     }
   };
 
-  // 1. Ghunnah Musyaddadah (نّ atau مّ)
-  if (/ن[\u064B-\u0650]*\u0651|\u0651[\u064B-\u0650]*ن/.test(wordArabic) || /نّ/.test(wordArabic)) {
-    addRule({
-      name: 'Ghunnah Musyaddadah (نّ)',
-      category: 'Ghunnah',
-      description: 'Tahan dengung (ghunnah) pada huruf Nun bertasydid selama 2 harakat di pangkal hidung.',
-      colorClass: 'bg-pink-100 text-pink-900 border-pink-300'
-    });
-  }
-  if (/م[\u064B-\u0650]*\u0651/.test(wordArabic) || /مّ/.test(wordArabic)) {
-    addRule({
-      name: 'Ghunnah Musyaddadah (مّ)',
-      category: 'Ghunnah',
-      description: 'Tahan dengung (ghunnah) pada huruf Mim bertasydid selama 2 harakat dengan merapatkan bibir.',
-      colorClass: 'bg-pink-100 text-pink-900 border-pink-300'
-    });
-  }
+  // Check if word is Lafaz Jalalah (اللَّه / ٱللَّه / لِلَّهِ / بِاللَّهِ / وَاللَّهِ / فَاللَّهِ / تَاللَّهِ / اللَّهُمَّ)
+  const strippedBase = letters.map((l) => l.char).join('');
+  const isLafazJalalah =
+    /^(?:[وفبتكآ]?[\u0627\u0671]لله(م)?|[وفب]?لله)$/.test(strippedBase) &&
+    wordArabic.includes('\u0651');
 
-  // 2. Alif Lam Syamsiyah & Alif Lam Qamariyah
-  const alMatch = wordArabic.match(/(?:^|[وفبلك][\u064B-\u0650]*)[\u0627\u0671]ل([\u0652]?)\s*([^\u064B-\u065F\u0670])([\u064B-\u065F]*)/);
-  if (alMatch) {
-    const lamSukun = alMatch[1];
-    const afterLamLetter = alMatch[2];
-    const afterLamDiacritics = alMatch[3] || '';
-    if (
-      SYAMSIYAH_LETTERS.has(afterLamLetter) &&
-      (afterLamDiacritics.includes('\u0651') || !lamSukun)
-    ) {
+  // 1. Hukum Lafaz Jalalah (Tafkhim / Tarqiq)
+  if (isLafazJalalah) {
+    const startsWithLiOrBi =
+      (letters[0].char === 'ل' || letters[0].char === 'ب') &&
+      letters[0].marks.includes('\u0650');
+    const precededByKasrah = startsWithLiOrBi || doesWordEndWithKasrah(prevWordArabic);
+
+    if (precededByKasrah) {
       addRule({
-        name: `Alif Lam Syamsiyah (${afterLamLetter})`,
-        category: 'Alif Lam',
-        description: `Leburkan bunyi Lam langsung ke huruf Syamsiyah "${afterLamLetter}" (Idgham Syamsi).`,
-        colorClass: 'bg-amber-100 text-amber-900 border-amber-300'
-      });
-    } else if (QAMARIYAH_LETTERS.has(afterLamLetter) || lamSukun === '\u0652') {
-      addRule({
-        name: `Alif Lam Qamariyah (${afterLamLetter})`,
-        category: 'Alif Lam',
-        description: `Lafalkan huruf Lam Sukun (لْ) secara jelas dan tegas sebelum huruf "${afterLamLetter}" (Idzhar Qamari).`,
+        name: 'Lam Jalalah Tarqiq (Tipis)',
+        category: 'Tafkhim & Tarqiq',
+        description:
+          'Lafalkan Lam pada lafaz Allah secara Tarqiq (tipis/ringan) karena didahului oleh harakat kasrah.',
         colorClass: 'bg-sky-100 text-sky-900 border-sky-300'
+      });
+    } else {
+      addRule({
+        name: 'Lam Jalalah Tafkhim (Tebal)',
+        category: 'Tafkhim & Tarqiq',
+        description:
+          'Lafalkan Lam pada lafaz Allah secara Tafkhim (tebal/menggema) karena berada di awal kalimat atau didahului harakat fathah/dhammah.',
+        colorClass: 'bg-amber-100 text-amber-900 border-amber-300'
       });
     }
   }
 
-  // 3. Hukum Nun Sukun & Tanwin (internal or across word boundary when not stopping at end of verse)
-  // 3a. Internal Nun Sukun (نْ or bare ن before consonant inside word)
-  const cleanChars = Array.from(wordArabic);
-  for (let i = 0; i < cleanChars.length - 1; i++) {
-    if (cleanChars[i] === 'ن') {
-      const next1 = cleanChars[i + 1];
-      const next2 = cleanChars[i + 2] || '';
-      // Iqlab small meem mark (\u06E2 or \u06ED)
-      if (next1 === '\u06E2' || next1 === '\u06ED' || (next1 === '\u0652' && next2 === 'ب') || next1 === 'ب') {
+  // 2. Alif Lam Syamsiyah & Alif Lam Qamariyah (excluding Lafaz Jalalah)
+  let alifLamHandledIndex = -1;
+  if (!isLafazJalalah && letters.length >= 3) {
+    // Check optional proclitic (و, ف, ب, ك, ل) before ال / ٱل, OR لِ + لْ (as in لِّلْمُتَّقِينَ / لِلْعَالَمِينَ)
+    let alStartIdx = -1;
+    let lamIdx = -1;
+
+    if (
+      (letters[0].char === 'ا' || letters[0].char === 'ٱ') &&
+      letters[1].char === 'ل'
+    ) {
+      alStartIdx = 0;
+      lamIdx = 1;
+    } else if (
+      letters.length >= 4 &&
+      ['و', 'ف', 'ب', 'ك', 'ل'].includes(letters[0].char) &&
+      (letters[1].char === 'ا' || letters[1].char === 'ٱ') &&
+      letters[2].char === 'ل'
+    ) {
+      alStartIdx = 1;
+      lamIdx = 2;
+    } else if (
+      letters.length >= 4 &&
+      ['و', 'ف'].includes(letters[0].char) &&
+      ['ب', 'ل', 'ك'].includes(letters[1].char) &&
+      (letters[2].char === 'ا' || letters[2].char === 'ٱ') &&
+      letters[3].char === 'ل'
+    ) {
+      alStartIdx = 2;
+      lamIdx = 3;
+    } else if (
+      letters[0].char === 'ل' &&
+      letters[0].marks.includes('\u0650') &&
+      letters[1].char === 'ل'
+    ) {
+      // e.g. لِّلْمُتَّقِينَ or لِلنَّاسِ
+      alStartIdx = 0;
+      lamIdx = 1;
+    } else if (
+      letters.length >= 4 &&
+      ['و', 'ف'].includes(letters[0].char) &&
+      letters[1].char === 'ل' &&
+      letters[1].marks.includes('\u0650') &&
+      letters[2].char === 'ل'
+    ) {
+      alStartIdx = 1;
+      lamIdx = 2;
+    }
+
+    // Ensure the Alif is Alif Wasl (bare ا or ٱ without Fathah/Kasrah/Dhammah/Maddah)
+    const isGenuineAlifWasl =
+      alStartIdx >= 0 &&
+      (alStartIdx === lamIdx - 1 && letters[alStartIdx].char === 'ل'
+        ? true
+        : !/[\u064E\u064F\u0650\u0653\u0652]/.test(letters[alStartIdx].marks));
+
+    if (isGenuineAlifWasl && lamIdx > 0 && lamIdx + 1 < letters.length) {
+      const lamTok = letters[lamIdx];
+      const afterLamTok = letters[lamIdx + 1];
+
+      // Case 2a: Isim Maushul (الَّذِي, ٱلَّذِينَ, الَّتِي) where Shaddah is placed directly on Lam
+      if (lamTok.marks.includes('\u0651')) {
+        alifLamHandledIndex = lamIdx;
+        addRule({
+          name: 'Alif Lam Syamsiyah (ل)',
+          category: 'Alif Lam',
+          description:
+            'Idgham Syamsi: leburkan Alif Lam langsung ke huruf Lam bertasydid dengan tegas.',
+          colorClass: 'bg-amber-100 text-amber-900 border-amber-300'
+        });
+      } else if (
+        SYAMSIYAH_LETTERS.has(afterLamTok.char) &&
+        (afterLamTok.marks.includes('\u0651') || !lamTok.marks.includes('\u0652'))
+      ) {
+        alifLamHandledIndex = lamIdx + 1;
+        addRule({
+          name: `Alif Lam Syamsiyah (${afterLamTok.char})`,
+          category: 'Alif Lam',
+          description: `Idgham Syamsi: leburkan bunyi Lam langsung ke huruf Syamsiyah "${afterLamTok.char}" yang bertasydid.`,
+          colorClass: 'bg-amber-100 text-amber-900 border-amber-300'
+        });
+      } else if (
+        lamTok.marks.includes('\u0652') &&
+        QAMARIYAH_LETTERS.has(afterLamTok.char)
+      ) {
+        alifLamHandledIndex = lamIdx;
+        addRule({
+          name: `Alif Lam Qamariyah (${afterLamTok.char})`,
+          category: 'Alif Lam',
+          description: `Idzhar Qamari: lafalkan huruf Lam Sukun (لْ) secara jelas dan tegas sebelum huruf Qamariyah "${afterLamTok.char}".`,
+          colorClass: 'bg-sky-100 text-sky-900 border-sky-300'
+        });
+      }
+    }
+  }
+
+  // 3. Ghunnah Musyaddadah (نّ atau مّ)
+  const prevEndsWithNunOrTanwin = doesWordEndWithNunOrTanwin(prevWordArabic);
+  const prevEndsWithMimSukun = doesWordEndWithMimSukun(prevWordArabic);
+
+  for (let i = 0; i < letters.length; i++) {
+    const tok = letters[i];
+    if (tok.char === 'ن' && tok.marks.includes('\u0651')) {
+      // Skip if initial نّ is merely receiving Idgham Bighunnah from previous word's Nun/Tanwin
+      if (i === 0 && prevEndsWithNunOrTanwin) continue;
+      addRule({
+        name: 'Ghunnah Musyaddadah (نّ)',
+        category: 'Ghunnah',
+        description:
+          'Wajib ditahan dengung (ghunnah) pada huruf Nun bertasydid selama 2 harakat di pangkal hidung (khaisyum).',
+        colorClass: 'bg-pink-100 text-pink-900 border-pink-300'
+      });
+    } else if (tok.char === 'م' && tok.marks.includes('\u0651')) {
+      // Skip if initial مّ is merely receiving Idgham Bighunnah / Idgham Mimi from previous word
+      if (i === 0 && (prevEndsWithNunOrTanwin || prevEndsWithMimSukun)) continue;
+      addRule({
+        name: 'Ghunnah Musyaddadah (مّ)',
+        category: 'Ghunnah',
+        description:
+          'Wajib ditahan dengung (ghunnah) pada huruf Mim bertasydid selama 2 harakat dengan merapatkan kedua bibir.',
+        colorClass: 'bg-pink-100 text-pink-900 border-pink-300'
+      });
+    }
+  }
+
+  // 4. Hukum Nun Sukun & Tanwin
+  // 4a. Internal Nun Sukun (inside the same word, i > 0 and i < letters.length - 1)
+  for (let i = 1; i < letters.length - 1; i++) {
+    const tok = letters[i];
+    if (
+      tok.char === 'ن' &&
+      !/[\u064E\u064F\u0650\u064B\u064C\u064D\u0651\u0670\u0653]/.test(tok.marks)
+    ) {
+      const nextChar = letters[i + 1].char;
+      if (tok.marks.includes('\u06E2') || nextChar === 'ب') {
         addRule({
           name: 'Iqlab (نْ → ب)',
           category: 'Nun Sukun & Tanwin',
-          description: 'Ubah bunyi Nun Sukun menjadi Mim samar disertai dengung 2 harakat saat bertemu huruf Ba.',
+          description:
+            'Ubah bunyi Nun Sukun menjadi Mim samar disertai dengung 2 harakat saat bertemu huruf Ba.',
           colorClass: 'bg-purple-100 text-purple-900 border-purple-300'
         });
-      } else if (next1 === '\u0652' && IKHFA_LETTERS.has(next2)) {
+      } else if (IKHFA_LETTERS.has(nextChar)) {
         addRule({
-          name: `Ikhfa' Haqiqi (نْ → ${next2})`,
+          name: `Ikhfa' Haqiqi (نْ → ${nextChar})`,
           category: 'Nun Sukun & Tanwin',
-          description: `Samarkan bunyi Nun Sukun disertai dengung 2 harakat menuju makhraj huruf "${next2}".`,
+          description: `Samarkan bunyi Nun Sukun disertai dengung 2 harakat menuju makhraj huruf "${nextChar}".`,
           colorClass: 'bg-emerald-100 text-emerald-900 border-emerald-300'
         });
-      } else if (!/[\u064B-\u0651\u0670]/.test(next1) && IKHFA_LETTERS.has(next1)) {
+      } else if (IDZHAR_HALQI_LETTERS.has(nextChar)) {
         addRule({
-          name: `Ikhfa' Haqiqi (نْ → ${next1})`,
+          name: `Idzhar Halqi (نْ → ${nextChar})`,
           category: 'Nun Sukun & Tanwin',
-          description: `Samarkan bunyi Nun Sukun disertai dengung 2 harakat menuju makhraj huruf "${next1}".`,
-          colorClass: 'bg-emerald-100 text-emerald-900 border-emerald-300'
-        });
-      } else if (next1 === '\u0652' && IDZHAR_HALQI_LETTERS.has(next2)) {
-        addRule({
-          name: `Idzhar Halqi (نْ → ${next2})`,
-          category: 'Nun Sukun & Tanwin',
-          description: `Lafalkan Nun Sukun dengan jelas tanpa dengung karena bertemu huruf halqi "${next2}".`,
+          description: `Lafalkan Nun Sukun dengan jelas dan tegas tanpa dengung karena bertemu huruf halqi "${nextChar}".`,
           colorClass: 'bg-teal-100 text-teal-900 border-teal-300'
         });
       }
     }
   }
 
-  // 3b. Across word boundary: word ends with Nun Sukun (نْ or bare ن) or Tanwin (ً ٍ ٌ \u064B \u064C \u064D)
-  const hasTrailingTanwin = /[\u064B\u064C\u064D\u08F0-\u08F2][\u0627\u0649]?$/.test(wordArabic);
-  const hasTrailingNunSukun = /ن\u0652?$/.test(wordArabic) && !/ن[\u064E\u064F\u0650\u0651]$/.test(wordArabic);
-  const hasTrailingIqlabMark = /[\u06E2\u06ED]$/.test(wordArabic);
+  // 4b. Across word boundary: word ends with Nun Sukun or Tanwin
+  const lastTok = letters[letters.length - 1];
+  const prevTok = letters.length >= 2 ? letters[letters.length - 2] : null;
 
-  if (!isEndOfVerse && nextWordArabic && (hasTrailingTanwin || hasTrailingNunSukun || hasTrailingIqlabMark)) {
+  const hasTrailingTanwin =
+    /[\u064B\u064C\u064D\u08F0-\u08F2]/.test(lastTok.marks) ||
+    Boolean(
+      prevTok &&
+        (lastTok.char === 'ا' || lastTok.char === 'ى') &&
+        /[\u064B\u064C\u064D\u08F0-\u08F2]/.test(prevTok.marks)
+    );
+  const hasTrailingNunSukun =
+    lastTok.char === 'ن' &&
+    !/[\u064E\u064F\u0650\u064B\u064C\u064D\u0651\u0670\u0653]/.test(lastTok.marks);
+  const hasTrailingIqlabMark =
+    lastTok.marks.includes('\u06E2') || Boolean(prevTok && prevTok.marks.includes('\u06E2'));
+
+  if (
+    !isEndOfVerse &&
+    nextWordArabic &&
+    (hasTrailingTanwin || hasTrailingNunSukun || hasTrailingIqlabMark)
+  ) {
     const nextFirstLetter = getFirstBaseArabicLetter(nextWordArabic);
     const sourceLabel = hasTrailingTanwin ? 'Tanwin' : 'نْ';
 
@@ -175,7 +375,7 @@ export function detectWordTajweedRules(
       addRule({
         name: `Idgham Bighunnah (${sourceLabel} → ${nextFirstLetter})`,
         category: 'Nun Sukun & Tanwin',
-        description: `Leburkan bunyi ${sourceLabel} ke huruf "${nextFirstLetter}" disertai dengung 2 harakat.`,
+        description: `Leburkan bunyi ${sourceLabel} ke huruf "${nextFirstLetter}" disertai dengung (ghunnah) 2 harakat.`,
         colorClass: 'bg-rose-100 text-rose-900 border-rose-300'
       });
     } else if (IDGHAM_BILAGHUNNAH_LETTERS.has(nextFirstLetter)) {
@@ -195,22 +395,44 @@ export function detectWordTajweedRules(
     }
   }
 
-  // 4. Hukum Mim Sukun (مْ)
-  const hasTrailingMimSukun = /م\u0652?$/.test(wordArabic) && !/م[\u064E\u064F\u0650\u0651]$/.test(wordArabic);
+  // 5. Hukum Mim Sukun (مْ)
+  // 5a. Internal Mim Sukun (e.g. الْحَمْدُ, أَنْعَمْتَ, أَمْوَالِهِمْ)
+  for (let i = 1; i < letters.length - 1; i++) {
+    const tok = letters[i];
+    if (tok.char === 'م' && tok.marks.includes('\u0652')) {
+      const nextChar = letters[i + 1].char;
+      if (nextChar !== 'م' && nextChar !== 'ب') {
+        addRule({
+          name: `Idzhar Syafawi (مْ → ${nextChar})`,
+          category: 'Mim Sukun',
+          description: `Lafalkan Mim Sukun (مْ) dengan jelas di bibir tanpa dengung saat bertemu huruf "${nextChar}".`,
+          colorClass: 'bg-cyan-100 text-cyan-900 border-cyan-300'
+        });
+      }
+    }
+  }
+
+  // 5b. Trailing Mim Sukun across word boundary
+  const hasTrailingMimSukun =
+    lastTok.char === 'م' &&
+    !/[\u064E\u064F\u0650\u064B\u064C\u064D\u0651\u0670\u0653]/.test(lastTok.marks);
+
   if (!isEndOfVerse && nextWordArabic && hasTrailingMimSukun) {
     const nextFirst = getFirstBaseArabicLetter(nextWordArabic);
     if (nextFirst === 'ب') {
       addRule({
         name: "Ikhfa' Syafawi (مْ → ب)",
         category: 'Mim Sukun',
-        description: 'Samarkan Mim Sukun dengan dengung 2 harakat di bibir saat bertemu huruf Ba.',
+        description:
+          'Samarkan Mim Sukun dengan dengung 2 harakat di bibir saat bertemu huruf Ba.',
         colorClass: 'bg-fuchsia-100 text-fuchsia-900 border-fuchsia-300'
       });
     } else if (nextFirst === 'م') {
       addRule({
         name: 'Idgham Mimi (مْ → م)',
         category: 'Mim Sukun',
-        description: 'Leburkan Mim Sukun ke huruf Mim berikutnya disertai dengung 2 harakat.',
+        description:
+          'Leburkan Mim Sukun ke huruf Mim berikutnya disertai dengung 2 harakat.',
         colorClass: 'bg-pink-100 text-pink-900 border-pink-300'
       });
     } else if (nextFirst) {
@@ -223,97 +445,443 @@ export function detectWordTajweedRules(
     }
   }
 
-  // 5. Qalqalah (Sugra & Kubra on قطبجد)
-  // 5a. Qalqalah Sugra: any قطبجد with sukun \u0652 inside word
-  for (let i = 0; i < cleanChars.length; i++) {
-    const ch = cleanChars[i];
-    if (QALQALAH_LETTERS.has(ch) && cleanChars[i + 1] === '\u0652') {
-      const isAtVeryEnd = i >= cleanChars.length - 2;
-      if (!isAtVeryEnd || !isEndOfVerse) {
+  // 6. Hukum Qalqalah (Sugra & Kubra pada قطبجد)
+  for (let i = 0; i < letters.length; i++) {
+    const tok = letters[i];
+    if (QALQALAH_LETTERS.has(tok.char) && tok.marks.includes('\u0652')) {
+      const isLastLetterAtEndOfVerse = i === letters.length - 1 && isEndOfVerse;
+      if (!isLastLetterAtEndOfVerse) {
         addRule({
-          name: `Qalqalah Sugra (${ch}ْ)`,
+          name: `Qalqalah Sugra (${tok.char}ْ)`,
           category: 'Qalqalah',
-          description: `Pantulkan bunyi huruf Qalqalah "${ch}" secara ringan di tengah bacaan.`,
+          description: `Pantulkan bunyi huruf Qalqalah "${tok.char}" secara ringan di tengah bacaan.`,
           colorClass: 'bg-orange-100 text-orange-900 border-orange-300'
         });
       }
     }
   }
-  // 5b. Qalqalah Kubra: word is at end of verse (waqaf) and ends with one of قطبجد
+
   if (isEndOfVerse) {
-    const lastBase = getLastBaseArabicLetter(wordArabic);
-    if (QALQALAH_LETTERS.has(lastBase)) {
+    // At end of verse (waqaf), check final consonant (unless word ends with Fathatan + Alif ـًا which becomes Mad 'Iwadh)
+    const isMadIwadhEnding =
+      (lastTok.char === 'ا' || lastTok.char === 'ى') &&
+      Boolean(prevTok && /[\u064B\u08F0]/.test(prevTok.marks));
+    if (!isMadIwadhEnding && QALQALAH_LETTERS.has(lastTok.char)) {
       addRule({
-        name: `Qalqalah Kubra (${lastBase})`,
+        name: `Qalqalah Kubra (${lastTok.char})`,
         category: 'Qalqalah',
-        description: `Pantulkan huruf Qalqalah "${lastBase}" dengan pantulan kuat dan jelas saat waqaf di akhir ayat.`,
+        description: `Pantulkan huruf Qalqalah "${lastTok.char}" dengan pantulan kuat dan jelas karena disukunkan saat waqaf di akhir ayat.`,
         colorClass: 'bg-orange-100 text-orange-900 border-orange-300'
       });
     }
   }
 
-  // 6. Hukum Mad (Panjang Pendek)
-  // 6a. Mad Wajib Muttashil / Mad Jaiz Munfashil / Mad Lazim (marked with maddah wave \u0653)
-  if (/\u0653/.test(wordArabic)) {
-    const nextFirst = getFirstBaseArabicLetter(nextWordArabic);
-    const hasInternalHamzahAfterMad = /\u0653.*[ءأإؤئ]/.test(wordArabic);
-    if (hasInternalHamzahAfterMad) {
+  // 7. Hukum Ra' (Tafkhim & Tarqiq)
+  for (let i = 0; i < letters.length; i++) {
+    const tok = letters[i];
+    if (tok.char !== 'ر') continue;
+    const isFinalAtWaqaf = isEndOfVerse && i === letters.length - 1;
+
+    if (isFinalAtWaqaf) {
+      const beforeRa = i > 0 ? letters[i - 1] : null;
+      const twoBeforeRa = i > 1 ? letters[i - 2] : null;
+      const precededByYaOrKasrah =
+        Boolean(
+          beforeRa &&
+            (beforeRa.char === 'ي' ||
+              beforeRa.marks.includes('\u0650') ||
+              (beforeRa.marks.includes('\u0652') &&
+                twoBeforeRa &&
+                twoBeforeRa.marks.includes('\u0650')))
+        );
+      if (precededByYaOrKasrah) {
+        addRule({
+          name: "Ra' Tarqiq (Tipis)",
+          category: 'Tafkhim & Tarqiq',
+          description:
+            'Lafalkan huruf Ra secara tipis (Tarqiq) saat waqaf karena didahului Ya sukun atau kasrah.',
+          colorClass: 'bg-sky-50 text-sky-900 border-sky-200'
+        });
+      } else {
+        addRule({
+          name: "Ra' Tafkhim (Tebal)",
+          category: 'Tafkhim & Tarqiq',
+          description:
+            'Lafalkan huruf Ra secara tebal (Tafkhim) saat waqaf karena didahului fathah, dhammah, atau mad alif/waw.',
+          colorClass: 'bg-amber-50 text-amber-900 border-amber-200'
+        });
+      }
+    } else if (tok.marks.includes('\u0650') || tok.marks.includes('\u064D')) {
       addRule({
-        name: 'Mad Wajib Muttashil (4-5 Harakat)',
-        category: 'Mad',
-        description: 'Panjangkan bacaan mad selama 4 hingga 5 harakat karena bertemu Hamzah dalam satu kata.',
-        colorClass: 'bg-violet-100 text-violet-900 border-violet-300'
+        name: "Ra' Tarqiq (Tipis)",
+        category: 'Tafkhim & Tarqiq',
+        description: 'Lafalkan huruf Ra secara tipis (Tarqiq) karena berharakat kasrah.',
+        colorClass: 'bg-sky-50 text-sky-900 border-sky-200'
       });
-    } else if (nextFirst === 'أ' || nextFirst === 'إ' || nextFirst === 'آ' || nextFirst === 'ء' || nextFirst === 'ا') {
+    } else if (
+      tok.marks.includes('\u064E') ||
+      tok.marks.includes('\u064F') ||
+      tok.marks.includes('\u064B') ||
+      tok.marks.includes('\u064C') ||
+      tok.marks.includes('\u0670')
+    ) {
       addRule({
-        name: 'Mad Jaiz Munfashil (4-5 Harakat)',
+        name: "Ra' Tafkhim (Tebal)",
+        category: 'Tafkhim & Tarqiq',
+        description:
+          'Lafalkan huruf Ra secara tebal (Tafkhim) karena berharakat fathah atau dhammah.',
+        colorClass: 'bg-amber-50 text-amber-900 border-amber-200'
+      });
+    } else if (tok.marks.includes('\u0652')) {
+      const beforeRa = i > 0 ? letters[i - 1] : null;
+      const nextLetter = i + 1 < letters.length ? letters[i + 1] : null;
+      const isNextIstilaWithFathah =
+        Boolean(nextLetter && ['ص', 'ض', 'ط', 'ظ', 'ق', 'غ', 'خ'].includes(nextLetter.char) && !nextLetter.marks.includes('\u0650'));
+      if (beforeRa && beforeRa.marks.includes('\u0650') && !isNextIstilaWithFathah) {
+        addRule({
+          name: "Ra' Tarqiq (Tipis)",
+          category: 'Tafkhim & Tarqiq',
+          description:
+            'Lafalkan huruf Ra Sukun secara tipis (Tarqiq) karena didahului harakat kasrah asli.',
+          colorClass: 'bg-sky-50 text-sky-900 border-sky-200'
+        });
+      } else {
+        addRule({
+          name: "Ra' Tafkhim (Tebal)",
+          category: 'Tafkhim & Tarqiq',
+          description:
+            'Lafalkan huruf Ra Sukun secara tebal (Tafkhim) karena didahului fathah/dhammah atau Hamzah Washal.',
+          colorClass: 'bg-amber-50 text-amber-900 border-amber-200'
+        });
+      }
+    }
+  }
+
+  // 8. Hukum Mad & Huruf Lin
+  const consumedMadTokenIndices = new Set<number>();
+  const isMuqattaat =
+    /^[المصركهيعطسحقن]+$/.test(strippedBase) &&
+    wordArabic.includes('\u0653') &&
+    !/[\u064E\u064F\u0650]/.test(letters[letters.length - 1].marks);
+
+  // 8a. Mad Lazim Harfi (Fawatihus Suwar seperti الٓمٓ)
+  if (isMuqattaat) {
+    addRule({
+      name: 'Mad Lazim Harfi (6 Harakat)',
+      category: 'Mad',
+      description:
+        'Huruf Muqaththa’at (pembuka surah): panjangkan bacaan huruf bertanda mad gelombang selama 6 harakat.',
+      colorClass: 'bg-violet-100 text-violet-900 border-violet-300'
+    });
+  } else {
+    // 8b-1. Detect Mad Lazim Kalimi (6 Harakat) even when Imla'i text omits \u0653 (e.g. الضَّالِّينَ, الحَاقَّةُ, الصَّاخَّةُ)
+    for (let i = 0; i < letters.length - 1; i++) {
+      const tok = letters[i];
+      const nextTok = letters[i + 1];
+      const afterNextTok = letters[i + 2];
+
+      // Case A: Consonant with Dagger Alif (\u0670) directly followed by Shaddah consonant
+      if (tok.marks.includes('\u0670') && nextTok.marks.includes('\u0651')) {
+        consumedMadTokenIndices.add(i);
+        addRule({
+          name: 'Mad Lazim Kalimi (6 Harakat)',
+          category: 'Mad',
+          description:
+            'Panjangkan bacaan mad selama 6 harakat (3 alif) karena huruf mad bertemu huruf bertasydid dalam satu kata.',
+          colorClass: 'bg-violet-100 text-violet-900 border-violet-300'
+        });
+      }
+
+      // Case B: Fathah + bare Alif (or Dhammah + bare Waw / Kasrah + bare Ya) followed by Shaddah consonant (e.g. الضَّالِّينَ)
+      const isBareMadNext =
+        !/[\u064E\u064F\u0650\u064B\u064C\u064D\u0651\u0652\u06DF]/.test(nextTok.marks) &&
+        ((tok.marks.includes('\u064E') && !tok.marks.includes('\u064B') && nextTok.char === 'ا') ||
+          (tok.marks.includes('\u064F') && nextTok.char === 'و') ||
+          (tok.marks.includes('\u0650') && nextTok.char === 'ي'));
+
+      if (isBareMadNext && afterNextTok && afterNextTok.marks.includes('\u0651')) {
+        consumedMadTokenIndices.add(i);
+        consumedMadTokenIndices.add(i + 1);
+        addRule({
+          name: 'Mad Lazim Kalimi (6 Harakat)',
+          category: 'Mad',
+          description:
+            'Panjangkan bacaan mad selama 6 harakat (3 alif) karena huruf mad bertemu huruf bertasydid dalam satu kata.',
+          colorClass: 'bg-violet-100 text-violet-900 border-violet-300'
+        });
+      }
+    }
+
+    // 8b-2. Check syllables with Maddah wave (\u0653): Mad Lazim Kalimi / Mad Wajib Muttashil / Mad Jaiz Munfashil
+    for (let i = 0; i < letters.length; i++) {
+      if (!letters[i].marks.includes('\u0653')) continue;
+      consumedMadTokenIndices.add(i);
+      if (i > 0) consumedMadTokenIndices.add(i - 1);
+      const nextTok = letters[i + 1];
+      const hasRemainingHamzahInSameWord = letters
+        .slice(i + 1)
+        .some((l) => ['ء', 'أ', 'إ', 'ؤ', 'ئ'].includes(l.char));
+
+      if (nextTok && (nextTok.marks.includes('\u0651') || nextTok.marks.includes('\u0652'))) {
+        addRule({
+          name: 'Mad Lazim Kalimi (6 Harakat)',
+          category: 'Mad',
+          description:
+            'Panjangkan bacaan mad selama 6 harakat (3 alif) karena huruf mad bertemu huruf bertasydid/sukun dalam satu kata.',
+          colorClass: 'bg-violet-100 text-violet-900 border-violet-300'
+        });
+      } else if (hasRemainingHamzahInSameWord && !(i <= 1 && ['ه', 'ي'].includes(letters[0].char) && letters[i].marks.includes('\u0670'))) {
+        addRule({
+          name: 'Mad Wajib Muttashil (4-5 Harakat)',
+          category: 'Mad',
+          description:
+            'Panjangkan bacaan mad selama 4 hingga 5 harakat karena huruf mad bertemu Hamzah dalam satu kata.',
+          colorClass: 'bg-violet-100 text-violet-900 border-violet-300'
+        });
+      } else if (!isEndOfVerse) {
+        // If it's Ha Dhamir with \u06E5 or \u06E6 + \u0653, it will be handled by Mad Shilah Thawilah below
+        if (!letters[i].marks.includes('\u06E5') && !letters[i].marks.includes('\u06E6')) {
+          addRule({
+            name: 'Mad Jaiz Munfashil (4-5 Harakat)',
+            category: 'Mad',
+            description:
+              'Panjangkan bacaan mad 4–5 harakat karena huruf mad bertemu Hamzah di awal kata berikutnya.',
+            colorClass: 'bg-violet-100 text-violet-900 border-violet-300'
+          });
+        }
+      }
+    }
+  }
+
+  // 8c. Mad Shilah Qashirah & Mad Shilah Thawilah (Ha Dhamir followed by \u06E5 or \u06E6)
+  if (!isEndOfVerse && (/[\u06E5\u06E6]/.test(wordArabic))) {
+    const nextFirst = getFirstBaseArabicLetter(nextWordArabic);
+    const meetsHamzah =
+      wordArabic.includes('\u0653') || ['ء', 'أ', 'إ', 'آ'].includes(nextFirst);
+    if (meetsHamzah) {
+      addRule({
+        name: 'Mad Shilah Thawilah (4-5 Harakat)',
         category: 'Mad',
-        description: 'Panjangkan bacaan mad 4–5 harakat karena bertemu Hamzah di awal kata berikutnya.',
+        description:
+          'Panjangkan Ha Dhamir (ـهُۥ / ـهِۦ) selama 4–5 harakat karena bertemu huruf Hamzah pada kata berikutnya.',
         colorClass: 'bg-violet-100 text-violet-900 border-violet-300'
       });
     } else {
       addRule({
-        name: 'Mad Far’i (4-6 Harakat)',
+        name: 'Mad Shilah Qashirah (2 Harakat)',
         category: 'Mad',
-        description: 'Panjangkan bacaan mad bertanda gelombang sesuai kadar 4–6 harakat secara konsisten.',
-        colorClass: 'bg-violet-100 text-violet-900 border-violet-300'
+        description:
+          'Panjangkan Ha Dhamir (ـهُۥ / ـهِۦ) selama 2 harakat (1 alif) karena berada di antara dua huruf hidup.',
+        colorClass: 'bg-emerald-50 text-emerald-900 border-emerald-200'
       });
     }
   }
 
-  // 6b. Mad 'Aridh Lissukun at end of verse (long vowel ا/و/ي/\u0670 right before final consonant on waqaf)
-  const strippedDiacriticsKeepDagger = wordArabic.replace(/[\u064B-\u065F\u06D6-\u06ED]/g, '');
-  if (
+  // 8d. Mad Badal (2 Harakat): Hamzah followed by Mad letter (ءَا, آ, إِي, أُو)
+  for (let i = 0; i < letters.length; i++) {
+    const tok = letters[i];
+    const nextTok = letters[i + 1];
+    if (tok.char === 'آ') {
+      consumedMadTokenIndices.add(i);
+      addRule({
+        name: 'Mad Badal (2 Harakat)',
+        category: 'Mad',
+        description: 'Panjangkan bacaan Hamzah Mad (آ / ءَا) selama 2 harakat.',
+        colorClass: 'bg-emerald-50 text-emerald-900 border-emerald-200'
+      });
+    } else if (['ء', 'أ', 'إ'].includes(tok.char)) {
+      if (tok.marks.includes('\u0670') && !tok.marks.includes('\u0653')) {
+        consumedMadTokenIndices.add(i);
+        addRule({
+          name: 'Mad Badal (2 Harakat)',
+          category: 'Mad',
+          description: 'Panjangkan bacaan Hamzah berharakat panjang (ءَا) selama 2 harakat.',
+          colorClass: 'bg-emerald-50 text-emerald-900 border-emerald-200'
+        });
+      } else if (
+        nextTok &&
+        !/[\u064E\u064F\u0650\u064B\u064C\u064D\u0651\u0652\u0653\u06DF]/.test(nextTok.marks)
+      ) {
+        if (
+          (tok.marks.includes('\u064E') && (nextTok.char === 'ا' || nextTok.char === 'ى')) ||
+          (tok.marks.includes('\u0650') && (nextTok.char === 'ي' || nextTok.char === 'ى')) ||
+          (tok.marks.includes('\u064F') && nextTok.char === 'و')
+        ) {
+          consumedMadTokenIndices.add(i);
+          consumedMadTokenIndices.add(i + 1);
+          addRule({
+            name: 'Mad Badal (2 Harakat)',
+            category: 'Mad',
+            description: 'Panjangkan bacaan Hamzah yang diikuti huruf mad selama 2 harakat.',
+            colorClass: 'bg-emerald-50 text-emerald-900 border-emerald-200'
+          });
+        }
+      }
+    }
+  }
+
+  // 8e. Mad 'Iwadh (2 Harakat) at end of verse when stopping on Fathatan + Alif/Ya (ـًا / ـًى)
+  const isMadIwadhAtEnd =
     isEndOfVerse &&
-    strippedDiacriticsKeepDagger.length >= 3 &&
-    /[اوي\u0670]/.test(strippedDiacriticsKeepDagger[strippedDiacriticsKeepDagger.length - 2])
-  ) {
+    ((['ا', 'ى'].includes(lastTok.char) &&
+      Boolean(prevTok && /[\u064B\u08F0]/.test(prevTok.marks))) ||
+      (lastTok.char !== 'ة' && /[\u064B\u08F0]/.test(lastTok.marks) && ['ا', 'ى', 'ء'].includes(lastTok.char)));
+
+  if (isMadIwadhAtEnd) {
+    consumedMadTokenIndices.add(letters.length - 1);
+    if (letters.length >= 2) consumedMadTokenIndices.add(letters.length - 2);
     addRule({
-      name: "Mad 'Aridh Lissukun (2/4/6 Harakat)",
+      name: "Mad 'Iwadh (2 Harakat)",
       category: 'Mad',
-      description: 'Panjangkan huruf mad sebelum huruf terakhir selama 2, 4, atau 6 harakat secara konsisten saat berhenti (waqaf) di akhir ayat.',
+      description:
+        'Ganti bunyi Fathatain (ـًا) di akhir ayat menjadi bacaan panjang الف (aa) selama 2 harakat saat waqaf.',
       colorClass: 'bg-blue-100 text-blue-900 border-blue-300'
-    });
-  } else if (
-    /\u064E[\u0627\u0649]|\u0670|\u064Fو(?!\u0651)|\u0650ي(?!\u0651)|آ/.test(wordArabic)
-  ) {
-    // 6c. Mad Thabi'i (2 Harakat)
-    addRule({
-      name: "Mad Thabi'i (2 Harakat)",
-      category: 'Mad',
-      description: 'Panjangkan bacaan mad asli selama tepat 2 harakat (1 alif), jangan terlalu pendek atau berlebihan.',
-      colorClass: 'bg-emerald-50 text-emerald-900 border-emerald-200'
     });
   }
 
-  // 7. Lafaz Jalalah (اللَّه)
-  if (/اللَّه|ٱللَّه/.test(wordArabic)) {
-    addRule({
-      name: 'Hukum Lafaz Jalalah (اللَّه)',
-      category: 'Tafkhim & Tarqiq',
-      description: 'Lafalkan Lam pada lafaz Allah secara Tafkhim (tebal) setelah fathah/dhammah, atau Tarqiq (tipis) setelah kasrah.',
-      colorClass: 'bg-amber-50 text-amber-900 border-amber-200'
-    });
+  // 8f. Mad Lin (2/4/6 Harakat saat Waqaf) & Harf Lin (Huruf Lin di tengah bacaan)
+  let madLinPenultIdx = -1;
+  for (let i = 0; i < letters.length - 1; i++) {
+    const tok = letters[i];
+    const nextTok = letters[i + 1];
+    if (
+      tok.marks.includes('\u064E') &&
+      !tok.marks.includes('\u064B') &&
+      (nextTok.char === 'و' || nextTok.char === 'ي') &&
+      nextTok.marks.includes('\u0652')
+    ) {
+      if (isEndOfVerse && i + 1 === letters.length - 2) {
+        madLinPenultIdx = i + 1;
+        addRule({
+          name: `Mad Lin (${nextTok.char}ْ — 2/4/6 Harakat)`,
+          category: 'Mad',
+          description: `Panjangkan huruf Lin (${nextTok.char}ْ setelah fathah) selama 2, 4, atau 6 harakat secara lembut saat waqaf di akhir ayat.`,
+          colorClass: 'bg-blue-100 text-blue-900 border-blue-300'
+        });
+      } else {
+        addRule({
+          name: `Harf Lin (${nextTok.char}ْ)`,
+          category: 'Huruf Lin',
+          description: `Lafalkan huruf Lin (${nextTok.char}ْ setelah fathah) dengan lembut dan lunak tanpa dipanjangkan berlebihan.`,
+          colorClass: 'bg-slate-100 text-slate-800 border-slate-300'
+        });
+      }
+    }
+  }
+
+  // 8g. Mad 'Aridh Lissukun (2/4/6 Harakat saat Waqaf di akhir ayat)
+  if (isEndOfVerse && !isMadIwadhAtEnd && !isMuqattaat && letters.length >= 2) {
+    const finalTok = letters[letters.length - 1];
+    // Ensure final letter is a true consonant that becomes sukun on waqaf (not silent alif ا۟ or trailing mad letter)
+    const isFinalSilentAlif =
+      finalTok.char === 'ا' && finalTok.marks.includes('\u06DF');
+    const isFinalMadLetter =
+      (['ا', 'ى'].includes(finalTok.char) && !/[\u064E\u064F\u0650\u064B-\u064D]/.test(finalTok.marks)) ||
+      (finalTok.char === 'و' && !/[\u064E\u064F\u0650\u064B-\u064D\u0651]/.test(finalTok.marks) && prevTok?.marks.includes('\u064F')) ||
+      (finalTok.char === 'ي' && !/[\u064E\u064F\u0650\u064B-\u064D\u0651]/.test(finalTok.marks) && prevTok?.marks.includes('\u0650'));
+
+    if (!isFinalSilentAlif && !isFinalMadLetter && prevTok) {
+      // Check if prevTok has Dagger Alif (\u0670) right before final consonant (e.g. الرَّحْمَٰنِ)
+      if (prevTok.marks.includes('\u0670') && !prevTok.marks.includes('\u0653')) {
+        consumedMadTokenIndices.add(letters.length - 2);
+        addRule({
+          name: "Mad 'Aridh Lissukun (2/4/6 Harakat)",
+          category: 'Mad',
+          description:
+            'Panjangkan bacaan mad sebelum huruf terakhir selama 2, 4, atau 6 harakat secara konsisten karena berhenti (waqaf) di akhir ayat.',
+          colorClass: 'bg-blue-100 text-blue-900 border-blue-300'
+        });
+      } else if (letters.length >= 3 && madLinPenultIdx === -1) {
+        const beforePenult = letters[letters.length - 3];
+        const isPenultBareMad =
+          !/[\u064E\u064F\u0650\u064B\u064C\u064D\u0651\u0652\u0653\u06DF]/.test(prevTok.marks) &&
+          !beforePenult.marks.includes('\u0653');
+
+        const isAlifMad =
+          prevTok.char === 'ا' && beforePenult.marks.includes('\u064E');
+        const isWawMad =
+          prevTok.char === 'و' && beforePenult.marks.includes('\u064F');
+        const isYaMad =
+          (prevTok.char === 'ي' || prevTok.char === 'ى') &&
+          beforePenult.marks.includes('\u0650');
+
+        if (isPenultBareMad && (isAlifMad || isWawMad || isYaMad)) {
+          consumedMadTokenIndices.add(letters.length - 3);
+          consumedMadTokenIndices.add(letters.length - 2);
+          addRule({
+            name: "Mad 'Aridh Lissukun (2/4/6 Harakat)",
+            category: 'Mad',
+            description:
+              'Panjangkan bacaan mad sebelum huruf terakhir selama 2, 4, atau 6 harakat secara konsisten karena berhenti (waqaf) di akhir ayat.',
+            colorClass: 'bg-blue-100 text-blue-900 border-blue-300'
+          });
+        }
+      }
+    }
+  }
+
+  // 8h. Mad Thabi'i (2 Harakat) — check all syllables not already consumed by Mad Wajib/Jaiz/Lazim, Mad Badal, Mad 'Iwadh, or Mad 'Aridh Lissukun
+  if (!isMuqattaat) {
+    for (let i = 0; i < letters.length; i++) {
+      if (consumedMadTokenIndices.has(i)) continue;
+      const tok = letters[i];
+      // Skip Hamzah (already handled by Mad Badal)
+      if (['ء', 'أ', 'إ', 'آ'].includes(tok.char)) continue;
+      // Skip if this token has Maddah wave \u0653 (already handled by Mad Wajib/Jaiz/Lazim)
+      if (tok.marks.includes('\u0653')) continue;
+      // Skip Dagger Alif on Lafaz Jalalah
+      if (isLafazJalalah && tok.char === 'ل') continue;
+
+      const nextTok = letters[i + 1];
+
+      // Type 1: Dagger Alif (\u0670) on consonant
+      if (tok.marks.includes('\u0670')) {
+        addRule({
+          name: "Mad Thabi'i (2 Harakat)",
+          category: 'Mad',
+          description:
+            'Panjangkan bacaan mad asli (thabi’i) selama tepat 2 harakat (1 alif), jangan terlalu pendek atau berlebihan.',
+          colorClass: 'bg-emerald-50 text-emerald-900 border-emerald-200'
+        });
+        break;
+      }
+
+      if (!nextTok || consumedMadTokenIndices.has(i + 1)) continue;
+      // Skip Hamzah Washal inside Alif Lam (e.g. وَالنَّاسِ where و + ا + ل is Alif Lam, not Mad Thabi'i "waa")
+      if (
+        (nextTok.char === 'ا' || nextTok.char === 'ٱ') &&
+        letters[i + 2]?.char === 'ل' &&
+        (i === 0 && ['و', 'ف', 'ب', 'ك', 'ل'].includes(tok.char))
+      ) {
+        continue;
+      }
+      // If nextTok has vowel, sukun, shaddah, maddah \u0653, or silent circle \u06DF (like أُو۟ in أُو۟لَٰٓئِكَ), it is NOT a Mad Thabi'i letter
+      if (/[\u064E\u064F\u0650\u064B\u064C\u064D\u0651\u0652\u0653\u06DF]/.test(nextTok.marks)) {
+        continue;
+      }
+      // Skip Fathatan + Alif (ـًا)
+      if (/[\u064B\u08F0]/.test(tok.marks)) continue;
+
+      const isFathahAlif =
+        tok.marks.includes('\u064E') &&
+        (nextTok.char === 'ا' || nextTok.char === 'ى');
+      const isDhammahWaw =
+        tok.marks.includes('\u064F') && nextTok.char === 'و';
+      const isKasrahYa =
+        tok.marks.includes('\u0650') &&
+        (nextTok.char === 'ي' || nextTok.char === 'ى');
+
+      if (isFathahAlif || isDhammahWaw || isKasrahYa) {
+        addRule({
+          name: "Mad Thabi'i (2 Harakat)",
+          category: 'Mad',
+          description:
+            'Panjangkan bacaan mad asli (thabi’i) selama tepat 2 harakat (1 alif), jangan terlalu pendek atau berlebihan.',
+          colorClass: 'bg-emerald-50 text-emerald-900 border-emerald-200'
+        });
+        break;
+      }
+    }
   }
 
   return rules;
@@ -388,34 +956,163 @@ function computeEditDistance(a: string, b: string): number {
   return dp[m][n];
 }
 
+const HARAKAT_NAMES: Record<string, string> = {
+  '\u064E': 'Fathah (ـَ)',
+  '\u0650': 'Kasrah (ـِ)',
+  '\u064F': 'Dhammah (ـُ)',
+  '\u064B': 'Fathatain (ـً)',
+  '\u064D': 'Kasratain (ـٍ)',
+  '\u064C': 'Dhammatain (ـٌ)',
+  '\u0652': 'Sukun (ـْ)',
+};
+
+function extractPrimaryVowelMark(marks: string): string | null {
+  if (/[\u064B\u08F0]/.test(marks)) return '\u064B';
+  if (/[\u064D\u08F2]/.test(marks)) return '\u064D';
+  if (/[\u064C\u08F1]/.test(marks)) return '\u064C';
+  if (marks.includes('\u064E') || marks.includes('\u0670')) return '\u064E';
+  if (marks.includes('\u0650')) return '\u0650';
+  if (marks.includes('\u064F')) return '\u064F';
+  if (marks.includes('\u0652')) return '\u0652';
+  return null;
+}
+
+function unifyBaseConsonant(ch: string): string {
+  if (/[أإآٱٲٳءؤئ]/.test(ch)) return 'ا';
+  if (ch === 'ة') return 'ه';
+  if (ch === 'ى') return 'ي';
+  return ch;
+}
+
+/**
+ * Compares the harakat (Fathah, Kasrah, Dhammah, Tanwin, Sukun) of a target word and a spoken word
+ * whenever the spoken word contains explicit harakat marks.
+ * Returns null if all explicitly present harakat match (or if the spoken word has no harakat marks),
+ * or a detailed Indonesian explanation if any letter has a wrong harakat.
+ */
+export function compareWordHarakatMismatch(
+  targetWord: string,
+  spokenWord: string,
+  isEndOfVerse: boolean = false
+): string | null {
+  // Only compare harakat if the spoken word actually contains primary vowel/sukun marks
+  if (!/[\u064B-\u0650\u0652\u08F0-\u08F2]/.test(spokenWord)) {
+    return null;
+  }
+
+  // Expand Uthmani dagger alif (\u0670) on non-Alif letters into Fathah + Alif so letter positions align with standard Imla'i
+  const expandDaggerAlif = (w: string) =>
+    w
+      .replace(/([^\u0627\u0649\u064E])\u0670/g, '$1\u064E\u0627')
+      .replace(/\u064E\u0670/g, '\u064E\u0627');
+
+  const rawTargetTokens = tokenizeArabicWordLetters(expandDaggerAlif(targetWord));
+  const rawSpokenTokens = tokenizeArabicWordLetters(expandDaggerAlif(spokenWord));
+
+  // Filter out purely silent Uthmani letters (sifir mustadir \u06DF like trailing ا۟ in كَفَرُوا۟ or و۟ in أُو۟لَٰٓئِكَ)
+  const targetTokens = rawTargetTokens.filter(
+    (t) => !(t.marks.includes('\u06DF') && (t.char === 'ا' || t.char === 'و' || t.char === 'ي'))
+  );
+  const spokenTokens = rawSpokenTokens.filter(
+    (t) => !(t.marks.includes('\u06DF') && (t.char === 'ا' || t.char === 'و' || t.char === 'ي'))
+  );
+
+  // Align consonant tokens sequentially (allowing optional medial Alif differences)
+  let tIdx = 0;
+  let sIdx = 0;
+
+  while (tIdx < targetTokens.length && sIdx < spokenTokens.length) {
+    const tTok = targetTokens[tIdx];
+    const sTok = spokenTokens[sIdx];
+    const uT = unifyBaseConsonant(tTok.char);
+    const uS = unifyBaseConsonant(sTok.char);
+
+    if (uT !== uS) {
+      // If one side has a medial Alif that the other side omits (Uthmani vs Imla'i), advance past the Alif
+      if (uT === 'ا' && tIdx + 1 < targetTokens.length && unifyBaseConsonant(targetTokens[tIdx + 1].char) === uS) {
+        tIdx++;
+        continue;
+      }
+      if (uS === 'ا' && sIdx + 1 < spokenTokens.length && unifyBaseConsonant(spokenTokens[sIdx + 1].char) === uT) {
+        sIdx++;
+        continue;
+      }
+      break;
+    }
+
+    const tVowel = extractPrimaryVowelMark(tTok.marks);
+    const sVowel = extractPrimaryVowelMark(sTok.marks);
+
+    // If spoken letter has an explicit harakat and target letter has a harakat, verify they match
+    if (sVowel && tVowel && sVowel !== tVowel) {
+      const isLastLetter = tIdx === targetTokens.length - 1 && sIdx === spokenTokens.length - 1;
+      // Waqaf rule: stopping at the end of an ayah naturally turns the final vowel into Sukun (or Fathatain into Fathah/Mad 'Iwadh)
+      const isValidWaqafSukun = isEndOfVerse && isLastLetter && sVowel === '\u0652';
+      const isValidMadIwadh =
+        isEndOfVerse &&
+        tIdx >= targetTokens.length - 2 &&
+        tVowel === '\u064B' &&
+        sVowel === '\u064E';
+      // Equivalent Fathah vs Tanwin before silent Alif in some transcriptions only if same base vowel is not contradicted
+      if (!isValidWaqafSukun && !isValidMadIwadh) {
+        const expectedName = HARAKAT_NAMES[tVowel] || 'harakat asli';
+        const actualName = HARAKAT_NAMES[sVowel] || 'harakat berbeda';
+        return `Salah harakat pada huruf "${tTok.char}" dalam kata "${targetWord}": seharusnya dibaca ${expectedName}, tetapi terdengar ${actualName} ("${spokenWord}").`;
+      }
+    }
+
+    tIdx++;
+    sIdx++;
+  }
+
+  return null;
+}
+
 /**
  * Checks whether a target word and a transcribed word are the same word
- * under Rule 2 (ignoring light harakat and Hamzah/Alif/Uthmani orthographic style differences).
+ * under Rule 2 (ignoring light harakat omission from raw ASR, while strictly rejecting
+ * any explicit harakat mismatch such as Fathah vs Kasrah vs Dhammah).
  */
-export function isArabicWordMatch(targetWord: string, spokenWord: string): boolean {
+export function isArabicWordMatch(
+  targetWord: string,
+  spokenWord: string,
+  isEndOfVerse: boolean = false
+): boolean {
   const normTarget = normalizeArabic(targetWord).replace(/\s+/g, '');
   const normSpoken = normalizeArabic(spokenWord).replace(/\s+/g, '');
   if (!normTarget || !normSpoken) return false;
-  if (normTarget === normSpoken) return true;
 
-  // Check if difference is purely Uthmani medial Alif (dagger alif vs Imla'i alif) while all other consonants match in exact order
-  const skelTarget = normalizeArabicSkeleton(targetWord);
-  const skelSpoken = normalizeArabicSkeleton(spokenWord);
-  if (skelTarget.length >= 2 && skelTarget === skelSpoken) {
-    return true;
+  // First check if consonants match
+  let consonantMatches = normTarget === normSpoken;
+  if (!consonantMatches) {
+    const skelTarget = normalizeArabicSkeleton(targetWord);
+    const skelSpoken = normalizeArabicSkeleton(spokenWord);
+    if (skelTarget.length >= 2 && skelTarget === skelSpoken) {
+      consonantMatches = true;
+    }
   }
 
-  return false;
+  if (!consonantMatches) return false;
+
+  // If the spoken word includes harakat (either from phonetic audio evaluation or vocalized transcript),
+  // strictly verify that no harakat was mispronounced!
+  const harakatMismatch = compareWordHarakatMismatch(targetWord, spokenWord, isEndOfVerse);
+  if (harakatMismatch !== null) {
+    return false;
+  }
+
+  return true;
 }
 
 /**
  * Generates a polite, specific Indonesian explanation of the difference between kata_target and kata_terbaca
- * including specific Tajwid rule feedback when applicable.
+ * including specific Harakat and Tajwid rule feedback when applicable.
  */
 export function analyzeWordMismatch(
   kataTarget: string,
   kataTerbaca: string,
-  tajweedRules: DetectedTajweedRule[] = []
+  tajweedRules: DetectedTajweedRule[] = [],
+  isEndOfVerse: boolean = false
 ): string {
   const tajweedSuffix =
     tajweedRules.length > 0
@@ -424,6 +1121,12 @@ export function analyzeWordMismatch(
 
   if (!kataTerbaca || kataTerbaca === '-') {
     return `Kata "${kataTarget}" terlewat (tidak terdengar dalam transkripsi). Mohon dilafalkan secara utuh dan tartil.${tajweedSuffix}`;
+  }
+
+  // Check if the error is specifically a Harakat mismatch on matching consonants
+  const harakatError = compareWordHarakatMismatch(kataTarget, kataTerbaca, isEndOfVerse);
+  if (harakatError) {
+    return `${harakatError}${tajweedSuffix}`;
   }
 
   const normTarget = normalizeArabic(kataTarget).replace(/\s+/g, '');
@@ -502,13 +1205,15 @@ export function evaluateQuranRecitationJSON(params: {
 
   // Pre-compute detected Tajwid rules for each target word (considering cross-word & end-of-verse waqaf)
   const detectedTajweedByIndex: DetectedTajweedRule[][] = rawTargetWords.map((wordArabic, idx) => {
-    const nextWordArabic = rawTargetWords[idx + 1];
     const currentVerseNum = targetAyahWords?.[idx]?.ayahNumber || 1;
     const nextVerseNum = targetAyahWords?.[idx + 1]?.ayahNumber || currentVerseNum;
+    const prevVerseNum = idx > 0 ? targetAyahWords?.[idx - 1]?.ayahNumber || currentVerseNum : -1;
     const isEndOfVerse =
       idx === rawTargetWords.length - 1 ||
       (targetAyahWords && idx + 1 < targetAyahWords.length && nextVerseNum !== currentVerseNum);
-    return detectWordTajweedRules(wordArabic, nextWordArabic, Boolean(isEndOfVerse));
+    const nextWordArabic = !isEndOfVerse ? rawTargetWords[idx + 1] : undefined;
+    const prevWordArabic = idx > 0 && prevVerseNum === currentVerseNum ? rawTargetWords[idx - 1] : undefined;
+    return detectWordTajweedRules(wordArabic, nextWordArabic, Boolean(isEndOfVerse), prevWordArabic);
   });
 
   // Tokenize spoken transcript words
@@ -764,6 +1469,11 @@ export function evaluateQuranRecitationJSON(params: {
     const tajweedList = detectedTajweedByIndex[idx] || [];
     const hukumTajwidLabel = tajweedList.map((r) => r.name).join(' • ');
     const penjelasanTajwidLabel = tajweedList.map((r) => `${r.name}: ${r.description}`).join(' | ');
+    const currentVerseNum = targetAyahWords?.[idx]?.ayahNumber || 1;
+    const nextVerseNum = targetAyahWords?.[idx + 1]?.ayahNumber || currentVerseNum;
+    const isEndOfVerse =
+      idx === N - 1 ||
+      Boolean(targetAyahWords && idx + 1 < targetAyahWords.length && nextVerseNum !== currentVerseNum);
 
     if (!alignedSpoken) {
       skippedCount++;
@@ -771,12 +1481,12 @@ export function evaluateQuranRecitationJSON(params: {
         kata_target: kataTarget,
         kata_terbaca: '-',
         status: 'terlewat',
-        catatan_kesalahan: analyzeWordMismatch(kataTarget, '-', tajweedList),
+        catatan_kesalahan: analyzeWordMismatch(kataTarget, '-', tajweedList, isEndOfVerse),
         hukum_tajwid: hukumTajwidLabel,
         penjelasan_tajwid: penjelasanTajwidLabel,
         daftar_tajwid: tajweedList
       });
-    } else if (isArabicWordMatch(kataTarget, alignedSpoken)) {
+    } else if (isArabicWordMatch(kataTarget, alignedSpoken, isEndOfVerse)) {
       correctCount++;
       detailKata.push({
         kata_target: kataTarget,
@@ -793,7 +1503,7 @@ export function evaluateQuranRecitationJSON(params: {
         kata_target: kataTarget,
         kata_terbaca: alignedSpoken,
         status: 'salah',
-        catatan_kesalahan: analyzeWordMismatch(kataTarget, alignedSpoken, tajweedList),
+        catatan_kesalahan: analyzeWordMismatch(kataTarget, alignedSpoken, tajweedList, isEndOfVerse),
         hukum_tajwid: hukumTajwidLabel,
         penjelasan_tajwid: penjelasanTajwidLabel,
         daftar_tajwid: tajweedList
@@ -1115,3 +1825,265 @@ export function runLocalTarteelModel(
     evaluationJson
   };
 }
+
+export interface AcousticAudioEvalPayload {
+  transkripsi_berharakat?: string;
+  detail_kata?: Array<{
+    kata_target: string;
+    kata_terbaca: string;
+    status: 'benar' | 'salah' | 'terlewat' | string;
+    catatan_kesalahan: string;
+  }>;
+  ringkasan_saran?: string;
+}
+
+/**
+ * Merges server-side acoustic phonetic audio evaluation (which inspects actual spoken harakat,
+ * tasydid, mad length, and makhraj directly from the audio waveform) with our deterministic
+ * Uthmani Tajwid & Harakat verifier.
+ */
+export function buildAcousticEvaluationResult(
+  targetAyah: RecitationAyah,
+  acousticData: AcousticAudioEvalPayload,
+  fallbackTranscript: string = ''
+): LocalEvaluationResult {
+  const targetWords = targetAyah.words || [];
+  const rawTargetWords = targetWords.map((w) => w.arabic);
+  const N = Math.max(1, rawTargetWords.length);
+  const detectedSurah = targetAyah.surahName || 'Surah An-Nas';
+
+  const detectedTajweedByIndex: DetectedTajweedRule[][] = rawTargetWords.map((wordArabic, idx) => {
+    const currentVerseNum = targetWords[idx]?.ayahNumber || 1;
+    const nextVerseNum = targetWords[idx + 1]?.ayahNumber || currentVerseNum;
+    const prevVerseNum = idx > 0 ? targetWords[idx - 1]?.ayahNumber || currentVerseNum : -1;
+    const isEndOfVerse =
+      idx === rawTargetWords.length - 1 ||
+      (idx + 1 < targetWords.length && nextVerseNum !== currentVerseNum);
+    const nextWordArabic = !isEndOfVerse ? rawTargetWords[idx + 1] : undefined;
+    const prevWordArabic = idx > 0 && prevVerseNum === currentVerseNum ? rawTargetWords[idx - 1] : undefined;
+    return detectWordTajweedRules(wordArabic, nextWordArabic, Boolean(isEndOfVerse), prevWordArabic);
+  });
+
+  const detailKata: DetailKataEvaluasi[] = [];
+  let correctCount = 0;
+  let wrongCount = 0;
+  let skippedCount = 0;
+
+  for (let idx = 0; idx < rawTargetWords.length; idx++) {
+    const kataTarget = rawTargetWords[idx];
+    const aiItem = acousticData.detail_kata?.[idx];
+    const tajweedList = detectedTajweedByIndex[idx] || [];
+    const hukumTajwidLabel = tajweedList.map((r) => r.name).join(' • ');
+    const penjelasanTajwidLabel = tajweedList.map((r) => `${r.name}: ${r.description}`).join(' | ');
+
+    const currentVerseNum = targetWords[idx]?.ayahNumber || 1;
+    const nextVerseNum = targetWords[idx + 1]?.ayahNumber || currentVerseNum;
+    const isEndOfVerse =
+      idx === rawTargetWords.length - 1 ||
+      (idx + 1 < targetWords.length && nextVerseNum !== currentVerseNum);
+
+    const kataTerbaca = (aiItem?.kata_terbaca || '-').trim();
+    const rawStatus = (aiItem?.status || '').toLowerCase();
+
+    if (!kataTerbaca || kataTerbaca === '-' || rawStatus === 'terlewat') {
+      skippedCount++;
+      detailKata.push({
+        kata_target: kataTarget,
+        kata_terbaca: '-',
+        status: 'terlewat',
+        catatan_kesalahan:
+          aiItem?.catatan_kesalahan?.trim() ||
+          analyzeWordMismatch(kataTarget, '-', tajweedList, isEndOfVerse),
+        hukum_tajwid: hukumTajwidLabel,
+        penjelasan_tajwid: penjelasanTajwidLabel,
+        daftar_tajwid: tajweedList,
+      });
+      continue;
+    }
+
+    // Double verification:
+    // 1. If the acoustic AI explicitly marked status === 'salah', OR
+    // 2. If our deterministic harakat/consonant comparator finds a mismatch between kataTarget and kataTerbaca
+    const deterministicMatches = isArabicWordMatch(kataTarget, kataTerbaca, isEndOfVerse);
+    const isActuallyCorrect = rawStatus === 'benar' && deterministicMatches;
+
+    if (isActuallyCorrect) {
+      correctCount++;
+      detailKata.push({
+        kata_target: kataTarget,
+        kata_terbaca: kataTerbaca,
+        status: 'benar',
+        catatan_kesalahan: '',
+        hukum_tajwid: hukumTajwidLabel,
+        penjelasan_tajwid: penjelasanTajwidLabel,
+        daftar_tajwid: tajweedList,
+      });
+    } else {
+      wrongCount++;
+      const deterministicNote = analyzeWordMismatch(
+        kataTarget,
+        kataTerbaca,
+        tajweedList,
+        isEndOfVerse
+      );
+      const combinedNote =
+        aiItem?.catatan_kesalahan && aiItem.catatan_kesalahan.trim().length > 0
+          ? aiItem.catatan_kesalahan.trim()
+          : deterministicNote;
+
+      detailKata.push({
+        kata_target: kataTarget,
+        kata_terbaca: kataTerbaca,
+        status: 'salah',
+        catatan_kesalahan: combinedNote,
+        hukum_tajwid: hukumTajwidLabel,
+        penjelasan_tajwid: penjelasanTajwidLabel,
+        daftar_tajwid: tajweedList,
+      });
+    }
+  }
+
+  const skorAkurasi = Math.max(0, Math.min(100, Math.round((correctCount / N) * 100)));
+  const statusKelulusan: 'Lulus' | 'Perlu Perbaikan' =
+    skorAkurasi >= 85 ? 'Lulus' : 'Perlu Perbaikan';
+
+  const makhrajScore = Math.max(
+    0,
+    Math.min(100, Math.round(((N - wrongCount - skippedCount * 0.8) / N) * 100))
+  );
+  const fluencyScore = Math.max(
+    0,
+    Math.min(100, Math.round(((N - skippedCount - wrongCount * 0.5) / N) * 100))
+  );
+
+  const specialTajweedWords = detailKata.filter((d) => (d.daftar_tajwid || []).length > 0);
+  const correctSpecialTajweedWords = specialTajweedWords.filter((d) => d.status === 'benar').length;
+  const rawTajweedAccuracy =
+    specialTajweedWords.length > 0
+      ? Math.round((correctSpecialTajweedWords / specialTajweedWords.length) * 100)
+      : skorAkurasi;
+  const tajweedScore = Math.max(
+    0,
+    Math.min(100, Math.round(rawTajweedAccuracy * 0.65 + makhrajScore * 0.35))
+  );
+
+  const ringkasanSaran =
+    acousticData.ringkasan_saran?.trim() ||
+    (skorAkurasi === 100
+      ? `Masya Allah, bacaan ${detectedSurah} sudah sangat tepat baik dari segi makhraj, harakat, maupun kaidah tajwid.`
+      : `Bacaan ${detectedSurah} memperoleh skor ${skorAkurasi}%. Mohon perhatikan kembali ketepatan harakat (fathah, kasrah, dhammah, tasydid) dan makhraj pada kata yang ditandai merah.`);
+
+  const evaluationJson: QuranEvaluationJSON = {
+    skor_akurasi: skorAkurasi,
+    status_kelulusan: statusKelulusan,
+    detail_kata: detailKata,
+    ringkasan_saran: ringkasanSaran,
+  };
+
+  const mistakesList: Array<{ word: string; rule: string; issue: string; tip: string }> = [];
+  const fluentsList: string[] = [];
+
+  const words: AyahWord[] = targetWords.map((w, index) => {
+    const detail = detailKata[index] || {
+      kata_target: w.arabic,
+      kata_terbaca: '-',
+      status: 'terlewat' as const,
+      catatan_kesalahan: `Kata "${w.arabic}" terlewat.`,
+      hukum_tajwid: w.tajweedRuleName || 'Mad / Makhraj',
+      penjelasan_tajwid: w.correctionGuide || '',
+    };
+
+    const detectedRuleTitle = detail.hukum_tajwid || w.tajweedRuleName || 'Kaidah Tajwid & Harakat';
+    const detectedRuleGuide = detail.penjelasan_tajwid || w.correctionGuide || '';
+
+    if (detail.status === 'benar') {
+      fluentsList.push(w.arabic);
+      return {
+        ...w,
+        tajweedRuleName: detectedRuleTitle,
+        status: 'perfect',
+        tag: `Benar (${detail.kata_terbaca})`,
+        title: detectedRuleTitle,
+        icon: 'check_circle',
+        body: `Kata target <strong>"${detail.kata_target}"</strong> terbaca tepat sebagai <strong>"${detail.kata_terbaca}"</strong>. Hukum Tajwid: <strong>${detectedRuleTitle}</strong>.`,
+        correctionGuide:
+          detectedRuleGuide || 'Alhamdulillah pelafalan harakat, makhraj, dan tajwid kata ini sudah tepat.',
+        audioHint: w.audioHint || 'Lafaz sudah tepat sesuai mushaf.',
+        targetMetric: `Tajwid: ${detectedRuleTitle}`,
+      };
+    }
+
+    if (detail.status === 'terlewat') {
+      mistakesList.push({
+        word: w.arabic,
+        rule: detectedRuleTitle,
+        issue: detail.catatan_kesalahan,
+        tip: detectedRuleGuide || `Pastikan kata "${w.arabic}" tidak terlewat saat membaca ayat.`,
+      });
+      return {
+        ...w,
+        tajweedRuleName: detectedRuleTitle,
+        status: 'error',
+        tag: 'Terlewat (-)',
+        title: `Terlewat • ${detectedRuleTitle}`,
+        icon: 'priority_high',
+        body: `<strong>Terbaca:</strong> "-" (Terlewat). ${detail.catatan_kesalahan}`,
+        correctionGuide:
+          detectedRuleGuide ||
+          `Cara Membenarkan: Lafalkan kata "${w.arabic}" dengan jelas dan perhatikan hukum tajwid ${detectedRuleTitle}.`,
+        audioHint: w.audioHint || 'Dengarkan contoh pelafalan kata ini.',
+        targetMetric: `Tajwid: ${detectedRuleTitle}`,
+      };
+    }
+
+    mistakesList.push({
+      word: w.arabic,
+      rule: detectedRuleTitle,
+      issue: detail.catatan_kesalahan,
+      tip:
+        detectedRuleGuide ||
+        `Ucapkan "${w.arabic}" secara perlahan sesuai harakat, titik makhraj, dan kaidah tajwidnya.`,
+    });
+
+    return {
+      ...w,
+      tajweedRuleName: detectedRuleTitle,
+      status: 'error',
+      tag: `Salah (Terbaca: ${detail.kata_terbaca})`,
+      title: `Perlu Perbaikan • ${detectedRuleTitle}`,
+      icon: 'priority_high',
+      body: `<strong>Kata Target:</strong> "${detail.kata_target}" &bull; <strong>Terbaca:</strong> "${detail.kata_terbaca}".<br/>${detail.catatan_kesalahan}`,
+      correctionGuide:
+        detectedRuleGuide ||
+        `Cara Membenarkan: Perhatikan ketepatan harakat dan hukum tajwid (${detectedRuleTitle}) pada lafaz "${w.arabic}".`,
+      audioHint: w.audioHint || 'Dengarkan contoh Qari dan ulangi perlahan.',
+      targetMetric: `Tajwid: ${detectedRuleTitle}`,
+    };
+  });
+
+  const transcribedArabic =
+    acousticData.transkripsi_berharakat?.trim() ||
+    detailKata
+      .map((d) => (d.kata_terbaca !== '-' ? d.kata_terbaca : ''))
+      .filter(Boolean)
+      .join(' ') ||
+    fallbackTranscript;
+
+  const ustadzFeedback = `${evaluationJson.ringkasan_saran}\n\nStatus Kelulusan: ${evaluationJson.status_kelulusan} (Skor Akurasi: ${evaluationJson.skor_akurasi}%, Skor Tajwid: ${tajweedScore}%, Makhraj & Harakat: ${makhrajScore}% — ${correctCount} benar, ${wrongCount} salah, ${skippedCount} terlewat dari ${N} kata).`;
+
+  return {
+    isSilence: false,
+    detectedSurah,
+    overallScore: skorAkurasi,
+    makhrajScore,
+    tajweedScore,
+    fluencyScore,
+    transcribedArabic,
+    ustadzFeedback,
+    mistakes: mistakesList,
+    fluents: fluentsList,
+    words,
+    evaluationJson,
+  };
+}
+

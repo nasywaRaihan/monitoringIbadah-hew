@@ -1,9 +1,19 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { ActiveUser, HalaqahAttendanceSession } from '../types';
 import { downloadPerColumnCSV } from '../services/csvExport';
 import { pushNotification } from '../services/notificationService';
 import { PremiumInitialAvatar } from './PremiumInitialAvatar';
 import { getUstadzTitle, formatSupervisorDisplayName } from '../services/ustadzTitle';
+import {
+  getHalaqahMembersForSupervisor,
+  readUserHalaqahOverrides,
+  readDeletedStudentIds,
+  readUnifiedHalaqahs,
+  normalizeHalaqahName,
+  normalizeHalaqahLoose,
+  isNonMemberUserRecord,
+  resolveEffectiveUserHalaqah
+} from '../services/halaqahUtils';
 
 interface HalaqahStudentsScreenProps {
   activeUser?: ActiveUser;
@@ -41,10 +51,10 @@ export const HalaqahStudentsScreen: React.FC<HalaqahStudentsScreenProps> = ({
   onShowToast,
   onDeleteStudent
 }) => {
-  const currentHalaqah = activeUser?.halaqah || 'Halaqah Peserta';
-  const halaqahCode = activeUser?.halaqahCode || 'HL-1001';
-  const supervisorName = formatSupervisorDisplayName(activeUser?.name, activeUser?.gender);
-  const ustadzRoleLabel = getUstadzTitle(activeUser);
+  const [userHalaqahOverrides, setUserHalaqahOverrides] = useState<Record<string, string>>(() =>
+    readUserHalaqahOverrides()
+  );
+  const [unifiedHalaqahs, setUnifiedHalaqahs] = useState(() => readUnifiedHalaqahs());
 
   // Merge registered members if any match current halaqah
   const [students, setStudents] = useState<StudentPerformanceRecord[]>(() => {
@@ -58,15 +68,43 @@ export const HalaqahStudentsScreen: React.FC<HalaqahStudentsScreenProps> = ({
     return DEFAULT_HALAQAH_STUDENTS;
   });
 
-  const [deletedStudentIds, setDeletedStudentIds] = useState<string[]>(() => {
-    try {
-      const saved = localStorage.getItem('noorworship_deleted_student_ids_prod_v1');
-      if (saved) return JSON.parse(saved);
-    } catch (e) {
-      console.warn(e);
-    }
-    return [];
-  });
+  const [deletedStudentIds, setDeletedStudentIds] = useState<string[]>(() =>
+    Array.from(readDeletedStudentIds())
+  );
+
+  // Sync live updates when Dept HX edits halaqahs, moves members, or imports Excel
+  useEffect(() => {
+    const refreshFromStorage = () => {
+      setUserHalaqahOverrides(readUserHalaqahOverrides());
+      setDeletedStudentIds(Array.from(readDeletedStudentIds()));
+      setUnifiedHalaqahs(readUnifiedHalaqahs());
+    };
+    window.addEventListener('noorworship_halaqah_updated', refreshFromStorage);
+    window.addEventListener('storage', refreshFromStorage);
+    return () => {
+      window.removeEventListener('noorworship_halaqah_updated', refreshFromStorage);
+      window.removeEventListener('storage', refreshFromStorage);
+    };
+  }, []);
+
+  const { members: resolvedHalaqahMembers, context: supervisorContext } = React.useMemo(
+    () =>
+      getHalaqahMembersForSupervisor(activeUser, registeredUsers, {
+        overrides: userHalaqahOverrides,
+        deletedIds: new Set(deletedStudentIds),
+        unifiedHalaqahs
+      }),
+    [activeUser, registeredUsers, userHalaqahOverrides, deletedStudentIds, unifiedHalaqahs]
+  );
+
+  const effectiveSupervisor = supervisorContext.effectiveActiveUser || activeUser;
+  const currentHalaqah = supervisorContext.canonicalHalaqahName || activeUser?.halaqah || 'Halaqah Peserta';
+  const halaqahCode = supervisorContext.canonicalHalaqahCode || activeUser?.halaqahCode || 'HL-1001';
+  const supervisorName = formatSupervisorDisplayName(
+    effectiveSupervisor?.name,
+    effectiveSupervisor?.gender
+  );
+  const ustadzRoleLabel = getUstadzTitle(effectiveSupervisor);
 
   const [deletingStudentTarget, setDeletingStudentTarget] = useState<StudentPerformanceRecord | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
@@ -82,14 +120,14 @@ export const HalaqahStudentsScreen: React.FC<HalaqahStudentsScreenProps> = ({
     if (!deletingStudentTarget) return;
     const student = deletingStudentTarget;
     setStudents((prev) => {
-      const updated = prev.filter((s) => s.id !== student.id && s.name !== student.name);
+      const updated = prev.filter((s) => s.id !== student.id);
       try {
         localStorage.setItem('noorworship_halaqah_students_prod_v1', JSON.stringify(updated));
       } catch {}
       return updated;
     });
     setDeletedStudentIds((prev) => {
-      const updated = [...prev, student.id, student.name];
+      const updated = prev.includes(student.id) ? prev : [...prev, student.id];
       try {
         localStorage.setItem('noorworship_deleted_student_ids_prod_v1', JSON.stringify(updated));
       } catch {}
@@ -98,6 +136,7 @@ export const HalaqahStudentsScreen: React.FC<HalaqahStudentsScreenProps> = ({
     if (onDeleteStudent) {
       onDeleteStudent(student.id);
     }
+    window.dispatchEvent(new Event('noorworship_halaqah_updated'));
     setSelectedStudent(null);
     setDeletingStudentTarget(null);
     onShowToast(`Data Karyawan "${student.name}" berhasil dihapus.`);
@@ -109,14 +148,14 @@ export const HalaqahStudentsScreen: React.FC<HalaqahStudentsScreenProps> = ({
       if (!attendanceSessions || attendanceSessions.length === 0) {
         return { label: '0/0 Pertemuan', percent: 0 };
       }
-      const normHalaqah = (studentHalaqah || currentHalaqah).toLowerCase();
-      const normName = (studentName || '').toLowerCase();
+      const normHalaqah = normalizeHalaqahName(studentHalaqah || currentHalaqah);
+      const normName = (studentName || '').trim().toLowerCase();
 
       const matchingSessions = attendanceSessions.filter((session) => {
-        const sessionHalaqah = (session.halaqahName || '').toLowerCase();
+        const sessionHalaqah = normalizeHalaqahName(session.halaqahName);
         const isSameHalaqah = sessionHalaqah === normHalaqah;
         const hasStudent = (session.members || []).some(
-          (m) => m.userId === studentId || (m.userName || '').toLowerCase() === normName
+          (m) => m.userId === studentId || (m.userName || '').trim().toLowerCase() === normName
         );
         return isSameHalaqah || hasStudent;
       });
@@ -128,7 +167,7 @@ export const HalaqahStudentsScreen: React.FC<HalaqahStudentsScreenProps> = ({
 
       const hadirCount = matchingSessions.filter((session) => {
         const memberRecord = (session.members || []).find(
-          (m) => m.userId === studentId || (m.userName || '').toLowerCase() === normName
+          (m) => m.userId === studentId || (m.userName || '').trim().toLowerCase() === normName
         );
         return memberRecord?.status === 'hadir';
       }).length;
@@ -145,42 +184,60 @@ export const HalaqahStudentsScreen: React.FC<HalaqahStudentsScreenProps> = ({
   // Merge dynamically registered users matching current halaqah (strictly members only, excluding Ustadz/ah)
   const effectiveStudents = React.useMemo(() => {
     const map = new Map<string, StudentPerformanceRecord>();
+    const deletedSet = new Set(deletedStudentIds);
 
+    const registeredById = new Map<string, ActiveUser>();
     const nonMemberIds = new Set<string>();
     const nonMemberNames = new Set<string>();
-    if (activeUser?.id) nonMemberIds.add(activeUser.id);
-    if (activeUser?.name) nonMemberNames.add(activeUser.name.trim().toLowerCase());
+    if (effectiveSupervisor?.id) nonMemberIds.add(effectiveSupervisor.id);
+    if (effectiveSupervisor?.name) nonMemberNames.add(effectiveSupervisor.name.trim().toLowerCase());
 
     (registeredUsers || []).forEach((u) => {
-      if (u.role && u.role !== 'member') {
-        nonMemberIds.add(u.id);
-        nonMemberNames.add((u.name || '').trim().toLowerCase());
+      if (u.id) registeredById.set(u.id, u);
+      const roleNorm = (u.role || 'member').trim().toLowerCase();
+      if (roleNorm !== 'member') {
+        if (u.id) nonMemberIds.add(u.id);
+        if (u.name) nonMemberNames.add(u.name.trim().toLowerCase());
       }
     });
 
-    const isNonMemberRecord = (id?: string, name?: string, role?: string) => {
-      if (role && role !== 'member') return true;
-      if (id && (nonMemberIds.has(id) || id.startsWith('ustadz-') || id.startsWith('user-ustadz-'))) {
-        return true;
-      }
-      const cleanName = (name || '').trim();
-      if (!cleanName) return true;
-      if (nonMemberNames.has(cleanName.toLowerCase())) return true;
-      if (/^(ustadz\/ah|ustadzah|ustadz|ust\.?)\s+/i.test(cleanName)) return true;
-      return false;
-    };
+    const isGlobalViewer =
+      effectiveSupervisor?.role === 'dept-hx' ||
+      effectiveSupervisor?.role === 'hq-admin' ||
+      normalizeHalaqahName(currentHalaqah) === 'dept hx pusat';
 
-    // 1. Add stored/default students with real attendance synced (only if member of this halaqah)
+    const resolvedMemberIdSet = new Set(resolvedHalaqahMembers.map((m) => m.id));
+
+    // Preserve local cached notes/scores by student id
+    const storedById = new Map<string, StudentPerformanceRecord>();
     students.forEach((st) => {
-      if (isNonMemberRecord(st.id, st.name)) return;
-      if (
-        activeUser?.role === 'admin' &&
-        st.halaqah &&
-        currentHalaqah &&
-        st.halaqah.trim().toLowerCase() !== currentHalaqah.trim().toLowerCase()
-      ) {
+      if (st?.id) storedById.set(st.id, st);
+    });
+
+    // 1. Add stored local students that still belong to this halaqah
+    students.forEach((st) => {
+      if (!st?.id || deletedSet.has(st.id)) return;
+      if (isNonMemberUserRecord({ id: st.id, name: st.name, role: 'member' }, effectiveSupervisor?.id, nonMemberIds)) {
         return;
       }
+      if (nonMemberNames.has((st.name || '').trim().toLowerCase())) return;
+
+      const regUser = registeredById.get(st.id);
+      if (regUser) {
+        // If user exists in registeredUsers, defer membership check strictly to resolvedHalaqahMembers
+        if (!resolvedMemberIdSet.has(st.id)) return;
+      } else if (!isGlobalViewer) {
+        const stHalaqah = resolveEffectiveUserHalaqah({ id: st.id, halaqah: st.halaqah }, userHalaqahOverrides);
+        const stNorm = normalizeHalaqahName(stHalaqah);
+        const stLoose = normalizeHalaqahLoose(stHalaqah);
+        if (
+          !supervisorContext.targetNorms.has(stNorm) &&
+          !supervisorContext.targetLooses.has(stLoose)
+        ) {
+          return;
+        }
+      }
+
       const att = computeStudentHalaqahAttendance(st.id, st.name, st.halaqah);
       map.set(st.id, {
         ...st,
@@ -189,54 +246,44 @@ export const HalaqahStudentsScreen: React.FC<HalaqahStudentsScreenProps> = ({
       });
     });
 
-    // 2. Add registered users from Dept HX (strictly role === 'member')
-    if (registeredUsers && registeredUsers.length > 0) {
-      registeredUsers.forEach((u) => {
-        if (isNonMemberRecord(u.id, u.name, u.role)) return;
-        const uHalaqah = u.halaqah || 'Halaqah Peserta';
-        const isMatch =
-          u.role === 'member' &&
-          (uHalaqah === currentHalaqah ||
-            currentHalaqah === 'Dept HX Pusat' ||
-            activeUser?.role === 'dept-hx' ||
-            activeUser?.role === 'hq-admin');
-
-        if (isMatch) {
-          const existing = map.get(u.id);
-          const att = computeStudentHalaqahAttendance(u.id, u.name, uHalaqah);
-          map.set(u.id, {
-            id: u.id,
-            name: u.name,
-            avatar: u.avatar || existing?.avatar || '',
-            halaqah: uHalaqah,
-            halaqahCode: u.halaqahCode || existing?.halaqahCode || halaqahCode,
-            xp: u.totalXp ?? existing?.xp ?? 0,
-            streak: u.streakDays ?? existing?.streak ?? 0,
-            masjidAttendance: att.label,
-            masjidPercent: att.percent,
-            tajweedScore: existing?.tajweedScore ?? 0,
-            lastSurah: existing?.lastSurah || '-',
-            status: existing?.status || ((u.totalXp || 0) >= 500 ? 'Mumtaz' : 'Disiplin'),
-            completedDailyTasks: existing?.completedDailyTasks ?? 0,
-            totalDailyTasks: existing?.totalDailyTasks ?? 0,
-            recentNotes: existing?.recentNotes || `Karyawan resmi ${uHalaqah} terdaftar via Dept HX.`,
-            parentContact: u.phone || existing?.parentContact || '-'
-          });
-        }
+    // 2. Add ALL resolved registered member users belonging to this halaqah
+    resolvedHalaqahMembers.forEach((u) => {
+      if (deletedSet.has(u.id)) return;
+      const uHalaqah = u.halaqah || currentHalaqah;
+      const existing = map.get(u.id) || storedById.get(u.id);
+      const att = computeStudentHalaqahAttendance(u.id, u.name, uHalaqah);
+      map.set(u.id, {
+        id: u.id,
+        name: u.name,
+        avatar: u.avatar || existing?.avatar || '',
+        halaqah: uHalaqah,
+        halaqahCode: u.halaqahCode || existing?.halaqahCode || halaqahCode,
+        xp: u.totalXp ?? existing?.xp ?? 0,
+        streak: u.streakDays ?? existing?.streak ?? 0,
+        masjidAttendance: att.label,
+        masjidPercent: att.percent,
+        tajweedScore: existing?.tajweedScore ?? 0,
+        lastSurah: existing?.lastSurah || '-',
+        status: existing?.status || ((u.totalXp || 0) >= 500 ? 'Mumtaz' : 'Disiplin'),
+        completedDailyTasks: existing?.completedDailyTasks ?? 0,
+        totalDailyTasks: existing?.totalDailyTasks ?? 0,
+        recentNotes: existing?.recentNotes || `Karyawan resmi ${uHalaqah} terdaftar via Dept HX.`,
+        parentContact: u.phone || existing?.parentContact || '-'
       });
-    }
+    });
 
-    return Array.from(map.values()).filter(
-      (s) => !deletedStudentIds.includes(s.id) && !deletedStudentIds.includes(s.name)
-    );
+    return Array.from(map.values()).filter((s) => !deletedSet.has(s.id));
   }, [
     students,
     registeredUsers,
+    resolvedHalaqahMembers,
+    supervisorContext,
+    userHalaqahOverrides,
     currentHalaqah,
     halaqahCode,
-    activeUser?.id,
-    activeUser?.name,
-    activeUser?.role,
+    effectiveSupervisor?.id,
+    effectiveSupervisor?.name,
+    effectiveSupervisor?.role,
     deletedStudentIds,
     computeStudentHalaqahAttendance
   ]);
@@ -504,7 +551,7 @@ export const HalaqahStudentsScreen: React.FC<HalaqahStudentsScreenProps> = ({
                       </span>
                     </div>
                     <span className="text-[11px] text-[#717973] block mt-0.5">
-                      {student.halaqah} • ID: {student.id.replace('user-', '')}
+                      {student.halaqah}
                     </span>
                   </div>
                 </div>

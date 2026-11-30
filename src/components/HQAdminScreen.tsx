@@ -2685,7 +2685,7 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
                   >
                     <div className="space-y-2">
                       <div className="flex items-start justify-between gap-2">
-                        <div className="flex items-start gap-2 min-w-0">
+                        <div className="flex items-start gap-2 min-w-0 flex-1">
                           <span
                             className={`w-6 h-6 rounded-full text-white text-[11px] font-bold flex items-center justify-center shrink-0 mt-0.5 ${
                               isExclusiveHaid
@@ -2697,26 +2697,26 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
                           >
                             {idx + 1}
                           </span>
-                          <div className="min-w-0">
-                            <div className="flex items-center gap-1.5 flex-wrap">
-                              <h4 className="font-bold text-sm text-[#141b2b] leading-tight">
-                                {item.title}
-                              </h4>
+                          <div className="min-w-0 flex-1">
+                            <h4 className="font-bold text-sm text-[#141b2b] leading-snug">
+                              {item.title}
+                            </h4>
+                            <div className="flex items-center gap-1.5 mt-1">
                               {isExclusiveHaid ? (
-                                <span className="px-2 py-0.5 rounded-full bg-rose-100 text-rose-800 border border-rose-200 text-[10px] font-extrabold inline-flex items-center gap-1">
+                                <span className="px-2 py-0.5 rounded-full bg-rose-100 text-rose-800 border border-rose-200 text-[10px] font-extrabold inline-flex items-center gap-1 whitespace-nowrap shrink-0">
                                   <span>🌸 Khusus Haid</span>
                                 </span>
                               ) : isSharedUmumHaid ? (
-                                <span className="px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-900 border border-indigo-200 text-[10px] font-extrabold inline-flex items-center gap-1">
+                                <span className="px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-900 border border-indigo-200 text-[10px] font-extrabold inline-flex items-center gap-1 whitespace-nowrap shrink-0">
                                   <span>🔄 Umum &amp; Haid (Sinkron)</span>
                                 </span>
                               ) : (
-                                <span className="px-2 py-0.5 rounded-full bg-[#e9fbf2] text-[#00452c] border border-[#00452c]/15 text-[10px] font-bold inline-flex items-center gap-1">
+                                <span className="px-2 py-0.5 rounded-full bg-[#e9fbf2] text-[#00452c] border border-[#00452c]/15 text-[10px] font-bold inline-flex items-center gap-1 whitespace-nowrap shrink-0">
                                   <span>🕌 Amalan Umum</span>
                                 </span>
                               )}
                             </div>
-                            <span className="text-[11px] text-[#717973] font-medium block mt-0.5">
+                            <span className="text-[11px] text-[#717973] font-medium block mt-1">
                               {isSharedUmumHaid
                                 ? `${item.category} • Mutabaah Haid`
                                 : item.category}
@@ -2727,23 +2727,23 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
                         <div className="flex flex-col items-end gap-1 shrink-0">
                           {isSharedUmumHaid && haidCounterpart ? (
                             haidCounterpart.baseXp !== item.baseXp ? (
-                              <div className="flex items-center gap-1 flex-wrap justify-end">
-                                <span className="px-2 py-0.5 rounded-full bg-[#c1ecd4] text-[#002114] text-[11px] font-bold">
+                              <div className="flex flex-col items-end gap-1">
+                                <span className="px-2 py-0.5 rounded-full bg-[#c1ecd4] text-[#002114] text-[11px] font-bold whitespace-nowrap">
                                   Umum: +{item.baseXp} XP
                                 </span>
-                                <span className="px-2 py-0.5 rounded-full bg-rose-100 text-rose-900 border border-rose-200 text-[11px] font-extrabold">
+                                <span className="px-2 py-0.5 rounded-full bg-rose-100 text-rose-900 border border-rose-200 text-[11px] font-extrabold whitespace-nowrap">
                                   Haid: +{haidCounterpart.baseXp} XP
                                 </span>
                               </div>
                             ) : (
-                              <span className="px-2 py-0.5 rounded-full bg-indigo-100 text-indigo-950 border border-indigo-200 text-xs font-extrabold">
+                              <span className="px-2 py-0.5 rounded-full bg-indigo-100 text-indigo-950 border border-indigo-200 text-xs font-extrabold whitespace-nowrap">
                                 Umum &amp; Haid: +{item.baseXp} XP
                               </span>
                             )
                           ) : (
-                            <div className="flex items-center gap-1.5">
+                            <div className="flex flex-col items-end gap-1">
                               <span
-                                className={`px-2 py-0.5 rounded-full text-xs font-bold ${
+                                className={`px-2 py-0.5 rounded-full text-xs font-bold whitespace-nowrap ${
                                   isExclusiveHaid
                                     ? 'bg-rose-100 text-rose-900 border border-rose-200 font-extrabold'
                                     : 'bg-[#c1ecd4] text-[#002114]'
@@ -2753,7 +2753,7 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
                               </span>
                               {item.hasJamaahOption && (
                                 <span
-                                  className="px-2 py-0.5 rounded-full bg-[#fed488] text-[#261900] text-[10px] font-bold"
+                                  className="px-2 py-0.5 rounded-full bg-[#fed488] text-[#261900] text-[10px] font-bold whitespace-nowrap"
                                   title="Bonus jika berjamaah"
                                 >
                                   Jamaah +{item.jamaahBonusXp || 5} XP
