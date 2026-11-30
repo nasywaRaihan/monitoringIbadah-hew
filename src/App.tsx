@@ -227,11 +227,15 @@ export default function App() {
         ? primary.totalXp
         : secondary.totalXp || 0
       : Math.max(primary.totalXp || 0, secondary.totalXp || 0);
-    return {
+    const candidateMerged: ActiveUser = {
       ...secondary,
       ...primary,
       totalXp: resolvedTotalXp,
-      streakDays: Math.max(primary.streakDays || 0, secondary.streakDays || 0),
+      streakDays: preferPrimaryXp
+        ? typeof primary.streakDays === 'number'
+          ? primary.streakDays
+          : secondary.streakDays || 0
+        : Math.max(primary.streakDays || 0, secondary.streakDays || 0),
       longestStreak: Math.max(primary.longestStreak || 0, secondary.longestStreak || 0),
       lastActiveDate:
         (primary.lastActiveDate || '') >= (secondary.lastActiveDate || '')
@@ -239,6 +243,15 @@ export default function App() {
           : secondary.lastActiveDate || primary.lastActiveDate,
       ...(mergedActiveDates.length > 0 ? { activeDates: mergedActiveDates } : {}),
       ...(mergedCompletions ? { dailyCompletions: mergedCompletions } : {})
+    };
+    const isHxRole = candidateMerged.role === 'dept-hx' || candidateMerged.role === 'hq-admin';
+    const evaluatedStreak = isHxRole ? 0 : evaluateStreakOnLoad(candidateMerged).currentStreak;
+    return {
+      ...candidateMerged,
+      streakDays: evaluatedStreak,
+      longestStreak: isHxRole
+        ? 0
+        : Math.max(candidateMerged.longestStreak || 0, evaluatedStreak)
     };
   };
 
@@ -1304,14 +1317,21 @@ export default function App() {
     }
   }, [activeUser]);
 
-  // Evaluate & maintain streak consistency on load / user switch
+  // Evaluate & maintain streak consistency on load / user switch / day rollover
   useEffect(() => {
     if (!activeUser?.id) return;
+    if (activeUser.role === 'dept-hx' || activeUser.role === 'hq-admin') return;
     const evaluated = evaluateStreakOnLoad(activeUser);
     if (evaluated.currentStreak !== streakDays) {
       setStreakDays(evaluated.currentStreak);
     }
-  }, [activeUser?.id]);
+    if (evaluated.currentStreak !== activeUser.streakDays) {
+      setActiveUser((prev) => ({
+        ...prev,
+        streakDays: evaluated.currentStreak
+      }));
+    }
+  }, [activeUser?.id, activeUser?.lastActiveDate, currentLocalTodayStr]);
 
   // Guard: Role-based strict tab enforcement
   useEffect(() => {

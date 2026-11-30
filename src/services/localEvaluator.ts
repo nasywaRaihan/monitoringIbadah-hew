@@ -187,7 +187,7 @@ export function evaluateQuranRecitationJSON(params: {
           .filter((w) => normalizeArabic(w).length > 0);
 
   // Tokenize spoken transcript words
-  const spokenWords = (hasilTranskripsiGroq || '')
+  const rawSpokenTokens = (hasilTranskripsiGroq || '')
     .replace(/[۝٠-٩0-9()\[\].,،؟!]/g, ' ')
     .split(/\s+/)
     .map((w) => w.trim())
@@ -202,7 +202,7 @@ export function evaluateQuranRecitationJSON(params: {
     };
   }
 
-  if (spokenWords.length === 0) {
+  if (rawSpokenTokens.length === 0) {
     const emptyDetails: DetailKataEvaluasi[] = rawTargetWords.map((targetWord) => ({
       kata_target: targetWord,
       kata_terbaca: '-',
@@ -217,8 +217,69 @@ export function evaluateQuranRecitationJSON(params: {
     };
   }
 
-  // Sequential alignment using Needleman-Wunsch / Dynamic Programming so skipped words ('terlewat')
-  // and mispronounced words ('salah') are aligned accurately in order without auto-correcting errors.
+  // Pre-process spoken tokens:
+  // 1) Strip optional leading Isti'adzah (أعوذ بالله من الشيطان الرجيم) if target doesn't start with أعوذ
+  // 2) Strip optional leading Basmalah (بسم الله الرحمن الرحيم) if target doesn't start with بسم
+  const cleanedSpokenTokens = [...rawSpokenTokens];
+  const firstTargetSkel = normalizeArabicSkeleton(rawTargetWords[0]);
+
+  const istiadzahSkeletons = ['اعوذ', 'بالله', 'من', 'الشيطان', 'الرجيم'].map((w) =>
+    normalizeArabicSkeleton(w)
+  );
+  if (
+    cleanedSpokenTokens.length >= 4 &&
+    firstTargetSkel !== istiadzahSkeletons[0] &&
+    normalizeArabicSkeleton(cleanedSpokenTokens[0]) === istiadzahSkeletons[0] &&
+    normalizeArabicSkeleton(cleanedSpokenTokens[1]) === istiadzahSkeletons[1]
+  ) {
+    let stripLen = 0;
+    while (
+      stripLen < cleanedSpokenTokens.length &&
+      stripLen < istiadzahSkeletons.length &&
+      normalizeArabicSkeleton(cleanedSpokenTokens[stripLen]) === istiadzahSkeletons[stripLen]
+    ) {
+      stripLen++;
+    }
+    cleanedSpokenTokens.splice(0, stripLen);
+  }
+
+  const basmalahSkeletons = ['بسم', 'الله', 'الرحمن', 'الرحيم'].map((w) =>
+    normalizeArabicSkeleton(w)
+  );
+  if (
+    cleanedSpokenTokens.length >= 3 &&
+    firstTargetSkel !== basmalahSkeletons[0] &&
+    normalizeArabicSkeleton(cleanedSpokenTokens[0]) === basmalahSkeletons[0] &&
+    normalizeArabicSkeleton(cleanedSpokenTokens[1]) === basmalahSkeletons[1]
+  ) {
+    let stripLen = 0;
+    while (
+      stripLen < cleanedSpokenTokens.length &&
+      stripLen < basmalahSkeletons.length &&
+      normalizeArabicSkeleton(cleanedSpokenTokens[stripLen]) === basmalahSkeletons[stripLen]
+    ) {
+      stripLen++;
+    }
+    cleanedSpokenTokens.splice(0, stripLen);
+  }
+
+  // Merge standalone single-letter proclitics (e.g. "و" + "الناس" -> "والناس", "ب" + "رب" -> "برب")
+  // that mobile Web Speech API often splits into two tokens
+  const spokenWords: string[] = [];
+  for (let i = 0; i < cleanedSpokenTokens.length; i++) {
+    const tok = cleanedSpokenTokens[i];
+    const normTok = normalizeArabic(tok).replace(/\s+/g, '');
+    if (
+      (normTok === 'و' || normTok === 'ف' || normTok === 'ب' || normTok === 'ل' || normTok === 'ك') &&
+      i + 1 < cleanedSpokenTokens.length
+    ) {
+      spokenWords.push(tok + cleanedSpokenTokens[i + 1]);
+      i++;
+    } else {
+      spokenWords.push(tok);
+    }
+  }
+
   const N = rawTargetWords.length;
   const M = spokenWords.length;
 
@@ -233,64 +294,132 @@ export function evaluateQuranRecitationJSON(params: {
     return Math.max(0, 1 - dist / maxLen);
   };
 
-  // DP matrix for sequential alignment
-  const dp: number[][] = Array.from({ length: N + 1 }, () => Array(M + 1).fill(0));
-  const ptr: Array<Array<'match' | 'skip_target' | 'skip_spoken'>> = Array.from(
-    { length: N + 1 },
-    () => Array(M + 1).fill('skip_target')
-  );
-
-  const GAP_PENALTY = -0.45;
-  for (let i = 1; i <= N; i++) {
-    dp[i][0] = i * GAP_PENALTY;
-    ptr[i][0] = 'skip_target';
-  }
-  for (let j = 1; j <= M; j++) {
-    dp[0][j] = j * GAP_PENALTY;
-    ptr[0][j] = 'skip_spoken';
+  // Count how many times each word skeleton appears in the target surah
+  // so repeated words (like "النَّاسِ" in Surah An-Nas) never jump out of sequential order
+  const targetWordFrequency = new Map<string, number>();
+  for (const tw of rawTargetWords) {
+    const sk = normalizeArabicSkeleton(tw);
+    targetWordFrequency.set(sk, (targetWordFrequency.get(sk) || 0) + 1);
   }
 
-  for (let i = 1; i <= N; i++) {
-    for (let j = 1; j <= M; j++) {
-      const sim = wordSimilarity(rawTargetWords[i - 1], spokenWords[j - 1]);
-      // Reward exact match (+1.2) or near phonetic attempt (+0.15 if sim >= 0.35), else penalty (-0.35)
-      const pairScore = sim === 1.0 ? 1.2 : sim >= 0.35 ? 0.15 : -0.35;
-
-      const scoreMatch = dp[i - 1][j - 1] + pairScore;
-      const scoreSkipTarget = dp[i - 1][j] + GAP_PENALTY;
-      const scoreSkipSpoken = dp[i][j - 1] + GAP_PENALTY;
-
-      if (scoreMatch >= scoreSkipTarget && scoreMatch >= scoreSkipSpoken) {
-        dp[i][j] = scoreMatch;
-        ptr[i][j] = 'match';
-      } else if (scoreSkipTarget >= scoreSkipSpoken) {
-        dp[i][j] = scoreSkipTarget;
-        ptr[i][j] = 'skip_target';
-      } else {
-        dp[i][j] = scoreSkipSpoken;
-        ptr[i][j] = 'skip_spoken';
-      }
-    }
-  }
-
-  // Backtrack to build sequential alignment for each target word
+  // Strict Sequential Left-to-Right Cursor Alignment (urut dari kata pertama hingga terakhir)
   const alignedSpokenForTarget: Array<string | null> = Array(N).fill(null);
   const extraSpokenWords: string[] = [];
 
-  let ci = N;
-  let cj = M;
-  while (ci > 0 || cj > 0) {
-    if (ci > 0 && cj > 0 && ptr[ci][cj] === 'match') {
-      alignedSpokenForTarget[ci - 1] = spokenWords[cj - 1];
-      ci--;
-      cj--;
-    } else if (ci > 0 && (cj === 0 || ptr[ci][cj] === 'skip_target')) {
-      alignedSpokenForTarget[ci - 1] = null;
-      ci--;
-    } else {
-      extraSpokenWords.unshift(spokenWords[cj - 1]);
-      cj--;
+  let tIdx = 0;
+  let sIdx = 0;
+
+  while (tIdx < N && sIdx < M) {
+    const currentTarget = rawTargetWords[tIdx];
+    const currentSpoken = spokenWords[sIdx];
+
+    // 1. Direct match at the current sequential position (highest priority: never skip ahead!)
+    if (isArabicWordMatch(currentTarget, currentSpoken)) {
+      alignedSpokenForTarget[tIdx] = currentSpoken;
+      tIdx++;
+      sIdx++;
+      continue;
     }
+
+    // 2. Check if mobile ASR split one target word into two adjacent spoken tokens (e.g. "بِ" + "رَبِّ")
+    if (
+      sIdx + 1 < M &&
+      isArabicWordMatch(currentTarget, currentSpoken + spokenWords[sIdx + 1])
+    ) {
+      alignedSpokenForTarget[tIdx] = `${currentSpoken} ${spokenWords[sIdx + 1]}`;
+      tIdx++;
+      sIdx += 2;
+      continue;
+    }
+
+    // 3. Check if currentSpoken is an immediate repetition/stutter of the previous matched target word
+    if (
+      tIdx > 0 &&
+      alignedSpokenForTarget[tIdx - 1] !== null &&
+      isArabicWordMatch(rawTargetWords[tIdx - 1], currentSpoken)
+    ) {
+      extraSpokenWords.push(currentSpoken);
+      sIdx++;
+      continue;
+    }
+
+    // 4. Check if user uttered one extra/filler word before saying the current target word
+    if (
+      sIdx + 1 < M &&
+      isArabicWordMatch(currentTarget, spokenWords[sIdx + 1]) &&
+      (tIdx + 1 >= N || !isArabicWordMatch(rawTargetWords[tIdx + 1], spokenWords[sIdx + 1]))
+    ) {
+      extraSpokenWords.push(currentSpoken);
+      sIdx++;
+      continue;
+    }
+
+    // 5. Same-slot mispronunciation check:
+    // If currentSpoken has phonetic similarity to currentTarget, OR if the very next spoken word
+    // matches the very next target word, then currentSpoken belongs strictly in this slot as 'salah'.
+    const simCurrent = wordSimilarity(currentTarget, currentSpoken);
+    const nextPairMatches =
+      tIdx + 1 < N &&
+      sIdx + 1 < M &&
+      isArabicWordMatch(rawTargetWords[tIdx + 1], spokenWords[sIdx + 1]);
+
+    if (simCurrent >= 0.42 || nextPairMatches) {
+      alignedSpokenForTarget[tIdx] = currentSpoken;
+      tIdx++;
+      sIdx++;
+      continue;
+    }
+
+    // 6. Bounded local lookahead for skipped target words ('terlewat'):
+    // Check if the user genuinely skipped 1 target word (k = 1)
+    if (
+      tIdx + 1 < N &&
+      isArabicWordMatch(rawTargetWords[tIdx + 1], currentSpoken) &&
+      (sIdx + 1 >= M || !isArabicWordMatch(rawTargetWords[tIdx + 1], spokenWords[sIdx + 1]))
+    ) {
+      alignedSpokenForTarget[tIdx] = null; // mark tIdx as 'terlewat'
+      tIdx++;
+      continue;
+    }
+
+    // Check if the user skipped 2 or 3 target words (k = 2..3).
+    // For repeated words (like "النَّاسِ"), require a 2-word consecutive anchor match
+    // so a single repeated word never jumps across ayahs!
+    let skippedCountToAdvance = 0;
+    for (let k = 2; k <= 3 && tIdx + k < N; k++) {
+      if (isArabicWordMatch(rawTargetWords[tIdx + k], currentSpoken)) {
+        const candidateSkel = normalizeArabicSkeleton(rawTargetWords[tIdx + k]);
+        const isUniqueInSurah = (targetWordFrequency.get(candidateSkel) || 0) === 1;
+        const hasTwoWordAnchor =
+          tIdx + k + 1 < N &&
+          sIdx + 1 < M &&
+          isArabicWordMatch(rawTargetWords[tIdx + k + 1], spokenWords[sIdx + 1]);
+
+        if (isUniqueInSurah || hasTwoWordAnchor) {
+          skippedCountToAdvance = k;
+          break;
+        }
+      }
+    }
+
+    if (skippedCountToAdvance > 0) {
+      for (let step = 0; step < skippedCountToAdvance; step++) {
+        alignedSpokenForTarget[tIdx + step] = null;
+      }
+      tIdx += skippedCountToAdvance;
+      continue;
+    }
+
+    // 7. Default strict 1-to-1 sequential pairing at current slot
+    alignedSpokenForTarget[tIdx] = currentSpoken;
+    tIdx++;
+    sIdx++;
+  }
+
+  // Any remaining spoken words after all target words were traversed are extra words
+  while (sIdx < M) {
+    extraSpokenWords.push(spokenWords[sIdx]);
+    sIdx++;
   }
 
   const detailKata: DetailKataEvaluasi[] = [];

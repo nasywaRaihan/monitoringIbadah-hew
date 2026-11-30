@@ -20,7 +20,7 @@ const ARRIVAL_CATEGORY_OPTIONS: Array<{
 }> = [
   {
     val: 'tepat_waktu',
-    label: 'Datang Tepat Waktu (15 XP)',
+    label: 'Datang Tepat Waktu',
     shortLabel: 'Tepat Waktu',
     xp: 15,
     activeCls: 'bg-[#00452c] text-white border-[#00452c] shadow-2xs',
@@ -28,7 +28,7 @@ const ARRIVAL_CATEGORY_OPTIONS: Array<{
   },
   {
     val: 'pertengahan',
-    label: 'Pertengahan (13 XP)',
+    label: 'Pertengahan',
     shortLabel: 'Pertengahan',
     xp: 13,
     activeCls: 'bg-amber-600 text-white border-amber-600 shadow-2xs',
@@ -36,7 +36,7 @@ const ARRIVAL_CATEGORY_OPTIONS: Array<{
   },
   {
     val: 'akhir_waktu',
-    label: 'Akhir Waktu (11 XP)',
+    label: 'Akhir Waktu',
     shortLabel: 'Akhir Waktu',
     xp: 11,
     activeCls: 'bg-orange-600 text-white border-orange-600 shadow-2xs',
@@ -638,9 +638,6 @@ export const HalaqahAttendanceManager: React.FC<HalaqahAttendanceManagerProps> =
                       3. Presensi Anggota Halaqah ({halaqahMembers.length} Karyawan)
                     </h3>
                   </div>
-                  <p className="text-xs text-[#717973] mt-0.5">
-                    Aturan Poin Presensi: <strong>Hadir Tepat Waktu (+15 XP)</strong>, <strong>Hadir Pertengahan (+13 XP)</strong>, <strong>Hadir Akhir Waktu (+11 XP)</strong>, <strong>Izin &amp; Sakit (+5 XP)</strong>, <strong>Alpa (0 XP)</strong>.
-                  </p>
                 </div>
 
                 {/* Quick Actions & Live Stats */}
@@ -673,7 +670,6 @@ export const HalaqahAttendanceManager: React.FC<HalaqahAttendanceManagerProps> =
                       arrivalCategory: 'tepat_waktu',
                       notes: ''
                     };
-                    const currentMemberXp = calculateAttendanceXp(record.status, record.arrivalCategory);
                     return (
                       <div
                         key={member.id}
@@ -700,22 +696,9 @@ export const HalaqahAttendanceManager: React.FC<HalaqahAttendanceManagerProps> =
                                 <span className="font-bold text-xs sm:text-sm text-[#141b2b] truncate block">
                                   {member.name}
                                 </span>
-                                <span
-                                  className={`px-2 py-0.5 rounded-full text-[10px] font-extrabold ${
-                                    currentMemberXp >= 15
-                                      ? 'bg-emerald-100 text-emerald-900'
-                                      : currentMemberXp >= 11
-                                      ? 'bg-amber-100 text-amber-900'
-                                      : currentMemberXp > 0
-                                      ? 'bg-blue-100 text-blue-900'
-                                      : 'bg-rose-100 text-rose-800'
-                                  }`}
-                                >
-                                  {currentMemberXp > 0 ? `+${currentMemberXp} XP` : '0 XP'}
-                                </span>
                               </div>
                               <span className="text-[11px] text-[#717973] block truncate">
-                                {member.totalXp} XP • Streak: {member.streakDays} hari
+                                Streak: {member.streakDays} hari
                               </span>
                             </div>
                           </div>
@@ -726,9 +709,9 @@ export const HalaqahAttendanceManager: React.FC<HalaqahAttendanceManagerProps> =
                               {(
                                 [
                                   { key: 'hadir' as const, label: 'Hadir', activeCls: 'bg-[#00452c] text-white shadow-xs' },
-                                  { key: 'izin' as const, label: 'Izin (5 XP)', activeCls: 'bg-blue-600 text-white shadow-xs' },
-                                  { key: 'sakit' as const, label: 'Sakit (5 XP)', activeCls: 'bg-amber-600 text-white shadow-xs' },
-                                  { key: 'alpa' as const, label: 'Alpa (0 XP)', activeCls: 'bg-rose-600 text-white shadow-xs' }
+                                  { key: 'izin' as const, label: 'Izin', activeCls: 'bg-blue-600 text-white shadow-xs' },
+                                  { key: 'sakit' as const, label: 'Sakit', activeCls: 'bg-amber-600 text-white shadow-xs' },
+                                  { key: 'alpa' as const, label: 'Alpa', activeCls: 'bg-rose-600 text-white shadow-xs' }
                                 ] as const
                               ).map((btn) => (
                                 <button
@@ -1070,18 +1053,6 @@ export const HalaqahAttendanceManager: React.FC<HalaqahAttendanceManagerProps> =
                       >
                         {m.status}
                       </span>
-                      {(() => {
-                        const xpVal = calculateAttendanceXp(m.status, m.arrivalCategory);
-                        return (
-                          <span
-                            className={`text-[10px] font-bold ${
-                              xpVal > 0 ? 'text-[#00452c]' : 'text-rose-600'
-                            }`}
-                          >
-                            {xpVal > 0 ? `+${xpVal} XP` : '0 XP'}
-                          </span>
-                        );
-                      })()}
                     </div>
                   </div>
                 ))}

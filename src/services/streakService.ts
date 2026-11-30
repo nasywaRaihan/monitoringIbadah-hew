@@ -72,7 +72,57 @@ export function hasUserCompletedIbadahToday(userId: string, user?: ActiveUser): 
 }
 
 /**
- * Evaluates current streak on app load without mutating unless day has lapsed.
+ * Checks whether the user had any completed ibadah on a specific local date (YYYY-MM-DD).
+ */
+export function wasUserActiveOnDate(user: ActiveUser | undefined, targetDateStr: string): boolean {
+  if (!user || !targetDateStr) return false;
+
+  try {
+    const fromCloudOrUser = user.dailyCompletions?.[targetDateStr];
+    if (fromCloudOrUser) {
+      const entries = Object.values(fromCloudOrUser);
+      if (
+        entries.some((c) =>
+          c?.completedAt ? isCompletionValidForDate(c, targetDateStr) : Boolean(c?.completed)
+        )
+      ) {
+        return true;
+      }
+    }
+
+    if (user.id) {
+      const raw = localStorage.getItem(`noorworship_completions_${user.id}_${targetDateStr}`);
+      if (raw) {
+        const completions: Record<string, { completed?: boolean; completedAt?: string }> =
+          JSON.parse(raw);
+        if (
+          Object.values(completions).some((c) =>
+            c?.completedAt ? isCompletionValidForDate(c, targetDateStr) : Boolean(c?.completed)
+          )
+        ) {
+          return true;
+        }
+      }
+    }
+
+    if (Array.isArray(user.activeDates) && user.activeDates.includes(targetDateStr)) {
+      return true;
+    }
+
+    if (user.lastActiveDate === targetDateStr) {
+      return true;
+    }
+
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Evaluates current streak on app load.
+ * Rule: If the user missed 1 full day (yesterday had no activity at all),
+ * then any previous streak is broken (0 before filling today, and starts at 1 once they fill today).
  */
 export function evaluateStreakOnLoad(user: ActiveUser): {
   currentStreak: number;
@@ -81,66 +131,61 @@ export function evaluateStreakOnLoad(user: ActiveUser): {
 } {
   const today = getLocalDateString();
   const yesterday = getYesterdayDateString();
-  const lastActive = user.lastActiveDate;
-  const isDoneToday = lastActive === today || hasUserCompletedIbadahToday(user.id, user);
+  const isDoneToday =
+    wasUserActiveOnDate(user, today) || hasUserCompletedIbadahToday(user.id, user);
+  const isDoneYesterday = wasUserActiveOnDate(user, yesterday);
 
   if (isDoneToday) {
+    // If yesterday they didn't fill anything at all, today's streak must start from 1
+    if (!isDoneYesterday) {
+      return {
+        currentStreak: 1,
+        isStreakAtRisk: false,
+        isActiveToday: true,
+      };
+    }
     return {
-      currentStreak: Math.max(1, user.streakDays || 1),
+      currentStreak: Math.max(2, user.streakDays || 2),
       isStreakAtRisk: false,
       isActiveToday: true,
     };
   }
 
-  // Never completed any activity yet -> starts at 0
-  if (!lastActive) {
-    return {
-      currentStreak: user.streakDays || 0,
-      isStreakAtRisk: false,
-      isActiveToday: false,
-    };
-  }
-
   // Active yesterday, today is still pending
-  if (lastActive === yesterday) {
+  if (isDoneYesterday) {
     return {
-      currentStreak: user.streakDays || 0,
+      currentStreak: Math.max(1, user.streakDays || 1),
       isStreakAtRisk: true,
       isActiveToday: false,
     };
   }
 
-  // Missed more than 1 day
-  const diffDays = Math.floor(
-    (new Date(today).getTime() - new Date(lastActive).getTime()) / (1000 * 60 * 60 * 24)
-  );
-
-  if (diffDays > 1) {
-    return {
-      currentStreak: 0, // Streak reset due to inactivity
-      isStreakAtRisk: true,
-      isActiveToday: false,
-    };
-  }
-
+  // Missed yesterday (1 full day without filling anything) and hasn't filled today yet -> reset to 0 (starts from 1 when they fill today)
   return {
-    currentStreak: user.streakDays || 0,
-    isStreakAtRisk: true,
+    currentStreak: 0,
+    isStreakAtRisk: (user.streakDays || 0) > 0 || Boolean(user.lastActiveDate),
     isActiveToday: false,
   };
 }
 
 /**
  * Updates streak when a user completes a daily ibadah (prayer, dhikr, fasting, recitation).
+ * Rule: If yesterday the user did not fill anything at all, the streak strictly starts from 1.
  */
 export function recordDailyActivityStreak(user: ActiveUser): StreakCalculationResult {
   const today = getLocalDateString();
   const yesterday = getYesterdayDateString();
-  const lastActive = user.lastActiveDate;
   const currentStreak = user.streakDays || 0;
   const longestStreak = user.longestStreak || currentStreak || 1;
-  const activeDates = Array.isArray(user.activeDates) ? [...user.activeDates] : [];
 
+  const wasActiveYesterday = wasUserActiveOnDate(user, yesterday);
+  const wasAlreadyActiveToday =
+    wasUserActiveOnDate(user, today) || hasUserCompletedIbadahToday(user.id, user);
+
+  const activeDates = Array.isArray(user.activeDates) ? [...user.activeDates] : [];
+  if (user.lastActiveDate && !activeDates.includes(user.lastActiveDate)) {
+    activeDates.push(user.lastActiveDate);
+  }
   if (!activeDates.includes(today)) {
     activeDates.push(today);
   }
@@ -150,55 +195,43 @@ export function recordDailyActivityStreak(user: ActiveUser): StreakCalculationRe
     activeDates.splice(0, activeDates.length - 60);
   }
 
-  // 1. Already recorded activity today
-  if (lastActive === today) {
+  // 1. Missed yesterday (1 day without filling anything) -> Streak ALWAYS starts from 1 today
+  if (!wasActiveYesterday) {
     return {
-      streakDays: Math.max(1, currentStreak),
-      longestStreak: Math.max(longestStreak, currentStreak),
+      streakDays: 1,
+      longestStreak: Math.max(longestStreak, 1),
+      lastActiveDate: today,
+      activeDates,
+      isNewDayStreak: !wasAlreadyActiveToday,
+      statusMessage: !wasAlreadyActiveToday
+        ? `Bismillah! Memulai runtutan amalan dari Hari ke-1. Tetap istiqamah!`
+        : `Alhamdulillah! Ibadah hari ini bertambah. Runtutan 1 hari aktif.`,
+    };
+  }
+
+  // 2. Was active yesterday AND already recorded activity earlier today -> keep today's streak
+  if (wasAlreadyActiveToday && user.lastActiveDate === today) {
+    const validStreak = Math.max(2, currentStreak);
+    return {
+      streakDays: validStreak,
+      longestStreak: Math.max(longestStreak, validStreak),
       lastActiveDate: today,
       activeDates,
       isNewDayStreak: false,
-      statusMessage: `Alhamdulillah! Ibadah hari ini bertambah. Runtutan ${currentStreak} hari aktif.`,
+      statusMessage: `Alhamdulillah! Ibadah hari ini bertambah. Runtutan ${validStreak} hari aktif.`,
     };
   }
 
-  // 2. Active yesterday -> streak increment
-  if (lastActive === yesterday) {
-    const newStreak = currentStreak + 1;
-    const newLongest = Math.max(longestStreak, newStreak);
-    return {
-      streakDays: newStreak,
-      longestStreak: newLongest,
-      lastActiveDate: today,
-      activeDates,
-      isNewDayStreak: true,
-      statusMessage: `🔥 MashaAllah! Runtutan istiqamah bertambah: ${newStreak} hari berturut-turut!`,
-    };
-  }
-
-  // 3. First time or account with pre-set streak
-  if (!lastActive) {
-    // Preserve initial onboarding streak (e.g. 7 or 12 days) or start at 1
-    const newStreak = currentStreak > 0 ? currentStreak + 1 : 1;
-    const newLongest = Math.max(longestStreak, newStreak);
-    return {
-      streakDays: newStreak,
-      longestStreak: newLongest,
-      lastActiveDate: today,
-      activeDates,
-      isNewDayStreak: true,
-      statusMessage: `🔥 Bismillah! Runtutan amalan berlanjut: ${newStreak} hari berturut-turut.`,
-    };
-  }
-
-  // 4. Inactivity of 2+ days -> Restart streak to 1
+  // 3. Active yesterday & first completion today -> streak increments by 1
+  const newStreak = Math.max(1, currentStreak) + 1;
+  const newLongest = Math.max(longestStreak, newStreak);
   return {
-    streakDays: 1,
-    longestStreak: Math.max(longestStreak, 1),
+    streakDays: newStreak,
+    longestStreak: newLongest,
     lastActiveDate: today,
     activeDates,
     isNewDayStreak: true,
-    statusMessage: `Bismillah! Memulai kembali runtutan amalan: Hari ke-1. Tetap istiqamah!`,
+    statusMessage: `🔥 MashaAllah! Runtutan istiqamah bertambah: ${newStreak} hari berturut-turut!`,
   };
 }
 
@@ -218,12 +251,6 @@ export interface DayOverview {
 export function getWeeklyStreakDays(user: ActiveUser): DayOverview[] {
   const today = new Date();
   const todayStr = getLocalDateString(today);
-  const activeDates = new Set(user.activeDates || []);
-
-  // If user has lastActiveDate === today or completions today, ensure today is in set
-  if (user.lastActiveDate === todayStr || hasUserCompletedIbadahToday(user.id, user)) {
-    activeDates.add(todayStr);
-  }
 
   const days: DayOverview[] = [];
   const dayNames = ['Min', 'Sen', 'Sel', 'Rab', 'Kam', 'Jum', 'Sab'];
@@ -235,13 +262,16 @@ export function getWeeklyStreakDays(user: ActiveUser): DayOverview[] {
     d.setDate(today.getDate() - i);
     const dateStr = getLocalDateString(d);
     const dayOfWeek = d.getDay();
+    const isDayActive =
+      wasUserActiveOnDate(user, dateStr) ||
+      (dateStr === todayStr && hasUserCompletedIbadahToday(user.id, user));
 
     days.push({
       dayName: dayNamesFull[dayOfWeek],
       dayShort: dayNames[dayOfWeek],
       dateNumber: d.getDate(),
       dateStr,
-      isActive: activeDates.has(dateStr),
+      isActive: isDayActive,
       isToday: dateStr === todayStr,
       isFuture: false,
     });
