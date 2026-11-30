@@ -244,6 +244,43 @@ export default function AdminScreen({
   // Broadcast State
   const [showBroadcastModal, setShowBroadcastModal] = useState(false);
   const [broadcastText, setBroadcastText] = useState('');
+  const [selectedBroadcastTemplate, setSelectedBroadcastTemplate] = useState<string | null>(null);
+
+  const maklumatTemplates = useMemo(() => {
+    const halaqahName = activeUser.halaqah || 'halaqah';
+    return [
+      {
+        id: 'pertemuan',
+        label: 'Pertemuan Rutin',
+        icon: 'event',
+        text: `Assalamu'alaikum warahmatullahi wabarakatuh. Diingatkan kepada seluruh anggota ${halaqahName} bahwa kita akan melaksanakan pertemuan halaqah rutin pada [Hari/Tanggal], pukul [Jam] WIB di [Lokasi/Link]. Mohon hadir tepat waktu. Jazakumullahu khairan.`
+      },
+      {
+        id: 'mutabaah',
+        label: 'Pengingat Mutaba\'ah',
+        icon: 'checklist_rtl',
+        text: `Assalamu'alaikum warahmatullahi wabarakatuh. Mengingatkan kepada seluruh anggota ${halaqahName} untuk tidak lupa mengisi laporan mutaba'ah ibadah harian (shalat 5 waktu, tilawah, & dzikir) sebelum hari berakhir. Semangat istiqomah!`
+      },
+      {
+        id: 'setoran',
+        label: 'Jadwal Setoran',
+        icon: 'menu_book',
+        text: `Assalamu'alaikum warahmatullahi wabarakatuh. Bagi seluruh anggota ${halaqahName}, silakan mempersiapkan setoran hafalan/tilawah [Surah/Ayat] untuk sesi evaluasi berikutnya pada [Hari/Tanggal]. Barakallahu fiikum.`
+      },
+      {
+        id: 'kajian',
+        label: 'Agenda Kajian',
+        icon: 'mosque',
+        text: `Assalamu'alaikum warahmatullahi wabarakatuh. Diinformasikan kepada seluruh anggota ${halaqahName} akan ada agenda [Nama Kegiatan] pada [Hari/Tanggal], pukul [Jam] WIB di [Tempat]. Mohon partisipasi dan kehadirannya.`
+      },
+      {
+        id: 'motivasi',
+        label: 'Motivasi Halaqah',
+        icon: 'volunteer_activism',
+        text: `Assalamu'alaikum warahmatullahi wabarakatuh. Semoga Allah senantiasa memberkahi aktivitas kita hari ini. Mari jaga niat, keikhlasan, dan kekompakan ${halaqahName} dalam berlomba-lomba menuju kebaikan (Fastabiqul Khairat).`
+      }
+    ];
+  }, [activeUser.halaqah]);
 
   const handleSendBroadcast = async () => {
     if (!broadcastText.trim()) {
@@ -266,6 +303,7 @@ export default function AdminScreen({
 
     onShowToast(`📢 Maklumat berhasil disiarkan ke seluruh anggota ${halaqahTarget}!`);
     setBroadcastText('');
+    setSelectedBroadcastTemplate(null);
     setShowBroadcastModal(false);
   };
 
@@ -2538,14 +2576,15 @@ export default function AdminScreen({
       )}
       {/* Broadcast Announcement Modal */}
       {showBroadcastModal && (
-        <div className="fixed inset-0 z-[60] bg-[#141b2b]/50 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl max-w-sm w-full p-5 shadow-2xl space-y-3 animate-in zoom-in-95 duration-200">
+        <div className="fixed inset-0 z-[60] bg-[#141b2b]/50 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto">
+          <div className="bg-white rounded-2xl max-w-md w-full p-5 shadow-2xl space-y-3.5 my-auto max-h-[88vh] overflow-y-auto animate-in zoom-in-95 duration-200">
             <div className="flex items-center justify-between pb-2 border-b border-[#f1f3ff]">
               <div>
                 <h3 className="font-bold text-base text-[#141b2b]">Maklumat Halaqah</h3>
                 <p className="text-xs text-[#414844]">Siarkan informasi khusus ke anggota bimbingan Anda</p>
               </div>
               <button
+                type="button"
                 onClick={() => setShowBroadcastModal(false)}
                 className="w-8 h-8 rounded-full bg-[#f1f3ff] flex items-center justify-center text-[#414844] cursor-pointer"
               >
@@ -2558,25 +2597,85 @@ export default function AdminScreen({
               Pesan ini akan terkirim sebagai notifikasi real-time di layar seluruh anggota <strong>{activeUser.halaqah || 'Halaqah Al-Fajr'}</strong>.
             </div>
 
+            {/* Template Cepat Maklumat */}
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-bold text-[#141b2b] flex items-center gap-1">
+                  <span className="material-symbols-outlined text-[15px] text-[#00452c]">auto_awesome</span>
+                  <span>Template Cepat Maklumat</span>
+                </span>
+                <span className="text-[10px] text-[#717973]">Klik untuk pakai</span>
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {maklumatTemplates.map((tpl) => {
+                  const isActive = selectedBroadcastTemplate === tpl.id;
+                  return (
+                    <button
+                      key={tpl.id}
+                      type="button"
+                      onClick={() => {
+                        setSelectedBroadcastTemplate(tpl.id);
+                        setBroadcastText(tpl.text);
+                      }}
+                      className={`px-2.5 py-1.5 rounded-xl text-[11px] font-semibold inline-flex items-center gap-1 transition-all cursor-pointer border ${
+                        isActive
+                          ? 'bg-[#012d1d] text-white border-[#012d1d] shadow-xs'
+                          : 'bg-[#f1f3ff] hover:bg-[#e4e7fa] text-[#141b2b] border-[#1b4332]/10'
+                      }`}
+                    >
+                      <span className={`material-symbols-outlined text-[14px] ${isActive ? 'text-[#92f7c3]' : 'text-[#00452c]'}`}>
+                        {tpl.icon}
+                      </span>
+                      <span>{tpl.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
             <div>
-              <label className="text-xs font-bold text-[#141b2b] mb-1 block">Isi Pesan Maklumat</label>
+              <div className="flex items-center justify-between mb-1">
+                <label className="text-xs font-bold text-[#141b2b]">Isi Pesan Maklumat</label>
+                {broadcastText && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setBroadcastText('');
+                      setSelectedBroadcastTemplate(null);
+                    }}
+                    className="text-[10px] font-semibold text-[#717973] hover:text-[#141b2b] cursor-pointer"
+                  >
+                    Kosongkan
+                  </button>
+                )}
+              </div>
               <textarea
-                rows={3}
+                rows={4}
                 value={broadcastText}
-                onChange={(e) => setBroadcastText(e.target.value)}
-                placeholder="Contoh: Assalamu'alaikum. Diingatkan besok pagi ada agenda evaluasi Tajwid Surah Al-Mulk. Mohon bersiap."
-                className="w-full p-3 rounded-xl bg-[#f1f3ff] text-xs text-[#141b2b] border border-transparent focus:bg-white focus:border-[#012d1d] focus:outline-none transition-all"
+                onChange={(e) => {
+                  setBroadcastText(e.target.value);
+                  if (selectedBroadcastTemplate) setSelectedBroadcastTemplate(null);
+                }}
+                placeholder="Pilih template di atas atau tulis pesan maklumat secara langsung..."
+                className="w-full p-3 rounded-xl bg-[#f1f3ff] text-xs text-[#141b2b] border border-transparent focus:bg-white focus:border-[#012d1d] focus:outline-none transition-all leading-relaxed"
               />
+              {selectedBroadcastTemplate && (
+                <p className="text-[10px] text-[#775a19] mt-1">
+                  Silakan sesuaikan bagian di dalam tanda kurung siku [ ... ] sebelum disiarkan.
+                </p>
+              )}
             </div>
 
             <div className="flex gap-2 pt-2">
               <button
+                type="button"
                 onClick={() => setShowBroadcastModal(false)}
                 className="flex-1 py-2.5 rounded-xl bg-[#f1f3ff] text-xs font-bold text-[#414844] cursor-pointer"
               >
                 Batal
               </button>
               <button
+                type="button"
                 onClick={handleSendBroadcast}
                 className="flex-1 py-2.5 rounded-xl bg-[#012d1d] hover:bg-[#1b4332] text-white text-xs font-bold shadow-md cursor-pointer transition-all flex items-center justify-center gap-1.5"
               >

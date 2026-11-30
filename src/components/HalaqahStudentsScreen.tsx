@@ -427,7 +427,7 @@ export const HalaqahStudentsScreen: React.FC<HalaqahStudentsScreenProps> = ({
             </div>
 
             <div className="flex flex-col justify-between p-2 sm:p-3 rounded-xl bg-white/10 backdrop-blur-sm min-w-0 overflow-hidden select-none">
-              <span className="text-[10px] sm:text-[11px] text-[#86af99] font-medium leading-tight">Presensi Jamaah</span>
+              <span className="text-[10px] sm:text-[11px] text-[#86af99] font-medium leading-tight">Presensi Karyawan</span>
               <div className="flex items-baseline flex-wrap gap-x-1 gap-y-0 mt-1 sm:mt-0.5">
                 <span className="text-base sm:text-lg font-bold text-white tabular-nums leading-none">{avgAttendance}%</span>
                 <span className="text-[10px] sm:text-xs text-[#92f7c3] font-semibold leading-tight">Tepat Waktu</span>
