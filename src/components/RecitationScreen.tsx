@@ -3,7 +3,14 @@ import { RECITATION_AYAHS, RecitationAyah, AyahWord } from '../data/recitationVe
 import { ActiveUser } from '../types';
 import { logRecitationToSheets } from '../services/googleSheets';
 import { downloadPerColumnCSV } from '../services/csvExport';
-import { runLocalTarteelModel, QuranEvaluationJSON, isArabicWordMatch, normalizeArabic } from '../services/localEvaluator';
+import {
+  runLocalTarteelModel,
+  QuranEvaluationJSON,
+  isArabicWordMatch,
+  normalizeArabic,
+  detectWordTajweedRules,
+  DetectedTajweedRule
+} from '../services/localEvaluator';
 import { pushNotification } from '../services/notificationService';
 import { PremiumInitialAvatar } from './PremiumInitialAvatar';
 import { getUstadzTitle, formatSupervisorDisplayName } from '../services/ustadzTitle';
@@ -188,21 +195,89 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
   // Target Ayah selection state (defaults to first item in RECITATION_AYAHS, e.g. Surah An-Nas)
   const [selectedAyahId, setSelectedAyahId] = useState<string>(RECITATION_AYAHS[0].id);
   const [surahSearchQuery, setSurahSearchQuery] = useState<string>('');
+  const [startAyahNum, setStartAyahNum] = useState<number>(1);
+  const [endAyahNum, setEndAyahNum] = useState<number>(RECITATION_AYAHS[0].ayahNumber);
+
+  // Strip any leading numbers like "114. " or "[114] " from surah names
+  const formatCleanSurahName = (rawName: string): string => {
+    return (rawName || '').replace(/^\s*(?:\[\d+\]\s*|\d+\.\s*)+/, '').trim();
+  };
+
+  // Normalize Latin surah search query so "al baqoroh" matches "Surah Al-Baqarah"
+  const normalizeSurahLatinSearch = (text: string): string => {
+    return (text || '')
+      .toLowerCase()
+      .replace(/ayat\s*\d+(?:\s*[-–]\s*\d+)?/g, '')
+      .replace(/\b\d+\s*[-–]\s*\d+\b/g, '')
+      .replace(/surah|surat|qs/g, '')
+      .replace(/['’`\-_\s]/g, '')
+      .replace(/o/g, 'a')
+      .replace(/sy/g, 'sh')
+      .replace(/ts/g, 'th')
+      .replace(/dz/g, 'dh')
+      .replace(/kh/g, 'k')
+      .replace(/q/g, 'k');
+  };
 
   const filteredSurahs = useMemo(() => {
     if (!surahSearchQuery.trim()) return RECITATION_AYAHS;
-    const q = surahSearchQuery.toLowerCase().trim();
-    return RECITATION_AYAHS.filter(
-      (item) =>
-        item.surahName.toLowerCase().includes(q) ||
-        item.surahArabic.includes(q) ||
-        String(item.surahNumber).includes(q)
-    );
+    const rawQ = surahSearchQuery.toLowerCase().trim();
+    const normQ = normalizeSurahLatinSearch(rawQ);
+    return RECITATION_AYAHS.filter((item) => {
+      const cleanName = formatCleanSurahName(item.surahName).toLowerCase();
+      const normName = normalizeSurahLatinSearch(cleanName);
+      return (
+        cleanName.includes(rawQ) ||
+        (normQ.length > 0 && normName.includes(normQ)) ||
+        item.surahArabic.includes(rawQ)
+      );
+    });
   }, [surahSearchQuery]);
 
-  const currentAyah: RecitationAyah = useMemo(() => {
+  const baseSurah: RecitationAyah = useMemo(() => {
     return RECITATION_AYAHS.find((a) => a.id === selectedAyahId) || RECITATION_AYAHS[0];
   }, [selectedAyahId]);
+
+  const effectiveStartAyah = Math.max(1, Math.min(startAyahNum, baseSurah.ayahNumber));
+  const effectiveEndAyah = Math.max(effectiveStartAyah, Math.min(endAyahNum, baseSurah.ayahNumber));
+
+  const currentAyah: RecitationAyah = useMemo(() => {
+    const cleanName = formatCleanSurahName(baseSurah.surahName);
+    const filteredWords = baseSurah.words.filter((w) => {
+      const aNum = w.ayahNumber || 1;
+      const isWaqafSymbolOnly = /^[\u06D6-\u06ED\u06DD\u06DE\u06E9]+$/.test(w.arabic);
+      return aNum >= effectiveStartAyah && aNum <= effectiveEndAyah && !isWaqafSymbolOnly;
+    });
+
+    const filteredAyahItems = (baseSurah.ayahs || []).filter(
+      (a) => a.numberInSurah >= effectiveStartAyah && a.numberInSurah <= effectiveEndAyah
+    );
+
+    const rangeTranslation =
+      filteredAyahItems.length > 0
+        ? filteredAyahItems.map((a) => `(${a.numberInSurah}) ${a.translation}`).join(' ')
+        : baseSurah.translation;
+
+    const selectedAyahCount = effectiveEndAyah - effectiveStartAyah + 1;
+
+    return {
+      ...baseSurah,
+      surahName: cleanName,
+      ayahNumber: selectedAyahCount,
+      words: filteredWords,
+      ayahs: filteredAyahItems,
+      translation: rangeTranslation,
+      idealDurationMinSec: Math.max(6, selectedAyahCount * 3),
+      idealDurationMaxSec: Math.max(18, selectedAyahCount * 8)
+    };
+  }, [baseSurah, effectiveStartAyah, effectiveEndAyah]);
+
+  const activeAyahRangeLabel = useMemo(() => {
+    if (effectiveStartAyah === effectiveEndAyah) {
+      return `Ayat ${effectiveStartAyah}`;
+    }
+    return `Ayat ${effectiveStartAyah}–${effectiveEndAyah} (${effectiveEndAyah - effectiveStartAyah + 1} Ayat)`;
+  }, [effectiveStartAyah, effectiveEndAyah]);
 
   // AI-detected surah name (populated if audio/speech matches a different surah)
   const [detectedSurahName, setDetectedSurahName] = useState<string | null>(null);
@@ -210,8 +285,50 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
   // Dynamic Ayah Words (populated with evaluation results only after recording)
   const [evaluatedWords, setEvaluatedWords] = useState<AyahWord[]>(currentAyah.words);
 
+  // Automatic Tajwid detection per word for the active Surah (intra-word, cross-word, and waqaf)
+  const surahTajweedByWord: DetectedTajweedRule[][] = useMemo(() => {
+    return currentAyah.words.map((w, idx) => {
+      const currentVerseNum = w.ayahNumber || 1;
+      const nextWord = currentAyah.words[idx + 1];
+      const isEndOfVerse = !nextWord || (nextWord.ayahNumber || 1) !== currentVerseNum;
+      return detectWordTajweedRules(w.arabic, nextWord?.arabic, isEndOfVerse);
+    });
+  }, [currentAyah]);
+
+  // Distinct detected Tajwid rules summary across the entire active Surah
+  const surahDistinctTajweedRules: DetectedTajweedRule[] = useMemo(() => {
+    const map = new Map<string, DetectedTajweedRule>();
+    surahTajweedByWord.flat().forEach((rule) => {
+      if (!map.has(rule.name)) {
+        map.set(rule.name, rule);
+      }
+    });
+    return Array.from(map.values());
+  }, [surahTajweedByWord]);
+
+  const handleChangeAyahRange = (newStart: number, newEnd: number) => {
+    if (isRecording) {
+      onShowToast('Hentikan rekaman terlebih dahulu sebelum mengubah rentang ayat.');
+      return;
+    }
+    const clampedStart = Math.max(1, Math.min(newStart, baseSurah.ayahNumber));
+    const clampedEnd = Math.max(clampedStart, Math.min(newEnd, baseSurah.ayahNumber));
+    setStartAyahNum(clampedStart);
+    setEndAyahNum(clampedEnd);
+    setSelectedWord(null);
+    setIsEvaluated(false);
+    setEvaluationJson(null);
+    setSpeechTranscript('');
+    speechTranscriptRef.current = '';
+    setIsSilenceDetected(false);
+    setRecordedAudioUrl(null);
+    setRecordedAudioBlob(null);
+    setRecordSeconds(0);
+    setIsSubmitted(false);
+  };
+
   // Switch Surah handler
-  const handleSelectAyah = (ayahId: string) => {
+  const handleSelectAyah = (ayahId: string, customStart?: number, customEnd?: number) => {
     if (isRecording) {
       onShowToast('Hentikan rekaman terlebih dahulu sebelum mengganti surah.');
       return;
@@ -227,7 +344,26 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
     setSelectedAyahId(ayahId);
     const chosen = RECITATION_AYAHS.find((a) => a.id === ayahId);
     if (chosen) {
-      setEvaluatedWords(chosen.words);
+      // If user typed a range in search query like "al baqoroh ayat 1-5", apply that range;
+      // otherwise default long surahs (>10 ayahs) to Ayat 1-5 and short surahs to all ayahs
+      const rangeMatch = surahSearchQuery.match(/(\d+)\s*[-–]\s*(\d+)/);
+      const defaultStart =
+        customStart !== undefined
+          ? customStart
+          : rangeMatch
+          ? Math.max(1, Math.min(parseInt(rangeMatch[1], 10), chosen.ayahNumber))
+          : 1;
+      const defaultEnd =
+        customEnd !== undefined
+          ? customEnd
+          : rangeMatch
+          ? Math.max(defaultStart, Math.min(parseInt(rangeMatch[2], 10), chosen.ayahNumber))
+          : chosen.ayahNumber > 10
+          ? Math.min(5, chosen.ayahNumber)
+          : chosen.ayahNumber;
+
+      setStartAyahNum(defaultStart);
+      setEndAyahNum(defaultEnd);
       setUstadzFeedback(chosen.ustadzNote);
       setSelectedWord(null);
       setIsEvaluated(false);
@@ -240,7 +376,10 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
       setRecordedAudioBlob(null);
       setRecordSeconds(0);
       setIsSubmitted(false);
-      onShowToast(`🎯 Target surah: ${chosen.surahName}. Silakan dengarkan Qari atau tekan mikrofon.`);
+      const cleanChosenName = formatCleanSurahName(chosen.surahName);
+      onShowToast(
+        `🎯 Target: ${cleanChosenName} (Ayat ${defaultStart}${defaultEnd !== defaultStart ? `–${defaultEnd}` : ''}). Silakan dengarkan Qari atau tekan mikrofon.`
+      );
     }
   };
 
@@ -266,6 +405,12 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [isSubmitted, setIsSubmitted] = useState(false);
   const [speedMode, setSpeedMode] = useState<'1.0x (Tartil)' | '1.25x (Hadar)' | '0.8x (Tahqiq)'>('1.0x (Tartil)');
+
+  useEffect(() => {
+    if (!isEvaluated) {
+      setEvaluatedWords(currentAyah.words);
+    }
+  }, [currentAyah, isEvaluated]);
 
   // Measured scores (only shown after evaluation)
   const [overallScore, setOverallScore] = useState<number>(94);
@@ -988,7 +1133,7 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
           ? 'Dept HX Pusat'
           : `${getUstadzTitle(activeUser)} Pembimbing`,
         surah: currentAyah.surahName,
-        ayah: currentAyah.surahName.includes('Ayat') ? currentAyah.surahName : `Ayat ${currentAyah.ayahNumber}`,
+        ayah: activeAyahRangeLabel,
         totalScore: overallScore,
         makhrajScore,
         tajweedScore,
@@ -1946,8 +2091,8 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
         </div>
       )}
 
-      {/* Compact Surah Selection Bar */}
-      <div className="bg-white rounded-2xl p-3 sm:p-3.5 shadow-sm border border-[#1b4332]/10">
+      {/* Compact Surah & Ayah Range Selection Bar */}
+      <div className="bg-white rounded-2xl p-3 sm:p-3.5 shadow-sm border border-[#1b4332]/10 space-y-2.5">
         <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-center">
           <div className="sm:col-span-5 relative">
             <span className="material-symbols-outlined absolute left-3 top-1/2 -translate-y-1/2 text-[18px] text-[#414844]">
@@ -1956,8 +2101,36 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
             <input
               type="text"
               value={surahSearchQuery}
-              onChange={(e) => setSurahSearchQuery(e.target.value)}
-              placeholder="Cari surah (misal: An-Nas, Al-Ikhlas)..."
+              onChange={(e) => {
+                const val = e.target.value;
+                setSurahSearchQuery(val);
+                // If user types e.g. "al baqoroh ayat 1-5", auto-select matching surah and apply range
+                const rangeMatch = val.match(/(\d+)\s*[-–]\s*(\d+)/);
+                const normVal = normalizeSurahLatinSearch(val);
+                if (normVal.length >= 4) {
+                  const found = RECITATION_AYAHS.find((item) =>
+                    normalizeSurahLatinSearch(formatCleanSurahName(item.surahName)).includes(normVal)
+                  );
+                  if (found && (found.id !== selectedAyahId || rangeMatch)) {
+                    const sNum = rangeMatch
+                      ? Math.max(1, Math.min(parseInt(rangeMatch[1], 10), found.ayahNumber))
+                      : found.id !== selectedAyahId
+                      ? 1
+                      : startAyahNum;
+                    const eNum = rangeMatch
+                      ? Math.max(sNum, Math.min(parseInt(rangeMatch[2], 10), found.ayahNumber))
+                      : found.id !== selectedAyahId
+                      ? found.ayahNumber > 10
+                        ? Math.min(5, found.ayahNumber)
+                        : found.ayahNumber
+                      : endAyahNum;
+                    setSelectedAyahId(found.id);
+                    setStartAyahNum(sNum);
+                    setEndAyahNum(eNum);
+                  }
+                }
+              }}
+              placeholder="Cari surah (misal: Al-Baqarah ayat 1-5, An-Nas)..."
               className="w-full pl-9 pr-8 py-2 bg-[#f8f9ff] border border-[#1b4332]/15 rounded-xl text-xs text-[#141b2b] placeholder-[#414844]/60 focus:outline-none focus:ring-2 focus:ring-[#00452c]"
             />
             {surahSearchQuery && (
@@ -1977,20 +2150,145 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
               onChange={(e) => handleSelectAyah(e.target.value)}
               className="w-full pl-3 pr-8 py-2 bg-[#012d1d] border border-[#012d1d] rounded-xl text-xs font-bold text-[#fed488] appearance-none focus:outline-none focus:ring-2 focus:ring-[#00452c] cursor-pointer"
             >
-              {filteredSurahs.map((item) => (
-                <option
-                  key={item.id}
-                  value={item.id}
-                  className="bg-[#012d1d] text-white py-1.5 font-medium"
-                >
-                  [{item.surahNumber}] {item.surahName} ({item.surahArabic}) — {item.ayahNumber} Ayat ({item.words.length} Kata)
-                </option>
-              ))}
+              {filteredSurahs.map((item) => {
+                const cleanName = formatCleanSurahName(item.surahName);
+                const cleanWordCount = item.words.filter(
+                  (w) => !/^[\u06D6-\u06ED\u06DD\u06DE\u06E9]+$/.test(w.arabic)
+                ).length;
+                return (
+                  <option
+                    key={item.id}
+                    value={item.id}
+                    className="bg-[#012d1d] text-white py-1.5 font-medium"
+                  >
+                    {cleanName} - {item.ayahNumber} Ayat - {cleanWordCount} Kata
+                  </option>
+                );
+              })}
             </select>
             <div className="absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none text-[#fed488] flex items-center">
               <span className="material-symbols-outlined text-[20px]">arrow_drop_down</span>
             </div>
           </div>
+        </div>
+
+        {/* Ayah Range Selector Row (Tentukan Jumlah / Batas Ayat, misal Ayat 1-5) */}
+        <div className="pt-2 border-t border-[#f1f3ff] flex items-center justify-between gap-2 flex-wrap">
+          <div className="flex items-center gap-2 flex-wrap">
+            <span className="text-[11px] font-bold text-[#012d1d] inline-flex items-center gap-1">
+              <span className="material-symbols-outlined text-[15px] text-[#00452c]">tune</span>
+              Pilih Ayat:
+            </span>
+
+            <div className="inline-flex items-center gap-1.5 bg-[#f8f9ff] px-2.5 py-1 rounded-xl border border-[#1b4332]/15">
+              <span className="text-[11px] text-[#414844]">Ayat</span>
+              <select
+                value={effectiveStartAyah}
+                onChange={(e) => {
+                  const newStart = parseInt(e.target.value, 10) || 1;
+                  handleChangeAyahRange(newStart, Math.max(newStart, effectiveEndAyah));
+                }}
+                className="bg-white border border-[#1b4332]/20 rounded-lg px-2 py-0.5 text-xs font-bold text-[#012d1d] focus:outline-none focus:ring-1 focus:ring-[#00452c] cursor-pointer"
+              >
+                {Array.from({ length: baseSurah.ayahNumber }, (_, i) => i + 1).map((num) => (
+                  <option key={`start-${num}`} value={num}>
+                    {num}
+                  </option>
+                ))}
+              </select>
+
+              <span className="text-[11px] text-[#414844] font-semibold">s/d</span>
+
+              <select
+                value={effectiveEndAyah}
+                onChange={(e) => {
+                  const newEnd = parseInt(e.target.value, 10) || effectiveStartAyah;
+                  handleChangeAyahRange(effectiveStartAyah, newEnd);
+                }}
+                className="bg-white border border-[#1b4332]/20 rounded-lg px-2 py-0.5 text-xs font-bold text-[#012d1d] focus:outline-none focus:ring-1 focus:ring-[#00452c] cursor-pointer"
+              >
+                {Array.from(
+                  { length: baseSurah.ayahNumber - effectiveStartAyah + 1 },
+                  (_, i) => effectiveStartAyah + i
+                ).map((num) => (
+                  <option key={`end-${num}`} value={num}>
+                    {num}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            {/* Quick Ayah Range Presets */}
+            <div className="flex items-center gap-1 flex-wrap">
+              {baseSurah.ayahNumber >= 5 && (
+                <button
+                  type="button"
+                  onClick={() => handleChangeAyahRange(1, 5)}
+                  className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition-colors cursor-pointer ${
+                    effectiveStartAyah === 1 && effectiveEndAyah === 5
+                      ? 'bg-[#00452c] text-white'
+                      : 'bg-[#f1f3ff] text-[#012d1d] hover:bg-[#e9edff]'
+                  }`}
+                >
+                  Ayat 1–5
+                </button>
+              )}
+              {baseSurah.ayahNumber >= 10 && (
+                <button
+                  type="button"
+                  onClick={() => handleChangeAyahRange(1, 10)}
+                  className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition-colors cursor-pointer ${
+                    effectiveStartAyah === 1 && effectiveEndAyah === 10
+                      ? 'bg-[#00452c] text-white'
+                      : 'bg-[#f1f3ff] text-[#012d1d] hover:bg-[#e9edff]'
+                  }`}
+                >
+                  Ayat 1–10
+                </button>
+              )}
+              {baseSurah.surahNumber === 2 && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => handleChangeAyahRange(255, 255)}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition-colors cursor-pointer ${
+                      effectiveStartAyah === 255 && effectiveEndAyah === 255
+                        ? 'bg-[#00452c] text-white'
+                        : 'bg-[#f1f3ff] text-[#012d1d] hover:bg-[#e9edff]'
+                    }`}
+                  >
+                    Ayat Kursi (255)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleChangeAyahRange(284, 286)}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition-colors cursor-pointer ${
+                      effectiveStartAyah === 284 && effectiveEndAyah === 286
+                        ? 'bg-[#00452c] text-white'
+                        : 'bg-[#f1f3ff] text-[#012d1d] hover:bg-[#e9edff]'
+                    }`}
+                  >
+                    Ayat 284–286
+                  </button>
+                </>
+              )}
+              <button
+                type="button"
+                onClick={() => handleChangeAyahRange(1, baseSurah.ayahNumber)}
+                className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition-colors cursor-pointer ${
+                  effectiveStartAyah === 1 && effectiveEndAyah === baseSurah.ayahNumber
+                    ? 'bg-[#00452c] text-white'
+                    : 'bg-[#f1f3ff] text-[#012d1d] hover:bg-[#e9edff]'
+                }`}
+              >
+                Semua ({baseSurah.ayahNumber} Ayat)
+              </button>
+            </div>
+          </div>
+
+          <span className="text-[11px] font-bold text-[#00452c] bg-[#c1ecd4]/60 px-2.5 py-1 rounded-full">
+            {currentAyah.surahName} - {activeAyahRangeLabel} - {currentAyah.words.length} Kata
+          </span>
         </div>
       </div>
 
@@ -2000,10 +2298,7 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
         <div className="flex items-center justify-between gap-2 flex-wrap pb-3 border-b border-[#f1f3ff]">
           <div className="flex items-center gap-2 flex-wrap">
             <span className="text-xs text-[#012d1d] bg-[#c1ecd4] px-3 py-1 rounded-full font-bold">
-              {currentAyah.surahName} • {currentAyah.ayahNumber} Ayat
-            </span>
-            <span className="text-xs text-[#775a19] font-medium">
-              {currentAyah.words.length} Kata
+              {currentAyah.surahName} - {activeAyahRangeLabel} - {currentAyah.words.length} Kata
             </span>
           </div>
 
@@ -2023,9 +2318,9 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
           </button>
         </div>
 
-        {/* Target Ayah Arabic Text (Full Surah) */}
+        {/* Target Ayah Arabic Text */}
         <div className="py-2 text-right space-y-3" dir="rtl">
-          {currentAyah.surahNumber !== 1 && currentAyah.surahNumber !== 9 && (
+          {currentAyah.surahNumber !== 1 && currentAyah.surahNumber !== 9 && effectiveStartAyah === 1 && (
             <div className="text-center pb-2 border-b border-[#f1f3ff]">
               <span className="font-amiri text-xl sm:text-2xl text-[#00452c]">
                 بِسْمِ ٱللَّهِ ٱلرَّحْمَٰنِ ٱلرَّحِيمِ
@@ -2036,13 +2331,15 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
           <p className="font-amiri text-2xl sm:text-3xl text-[#141b2b] tracking-wide flex flex-wrap justify-start items-center gap-y-3.5 gap-x-2 leading-[56px]">
             {currentAyah.words.map((w, idx) => {
               const evalItem = isEvaluated && evaluationJson ? evaluationJson.detail_kata[idx] : null;
+              const isSelected = isEvaluated && selectedWord?.id === w.id;
+
               const statusStyle = !evalItem
                 ? 'text-[#141b2b]'
                 : evalItem.status === 'benar'
-                ? 'bg-[#c1ecd4]/60 text-[#00452c] px-2 py-0.5 rounded-xl border border-[#00452c]/20'
+                ? 'bg-[#c1ecd4]/60 text-[#00452c] px-2 py-0.5 rounded-xl border border-[#00452c]/20 cursor-pointer'
                 : evalItem.status === 'terlewat'
-                ? 'bg-[#fed488]/70 text-[#785a1a] px-2 py-0.5 rounded-xl border border-[#775a19]/30'
-                : 'bg-[#ffdad6]/80 text-[#ba1a1a] px-2 py-0.5 rounded-xl border border-[#ba1a1a]/30';
+                ? 'bg-[#fed488]/70 text-[#785a1a] px-2 py-0.5 rounded-xl border border-[#775a19]/30 cursor-pointer'
+                : 'bg-[#ffdad6]/80 text-[#ba1a1a] px-2 py-0.5 rounded-xl border border-[#ba1a1a]/30 cursor-pointer';
 
               const currentVerseNum = w.ayahNumber || 1;
               const nextWord = currentAyah.words[idx + 1];
@@ -2050,7 +2347,18 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
 
               return (
                 <React.Fragment key={w.id}>
-                  <span className={`inline-block transition-colors ${statusStyle}`}>
+                  <span
+                    onClick={() => {
+                      if (isEvaluated) {
+                        setSelectedWord((prev) =>
+                          prev?.id === w.id ? null : evaluatedWords[idx] || w
+                        );
+                      }
+                    }}
+                    className={`inline-block transition-all font-amiri ${statusStyle} ${
+                      isSelected ? 'ring-2 ring-[#00452c] scale-105' : ''
+                    }`}
+                  >
                     {w.arabic}
                   </span>
                   {isEndOfVerse && (
@@ -2218,15 +2526,6 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
                   <div className="flex items-center gap-2">
                     <button
                       type="button"
-                      onClick={() => setShowRawJsonOutput((prev) => !prev)}
-                      className="px-3 py-1.5 rounded-xl bg-[#f1f3ff] hover:bg-[#e9edff] text-[#012d1d] text-xs font-bold cursor-pointer inline-flex items-center gap-1"
-                    >
-                      <span className="material-symbols-outlined text-[15px]">data_object</span>
-                      <span>{showRawJsonOutput ? 'Tutup JSON' : 'Lihat JSON'}</span>
-                    </button>
-
-                    <button
-                      type="button"
                       onClick={handleSubmit}
                       disabled={isSubmitting || isSubmitted}
                       className={`px-3.5 py-1.5 rounded-xl text-white text-xs font-bold cursor-pointer inline-flex items-center gap-1.5 ${
@@ -2243,7 +2542,137 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
                   </div>
                 </div>
 
-                {/* Word-by-Word Evaluation Table (detail_kata) */}
+                {/* 4-Metric Score Breakdown: Skor Akurasi, Skor Tajwid, Makharijul Huruf, Kelancaran */}
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                  <div className="p-2.5 rounded-xl bg-[#f8f9ff] border border-[#1b4332]/10">
+                    <span className="text-[10px] font-bold text-[#414844] uppercase">
+                      Akurasi Kata
+                    </span>
+                    <div className="text-base font-bold text-[#012d1d] mt-0.5">
+                      {evaluationJson.skor_akurasi}%
+                    </div>
+                  </div>
+                  <div className="p-2.5 rounded-xl bg-[#c1ecd4]/35 border border-[#00452c]/20">
+                    <span className="text-[10px] font-bold text-[#00452c] uppercase">
+                      Kaidah Tajwid
+                    </span>
+                    <div className="text-base font-bold text-[#00452c] mt-0.5">
+                      {tajweedScore}%
+                    </div>
+                  </div>
+                  <div className="p-2.5 rounded-xl bg-[#f8f9ff] border border-[#1b4332]/10">
+                    <span className="text-[10px] font-bold text-[#414844] uppercase">
+                      Makharijul Huruf
+                    </span>
+                    <div className="text-base font-bold text-[#012d1d] mt-0.5">
+                      {makhrajScore}%
+                    </div>
+                  </div>
+                  <div className="p-2.5 rounded-xl bg-[#f8f9ff] border border-[#1b4332]/10">
+                    <span className="text-[10px] font-bold text-[#414844] uppercase">
+                      Kelancaran (Tartil)
+                    </span>
+                    <div className="text-base font-bold text-[#012d1d] mt-0.5">
+                      {fluencyScore}%
+                    </div>
+                  </div>
+                </div>
+
+                {/* Interactive Word Tajwid Inspector Card (shown inside Koreksi when a word/row is clicked) */}
+                {selectedWord && (() => {
+                  const selectedIdx = currentAyah.words.findIndex((item) => item.id === selectedWord.id);
+                  const detectedRules =
+                    (selectedIdx >= 0 ? surahTajweedByWord[selectedIdx] : null) ||
+                    detectWordTajweedRules(selectedWord.arabic, undefined, false);
+                  const evalDetail =
+                    selectedIdx >= 0 ? evaluationJson.detail_kata[selectedIdx] : null;
+
+                  return (
+                    <div className="p-3.5 rounded-2xl bg-[#f8f9ff] border border-[#00452c]/20 space-y-2.5 animate-in fade-in">
+                      <div className="flex items-center justify-between gap-2 flex-wrap">
+                        <div className="flex items-center gap-2.5">
+                          <span className="font-amiri text-2xl text-[#00452c] bg-[#c1ecd4]/60 px-3 py-1 rounded-xl border border-[#00452c]/20" dir="rtl">
+                            {selectedWord.arabic}
+                          </span>
+                          <div>
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span className="text-xs font-bold text-[#012d1d]">
+                                Detail Hukum Tajwid Kata #{selectedIdx + 1}
+                              </span>
+                              {selectedWord.transliteration && (
+                                <span className="text-[11px] text-[#414844] italic">
+                                  ({selectedWord.transliteration})
+                                </span>
+                              )}
+                              {evalDetail && (
+                                <span
+                                  className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase ${
+                                    evalDetail.status === 'benar'
+                                      ? 'bg-[#c1ecd4] text-[#00452c]'
+                                      : evalDetail.status === 'terlewat'
+                                      ? 'bg-[#fed488] text-[#785a1a]'
+                                      : 'bg-[#ffdad6] text-[#ba1a1a]'
+                                  }`}
+                                >
+                                  {evalDetail.status}
+                                </span>
+                              )}
+                            </div>
+                            <p className="text-[11px] text-[#414844]">
+                              Klik tombol audio di kanan untuk mendengarkan contoh pelafalan kata ini
+                            </p>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => handlePlayIsolatedPhonetic(selectedWord)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-[#00452c] text-white text-[11px] font-bold hover:bg-[#012d1d] cursor-pointer"
+                          >
+                            <span className="material-symbols-outlined text-[15px]">
+                              {isPlayingPhonetic ? 'volume_up' : 'play_circle'}
+                            </span>
+                            <span>Dengar Lafaz</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setSelectedWord(null)}
+                            className="p-1 rounded-lg text-[#414844] hover:bg-[#e9edff] cursor-pointer"
+                            title="Tutup detail tajwid"
+                          >
+                            <span className="material-symbols-outlined text-[16px]">close</span>
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        {detectedRules.map((rule, rIdx) => (
+                          <div
+                            key={`${rule.name}-${rIdx}`}
+                            className="p-2.5 rounded-xl bg-white border border-[#1b4332]/10 space-y-1"
+                          >
+                            <div className="flex items-center justify-between gap-1.5">
+                              <span
+                                className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${rule.colorClass}`}
+                              >
+                                {rule.name}
+                              </span>
+                              <span className="text-[10px] font-semibold text-[#414844]">
+                                {rule.category}
+                              </span>
+                            </div>
+                            <p className="text-[11px] text-[#141b2b] leading-snug">
+                              {rule.description}
+                            </p>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  );
+                })()}
+
+                {/* Word-by-Word Evaluation & Tajwid Table (detail_kata) */}
                 <div className="rounded-xl border border-[#1b4332]/15 overflow-hidden">
                   <div className="overflow-x-auto">
                     <table className="w-full text-left border-collapse text-xs">
@@ -2252,47 +2681,81 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
                           <th className="py-2 px-3 font-bold w-10">#</th>
                           <th className="py-2 px-3 font-bold text-right">Kata Target</th>
                           <th className="py-2 px-3 font-bold text-right">Kata Terbaca</th>
+                          <th className="py-2 px-3 font-bold">Deteksi Hukum Tajwid</th>
                           <th className="py-2 px-3 font-bold">Status</th>
-                          <th className="py-2 px-3 font-bold">Catatan Kesalahan</th>
+                          <th className="py-2 px-3 font-bold">Evaluasi Tajwid &amp; Makhraj</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-[#1b4332]/10">
-                        {evaluationJson.detail_kata.map((item, idx) => (
-                          <tr
-                            key={`${item.kata_target}-${idx}`}
-                            className={
-                              item.status === 'benar'
-                                ? 'bg-white'
-                                : item.status === 'terlewat'
-                                ? 'bg-[#fff8ec]'
-                                : 'bg-[#fff5f4]'
-                            }
-                          >
-                            <td className="py-2 px-3 font-semibold text-[#414844]">{idx + 1}</td>
-                            <td className="py-2 px-3 font-amiri text-lg text-[#012d1d] text-right" dir="rtl">
-                              {item.kata_target}
-                            </td>
-                            <td className="py-2 px-3 font-amiri text-lg text-[#141b2b] text-right" dir="rtl">
-                              {item.kata_terbaca}
-                            </td>
-                            <td className="py-2 px-3">
-                              <span
-                                className={`inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold uppercase ${
-                                  item.status === 'benar'
-                                    ? 'bg-[#c1ecd4] text-[#00452c]'
-                                    : item.status === 'terlewat'
-                                    ? 'bg-[#fed488] text-[#785a1a]'
-                                    : 'bg-[#ffdad6] text-[#ba1a1a]'
-                                }`}
-                              >
-                                {item.status}
-                              </span>
-                            </td>
-                            <td className="py-2 px-3 text-xs text-[#414844]">
-                              {item.catatan_kesalahan || <span className="text-[#00452c]">—</span>}
-                            </td>
-                          </tr>
-                        ))}
+                        {evaluationJson.detail_kata.map((item, idx) => {
+                          const tajwidRules = item.daftar_tajwid || surahTajweedByWord[idx] || [];
+                          const targetWordObj = evaluatedWords[idx] || currentAyah.words[idx];
+                          const isRowSelected = selectedWord && targetWordObj && selectedWord.id === targetWordObj.id;
+                          return (
+                            <tr
+                              key={`${item.kata_target}-${idx}`}
+                              onClick={() => {
+                                if (targetWordObj) {
+                                  setSelectedWord((prev) =>
+                                    prev?.id === targetWordObj.id ? null : targetWordObj
+                                  );
+                                }
+                              }}
+                              className={`cursor-pointer transition-colors ${
+                                isRowSelected
+                                  ? 'ring-2 ring-inset ring-[#00452c] bg-[#c1ecd4]/25'
+                                  : item.status === 'benar'
+                                  ? 'bg-white hover:bg-[#f8f9ff]'
+                                  : item.status === 'terlewat'
+                                  ? 'bg-[#fff8ec] hover:bg-[#fef1d8]'
+                                  : 'bg-[#fff5f4] hover:bg-[#ffe9e6]'
+                              }`}
+                            >
+                              <td className="py-2 px-3 font-semibold text-[#414844]">{idx + 1}</td>
+                              <td className="py-2 px-3 font-amiri text-lg text-[#012d1d] text-right" dir="rtl">
+                                {item.kata_target}
+                              </td>
+                              <td className="py-2 px-3 font-amiri text-lg text-[#141b2b] text-right" dir="rtl">
+                                {item.kata_terbaca}
+                              </td>
+                              <td className="py-2 px-3">
+                                <div className="flex flex-wrap gap-1">
+                                  {tajwidRules.map((rule, rIdx) => (
+                                    <span
+                                      key={`${rule.name}-${rIdx}`}
+                                      className={`inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold border ${rule.colorClass}`}
+                                      title={rule.description}
+                                    >
+                                      {rule.name}
+                                    </span>
+                                  ))}
+                                </div>
+                              </td>
+                              <td className="py-2 px-3">
+                                <span
+                                  className={`inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold uppercase ${
+                                    item.status === 'benar'
+                                      ? 'bg-[#c1ecd4] text-[#00452c]'
+                                      : item.status === 'terlewat'
+                                      ? 'bg-[#fed488] text-[#785a1a]'
+                                      : 'bg-[#ffdad6] text-[#ba1a1a]'
+                                  }`}
+                                >
+                                  {item.status}
+                                </span>
+                              </td>
+                              <td className="py-2 px-3 text-xs text-[#414844]">
+                                {item.catatan_kesalahan ? (
+                                  <span>{item.catatan_kesalahan}</span>
+                                ) : (
+                                  <span className="text-[#00452c] font-medium">
+                                    Lafaz &amp; kaidah {item.hukum_tajwid || 'tajwid'} sudah tepat
+                                  </span>
+                                )}
+                              </td>
+                            </tr>
+                          );
+                        })}
                       </tbody>
                     </table>
                   </div>
@@ -2304,34 +2767,10 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
                     tips_and_updates
                   </span>
                   <div className="text-xs text-[#141b2b] leading-relaxed">
-                    <span className="font-bold text-[#012d1d]">Saran Perbaikan: </span>
+                    <span className="font-bold text-[#012d1d]">Saran Perbaikan Tajwid &amp; Makhraj: </span>
                     {evaluationJson.ringkasan_saran}
                   </div>
                 </div>
-
-                {/* Valid JSON Output Block (Collapsible) */}
-                {showRawJsonOutput && (
-                  <div className="rounded-xl bg-[#0d1322] text-[#e2e8f0] p-3.5 space-y-2">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-[11px] font-bold text-[#c1ecd4]">
-                        Output JSON Evaluator
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          navigator.clipboard?.writeText(JSON.stringify(evaluationJson, null, 2));
-                          onShowToast('JSON berhasil disalin');
-                        }}
-                        className="px-2.5 py-1 rounded-lg bg-white/10 hover:bg-white/20 text-[10px] font-semibold text-white transition-colors cursor-pointer"
-                      >
-                        Salin JSON
-                      </button>
-                    </div>
-                    <pre className="text-[11px] font-mono leading-relaxed overflow-x-auto whitespace-pre-wrap text-[#c1ecd4]">
-                      {JSON.stringify(evaluationJson, null, 2)}
-                    </pre>
-                  </div>
-                )}
               </>
             )
           )}
