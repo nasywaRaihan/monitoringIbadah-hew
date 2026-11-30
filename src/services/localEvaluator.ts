@@ -897,12 +897,16 @@ export function normalizeArabic(text: string): string {
   if (!text) return '';
   return (
     text
-      // Convert Uthmani superscribed/dagger alif (ـٰ) into standard alif where standard Imla'i writes it, or strip light tashkeel
+      // Convert Uthmani silent-Waw + Dagger Alif (\u0648\u0670 without Fathah, e.g. ٱلصَّلَوٰةَ, ٱلزَّكَوٰةَ, ٱلْحَيَوٰةِ) to Alif
+      .replace(/\u0648\u0670/g, 'ا')
+      // Preserve Uthmani high/low Hamzah marks (\u0654 / \u0655 on Tatweel) before stripping diacritics
+      .replace(/\u0640?[\u0654\u0655]/g, 'ا')
+      // Convert remaining Uthmani superscribed/dagger alif (ـٰ) into standard alif
       .replace(/\u0670/g, 'ا')
       // Remove Arabic diacritics / tashkeel / harakat / Quranic pause marks
       .replace(/[\u064B-\u065F\u06D6-\u06ED\u08F0-\u08FF]/g, '')
-      // Unify all forms of Alif & Hamzah on Alif (أ إ آ ٱ ٲ ٳ) -> ا
-      .replace(/[أإآٱٲٳ]/g, 'ا')
+      // Unify all forms of Alif & standalone Hamzah (أ إ آ ٱ ٲ ٳ ء) -> ا
+      .replace(/[أإآٱٲٳء]/g, 'ا')
       // Unify Hamzah on Waw/Ya variants for comparison tolerance where Imla'i differs
       .replace(/[ؤ]/g, 'و')
       .replace(/[ئ]/g, 'ي')
@@ -920,17 +924,22 @@ export function normalizeArabic(text: string): string {
 }
 
 /**
- * Further normalizes skeleton consonants (rasm) by collapsing duplicate consecutive Alifs
- * that arise when converting Uthmani dagger alif (e.g. الرَّحْمَٰنِ -> الرحمان vs الرحمن).
+ * Further normalizes skeleton consonants (rasm) by preserving leading Alif (if any),
+ * removing internal/trailing Uthmani vs Imla'i Alifs (e.g. الرَّحْمَٰنِ <-> الرحمن, ٱلسَّمَٰوَٰتِ <-> السماوات),
+ * and collapsing duplicate consecutive glide letters (e.g. نبيين / رؤوس).
  */
-export function normalizeArabicSkeleton(word: string): string {
-  const base = normalizeArabic(word).replace(/\s+/g, '');
+export function normalizeArabicSkeleton(word: string, unifyAllHamzahSeats: boolean = false): string {
+  const prepared = unifyAllHamzahSeats
+    ? word.replace(/[أإآٱٲٳءؤئ]/g, 'ا').replace(/\u0640?[\u0654\u0655]/g, 'ا')
+    : word;
+  const base = normalizeArabic(prepared).replace(/\s+/g, '');
   if (!base) return '';
-  return base
-    .replace(/ا+/g, 'ا')
-    .replace(/^ال/, 'ال')
-    // Handle common Uthmani vs Imla'i alif differences (e.g. رحمان <-> رحمن, سموت <-> سماوات, اله <-> الاه)
-    .replace(/ا/g, '');
+  const hasLeadingAlif = base.startsWith('ا');
+  const stripped = base
+    .replace(/ا+/g, '')
+    .replace(/و+/g, 'و')
+    .replace(/ي+/g, 'ي');
+  return hasLeadingAlif ? `ا${stripped}` : stripped;
 }
 
 /**
@@ -1003,6 +1012,8 @@ export function compareWordHarakatMismatch(
   // Expand Uthmani dagger alif (\u0670) on non-Alif letters into Fathah + Alif so letter positions align with standard Imla'i
   const expandDaggerAlif = (w: string) =>
     w
+      .replace(/\u0648\u0670/g, '\u0627')
+      .replace(/\u0640?[\u0654\u0655]/g, '\u0621')
       .replace(/([^\u0627\u0649\u064E])\u0670/g, '$1\u064E\u0627')
       .replace(/\u064E\u0670/g, '\u064E\u0627');
 
@@ -1082,13 +1093,31 @@ export function isArabicWordMatch(
   const normSpoken = normalizeArabic(spokenWord).replace(/\s+/g, '');
   if (!normTarget || !normSpoken) return false;
 
-  // First check if consonants match
-  let consonantMatches = normTarget === normSpoken;
-  if (!consonantMatches) {
-    const skelTarget = normalizeArabicSkeleton(targetWord);
-    const skelSpoken = normalizeArabicSkeleton(spokenWord);
-    if (skelTarget.length >= 2 && skelTarget === skelSpoken) {
+  // Strip Uthmani silent-circle letters ([\u0627\u0648\u064A]\u06DF, e.g. سَأُو۟رِيكُمْ vs سأريكم) as an alternate target form
+  const targetVariants = [targetWord];
+  if (/[\u0627\u0648\u064A]\u06DF/.test(targetWord)) {
+    targetVariants.push(targetWord.replace(/[\u0627\u0648\u064A]\u06DF/g, ''));
+  }
+
+  // First check if consonants match (allowing Uthmani vs Imla'i Alif & Hamzah seat variants)
+  let consonantMatches = false;
+  for (const tVar of targetVariants) {
+    const normT = normalizeArabic(tVar).replace(/\s+/g, '');
+    if (normT === normSpoken) {
       consonantMatches = true;
+      break;
+    }
+    const skelT = normalizeArabicSkeleton(tVar, false);
+    const skelS = normalizeArabicSkeleton(spokenWord, false);
+    if (skelT.length >= 2 && skelT === skelS) {
+      consonantMatches = true;
+      break;
+    }
+    const hamzahSkelT = normalizeArabicSkeleton(tVar, true);
+    const hamzahSkelS = normalizeArabicSkeleton(spokenWord, true);
+    if (hamzahSkelT.length >= 2 && hamzahSkelT === hamzahSkelS) {
+      consonantMatches = true;
+      break;
     }
   }
 
@@ -1299,17 +1328,71 @@ export function evaluateQuranRecitationJSON(params: {
     cleanedSpokenTokens.splice(0, stripLen);
   }
 
+  // Merge spoken Huruf Muqaththa'at (e.g. "ألف لام ميم" -> "الم", "يا سين" -> "يس", "كاف ها يا عين صاد" -> "كهيعص")
+  // when the target surah contains Muqaththa'at letters so sequential alignment never shifts
+  const MUQATTAAT_PATTERNS: Array<{ normTarget: string; spokenSequences: string[][] }> = [
+    { normTarget: 'المص', spokenSequences: [['الف', 'لام', 'ميم', 'صاد']] },
+    { normTarget: 'المر', spokenSequences: [['الف', 'لام', 'ميم', 'را'], ['الف', 'لام', 'ميم', 'راء']] },
+    { normTarget: 'الم', spokenSequences: [['الف', 'لام', 'ميم']] },
+    { normTarget: 'الر', spokenSequences: [['الف', 'لام', 'را'], ['الف', 'لام', 'راء']] },
+    { normTarget: 'كهيعص', spokenSequences: [['كاف', 'ها', 'يا', 'عين', 'صاد'], ['كاف', 'هاء', 'ياء', 'عين', 'صاد']] },
+    { normTarget: 'طسم', spokenSequences: [['طا', 'سين', 'ميم'], ['طاء', 'سين', 'ميم']] },
+    { normTarget: 'طس', spokenSequences: [['طا', 'سين'], ['طاء', 'سين']] },
+    { normTarget: 'طه', spokenSequences: [['طا', 'ها'], ['طاء', 'هاء'], ['طاها']] },
+    { normTarget: 'عسق', spokenSequences: [['عين', 'سين', 'قاف']] },
+    { normTarget: 'يس', spokenSequences: [['يا', 'سين'], ['ياء', 'سين'], ['ياسين']] },
+    { normTarget: 'حم', spokenSequences: [['حا', 'ميم'], ['حاء', 'ميم'], ['حاميم']] },
+    { normTarget: 'ص', spokenSequences: [['صاد']] },
+    { normTarget: 'ق', spokenSequences: [['قاف']] },
+    { normTarget: 'ن', spokenSequences: [['نون']] },
+  ];
+
+  const targetNormSet = new Set(rawTargetWords.map((w) => normalizeArabic(w).replace(/\s+/g, '')));
+  const activeMuqattaat = MUQATTAAT_PATTERNS.filter((m) => targetNormSet.has(m.normTarget));
+
+  const muqattaatMergedTokens: string[] = [];
+  if (activeMuqattaat.length > 0) {
+    let i = 0;
+    while (i < cleanedSpokenTokens.length) {
+      let matchedLen = 0;
+      let matchedCanonical = '';
+      for (const m of activeMuqattaat) {
+        for (const seq of m.spokenSequences) {
+          if (i + seq.length <= cleanedSpokenTokens.length) {
+            const allMatch = seq.every(
+              (expectedNorm, offset) =>
+                normalizeArabic(cleanedSpokenTokens[i + offset]).replace(/\s+/g, '') === expectedNorm
+            );
+            if (allMatch && seq.length > matchedLen) {
+              matchedLen = seq.length;
+              matchedCanonical = m.normTarget;
+            }
+          }
+        }
+      }
+      if (matchedLen > 0) {
+        muqattaatMergedTokens.push(matchedCanonical);
+        i += matchedLen;
+      } else {
+        muqattaatMergedTokens.push(cleanedSpokenTokens[i]);
+        i++;
+      }
+    }
+  } else {
+    muqattaatMergedTokens.push(...cleanedSpokenTokens);
+  }
+
   // Merge standalone single-letter proclitics (e.g. "و" + "الناس" -> "والناس", "ب" + "رب" -> "برب")
   // that mobile Web Speech API often splits into two tokens
   const spokenWords: string[] = [];
-  for (let i = 0; i < cleanedSpokenTokens.length; i++) {
-    const tok = cleanedSpokenTokens[i];
+  for (let i = 0; i < muqattaatMergedTokens.length; i++) {
+    const tok = muqattaatMergedTokens[i];
     const normTok = normalizeArabic(tok).replace(/\s+/g, '');
     if (
       (normTok === 'و' || normTok === 'ف' || normTok === 'ب' || normTok === 'ل' || normTok === 'ك') &&
-      i + 1 < cleanedSpokenTokens.length
+      i + 1 < muqattaatMergedTokens.length
     ) {
-      spokenWords.push(tok + cleanedSpokenTokens[i + 1]);
+      spokenWords.push(tok + muqattaatMergedTokens[i + 1]);
       i++;
     } else {
       spokenWords.push(tok);

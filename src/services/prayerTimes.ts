@@ -1,5 +1,6 @@
 // Accurate Indonesian & Global Prayer Times Engine with Solar Astronomy
 // Standards compliant with Kementerian Agama Republik Indonesia (Kemenag RI) & MWL
+import indonesiaRegionsRaw from '../data/indonesiaRegions.json';
 
 export interface RegionLocation {
   id: string;
@@ -22,153 +23,25 @@ export interface PrayerTimeItem {
   isPrayer: boolean; // false for Syuruq (sunrise)
 }
 
-// Popular Indonesian Cities & Regions
+// Seluruh Kabupaten & Kota di Indonesia (38 Provinsi, 514 Kab/Kota) + Lokasi Utama PT HEW
+const PINNED_PRIMARY_REGION: RegionLocation = {
+  id: 'reg-purbalingga',
+  name: 'Purbalingga (PT HEW)',
+  province: 'Jawa Tengah',
+  lat: -7.391215,
+  lng: 109.344018,
+  timezone: 7,
+  timezoneName: 'WIB'
+};
+
 export const DEFAULT_INDONESIAN_REGIONS: RegionLocation[] = [
-  {
-    id: 'reg-purbalingga',
-    name: 'Purbalingga (PT HEW)',
-    province: 'Jawa Tengah',
-    lat: -7.391215,
-    lng: 109.344018,
-    timezone: 7,
-    timezoneName: 'WIB'
-  },
-  {
-    id: 'reg-banyumas',
-    name: 'Banyumas / Purwokerto',
-    province: 'Jawa Tengah',
-    lat: -7.4243,
-    lng: 109.2304,
-    timezone: 7,
-    timezoneName: 'WIB'
-  },
-  {
-    id: 'reg-jakarta',
-    name: 'DKI Jakarta',
-    province: 'DKI Jakarta',
-    lat: -6.2088,
-    lng: 106.8456,
-    timezone: 7,
-    timezoneName: 'WIB'
-  },
-  {
-    id: 'reg-bandung',
-    name: 'Bandung',
-    province: 'Jawa Barat',
-    lat: -6.9175,
-    lng: 107.6191,
-    timezone: 7,
-    timezoneName: 'WIB'
-  },
-  {
-    id: 'reg-semarang',
-    name: 'Semarang',
-    province: 'Jawa Tengah',
-    lat: -6.9667,
-    lng: 110.4167,
-    timezone: 7,
-    timezoneName: 'WIB'
-  },
-  {
-    id: 'reg-yogyakarta',
-    name: 'Yogyakarta',
-    province: 'D.I. Yogyakarta',
-    lat: -7.7956,
-    lng: 110.3695,
-    timezone: 7,
-    timezoneName: 'WIB'
-  },
-  {
-    id: 'reg-surakarta',
-    name: 'Solo / Surakarta',
-    province: 'Jawa Tengah',
-    lat: -7.5667,
-    lng: 110.8167,
-    timezone: 7,
-    timezoneName: 'WIB'
-  },
-  {
-    id: 'reg-surabaya',
-    name: 'Surabaya',
-    province: 'Jawa Timur',
-    lat: -7.2575,
-    lng: 112.7521,
-    timezone: 7,
-    timezoneName: 'WIB'
-  },
-  {
-    id: 'reg-malang',
-    name: 'Malang',
-    province: 'Jawa Timur',
-    lat: -7.9797,
-    lng: 112.6304,
-    timezone: 7,
-    timezoneName: 'WIB'
-  },
-  {
-    id: 'reg-medan',
-    name: 'Medan',
-    province: 'Sumatera Utara',
-    lat: 3.5952,
-    lng: 98.6722,
-    timezone: 7,
-    timezoneName: 'WIB'
-  },
-  {
-    id: 'reg-padang',
-    name: 'Padang',
-    province: 'Sumatera Barat',
-    lat: -0.9471,
-    lng: 100.4172,
-    timezone: 7,
-    timezoneName: 'WIB'
-  },
-  {
-    id: 'reg-palembang',
-    name: 'Palembang',
-    province: 'Sumatera Selatan',
-    lat: -2.9909,
-    lng: 104.7565,
-    timezone: 7,
-    timezoneName: 'WIB'
-  },
-  {
-    id: 'reg-makassar',
-    name: 'Makassar',
-    province: 'Sulawesi Selatan',
-    lat: -5.1477,
-    lng: 119.4327,
-    timezone: 8,
-    timezoneName: 'WITA'
-  },
-  {
-    id: 'reg-denpasar',
-    name: 'Denpasar',
-    province: 'Bali',
-    lat: -8.6705,
-    lng: 115.2126,
-    timezone: 8,
-    timezoneName: 'WITA'
-  },
-  {
-    id: 'reg-balikpapan',
-    name: 'Balikpapan / IKN',
-    province: 'Kalimantan Timur',
-    lat: -1.2654,
-    lng: 116.8312,
-    timezone: 8,
-    timezoneName: 'WITA'
-  },
-  {
-    id: 'reg-jayapura',
-    name: 'Jayapura',
-    province: 'Papua',
-    lat: -2.5916,
-    lng: 140.669,
-    timezone: 9,
-    timezoneName: 'WIT'
-  }
+  PINNED_PRIMARY_REGION,
+  ...(indonesiaRegionsRaw as RegionLocation[])
 ];
+
+export const INDONESIAN_PROVINCES: string[] = Array.from(
+  new Set(DEFAULT_INDONESIAN_REGIONS.map((r) => r.province))
+).sort((a, b) => a.localeCompare(b, 'id'));
 
 // Helper to convert radians / degrees
 const degToRad = (d: number) => (d * Math.PI) / 180;
@@ -339,8 +212,8 @@ export function findNearestRegion(lat: number, lng: number): RegionLocation {
     }
   }
 
-  // If coordinates are specifically near Purbalingga / Banyumas
-  if (minDistance < 0.25) {
+  // Match any Indonesian regency/city within ~220km (covering all 514 Kab/Kota across Indonesia)
+  if (minDistance < 4.0) {
     return closest;
   }
 

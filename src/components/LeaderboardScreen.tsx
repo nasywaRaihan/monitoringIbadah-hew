@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { collection, onSnapshot, query, orderBy, limit } from 'firebase/firestore';
 import { db } from '../services/firebase';
-import { LeaderboardUser, ActiveUser } from '../types';
+import { LeaderboardUser, ActiveUser, HalaqahAttendanceSession } from '../types';
 import { DEFAULT_BASE_HALAQAHS, HalaqahDetail } from './HQAdminScreen';
 import { PremiumInitialAvatar } from './PremiumInitialAvatar';
 import { getUstadzTitle, formatSupervisorDisplayName } from '../services/ustadzTitle';
@@ -13,6 +13,7 @@ interface LeaderboardScreenProps {
   activeUser?: ActiveUser;
   onOpenAuth?: () => void;
   registeredUsers?: ActiveUser[];
+  attendanceSessions?: HalaqahAttendanceSession[];
 }
 
 const BASE_EMPLOYEES_ROSTER: ActiveUser[] = [];
@@ -378,7 +379,7 @@ export const LeaderboardScreen: React.FC<LeaderboardScreenProps> = ({
         </button>
       </div>
 
-      {/* SPECIAL DEPT HX FILTER BAR FOR PER-HALAQAH VIEW (Placed under Scope Buttons) */}
+      {/* SPECIAL DEPT HX FILTER BAR FOR PER-HALAQAH VIEW */}
       {isDeptHX && scope === 'group' && (
         <div className="w-full bg-white rounded-2xl p-3 sm:p-3.5 border border-[#1b4332]/10 shadow-sm space-y-2.5 overflow-hidden">
           <div className="flex items-center justify-between gap-2">
@@ -610,7 +611,7 @@ export const LeaderboardScreen: React.FC<LeaderboardScreenProps> = ({
               <div className="min-w-0 flex-1">
                 <h3 className="text-sm font-bold text-[#141b2b] leading-snug">
                   {scope === 'global'
-                    ? 'Klasemen Nasional (Akumulasi Seluruh Karyawan)'
+                    ? 'Klasemen Global (Akumulasi Seluruh Karyawan)'
                     : `Klasemen Internal: ${activeHalaqahTarget}`}
                 </h3>
                 <p className="text-[11px] text-[#717973] leading-snug mt-0.5">

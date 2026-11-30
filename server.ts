@@ -65,6 +65,39 @@ async function startServer() {
       const cleanBase64 = String(audioBase64).includes(',')
         ? String(audioBase64).split(',')[1]
         : String(audioBase64);
+      const cleanMimeType = String(mimeType).split(';')[0] || 'audio/webm';
+
+      // Helper for pre-recorded Arabic recitation transcription using gemini-3.5-transcribe
+      const transcribeWithGeminiAudio = async (): Promise<string> => {
+        const transcribeResp = await ai.models.generateContent({
+          model: 'gemini-3.5-transcribe',
+          contents: {
+            parts: [
+              {
+                inlineData: {
+                  mimeType: cleanMimeType,
+                  data: cleanBase64,
+                },
+              },
+              {
+                text: `Transkripsikan bacaan Al-Qur'an bahasa Arab pada audio ini kata demi kata persis seperti yang diucapkan pengguna (jangan mengoreksi otomatis kata yang salah ucap atau terlewat). Referensi surah: ${surahName}. Keluarkan hanya teks Arab hasil transkripsi.`,
+              },
+            ],
+          },
+        });
+        return (transcribeResp.text ?? '').trim();
+      };
+
+      // For long surah ranges (>120 words, e.g. Al-Baqarah full or 15+ ayahs), transcribe via gemini-3.5-transcribe
+      // and let deterministic sequential word-by-word evaluator align all target words without hitting JSON output limits.
+      if (targetWords.length > 120) {
+        const transcribedText = await transcribeWithGeminiAudio();
+        res.status(200).json({
+          transcribedText,
+          useLocalAlignmentWithTranscript: true,
+        });
+        return;
+      }
 
       const targetIndexedList = targetWords
         .map((w: string, i: number) => `${i + 1}. "${w}"`)
@@ -89,75 +122,87 @@ INSTRUKSI WAJIB & KETAT MENGENAI HARAKAT & HURUF:
 3. Jika ada kata target yang tidak diucapkan / terlewat di dalam audio, isi "kata_terbaca" dengan "-" dan "status" dengan "terlewat".
 4. Jumlah item pada array "detail_kata" HARUS SAMA PERSIS dengan jumlah kata target (${targetWords.length} kata) sesuai urutan.`;
 
-      const cleanMimeType = String(mimeType).split(';')[0] || 'audio/webm';
-
-      const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents: {
-          parts: [
-            {
-              inlineData: {
-                mimeType: cleanMimeType,
-                data: cleanBase64,
-              },
-            },
-            {
-              text: prompt,
-            },
-          ],
-        },
-        config: {
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              transkripsi_berharakat: {
-                type: Type.STRING,
-                description:
-                  'Transkripsi bahasa Arab lengkap dengan harakat (tashkeel penuh) persis seperti yang diucapkan pengguna di dalam audio tanpa auto-correct.',
-              },
-              detail_kata: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    kata_target: {
-                      type: Type.STRING,
-                      description: 'Kata dari ayat asli.',
-                    },
-                    kata_terbaca: {
-                      type: Type.STRING,
-                      description:
-                        'Kata lengkap dengan harakat persis seperti yang diucapkan pengguna di audio (isi "-" jika terlewat).',
-                    },
-                    status: {
-                      type: Type.STRING,
-                      description: 'Harus bernilai "benar", "salah", atau "terlewat".',
-                    },
-                    catatan_kesalahan: {
-                      type: Type.STRING,
-                      description:
-                        'Penjelasan spesifik dalam bahasa Indonesia yang santun jika salah harakat, salah tasydid, salah panjang pendek mad, tertukar makhraj huruf, atau terlewat. Kosongkan jika benar.',
-                    },
-                  },
-                  required: ['kata_target', 'kata_terbaca', 'status', 'catatan_kesalahan'],
+      try {
+        const response = await ai.models.generateContent({
+          model: 'gemini-4-hydrogen',
+          contents: {
+            parts: [
+              {
+                inlineData: {
+                  mimeType: cleanMimeType,
+                  data: cleanBase64,
                 },
               },
-              ringkasan_saran: {
-                type: Type.STRING,
-                description:
-                  'Saran perbaikan singkat dan spesifik mengenai ketepatan harakat, makhraj, atau kelancaran ayat ini.',
+              {
+                text: prompt,
               },
-            },
-            required: ['transkripsi_berharakat', 'detail_kata', 'ringkasan_saran'],
+            ],
           },
-        },
-      });
+          config: {
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                transkripsi_berharakat: {
+                  type: Type.STRING,
+                  description:
+                    'Transkripsi bahasa Arab lengkap dengan harakat (tashkeel penuh) persis seperti yang diucapkan pengguna di dalam audio tanpa auto-correct.',
+                },
+                detail_kata: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      kata_target: {
+                        type: Type.STRING,
+                        description: 'Kata dari ayat asli.',
+                      },
+                      kata_terbaca: {
+                        type: Type.STRING,
+                        description:
+                          'Kata lengkap dengan harakat persis seperti yang diucapkan pengguna di audio (isi "-" jika terlewat).',
+                      },
+                      status: {
+                        type: Type.STRING,
+                        description: 'Harus bernilai "benar", "salah", atau "terlewat".',
+                      },
+                      catatan_kesalahan: {
+                        type: Type.STRING,
+                        description:
+                          'Penjelasan spesifik dalam bahasa Indonesia yang santun jika salah harakat, salah tasydid, salah panjang pendek mad, tertukar makhraj huruf, atau terlewat. Kosongkan jika benar.',
+                      },
+                    },
+                    required: ['kata_target', 'kata_terbaca', 'status', 'catatan_kesalahan'],
+                  },
+                },
+                ringkasan_saran: {
+                  type: Type.STRING,
+                  description:
+                    'Saran perbaikan singkat dan spesifik mengenai ketepatan harakat, makhraj, atau kelancaran ayat ini.',
+                },
+              },
+              required: ['transkripsi_berharakat', 'detail_kata', 'ringkasan_saran'],
+            },
+          },
+        });
 
-      const rawText = (response.text ?? '{}').trim();
-      const parsed = JSON.parse(rawText);
-      res.status(200).json(parsed);
+        const rawText = (response.text ?? '{}').trim();
+        const parsed = JSON.parse(rawText);
+        if (Array.isArray(parsed?.detail_kata) && parsed.detail_kata.length > 0) {
+          res.status(200).json(parsed);
+          return;
+        }
+      } catch (primaryErr: any) {
+        console.warn('[Tilawah Primary Acoustic Eval Fallback to Transcribe]:', primaryErr?.message || primaryErr);
+      }
+
+      // Secondary server fallback: transcribe Arabic speech with gemini-3.5-transcribe
+      const transcribedText = await transcribeWithGeminiAudio();
+      res.status(200).json({
+        transcribedText,
+        useLocalAlignmentWithTranscript: true,
+      });
     } catch (err: any) {
       console.error('[Tilawah Audio Evaluation Error]:', err?.message || err);
       res.status(500).json({

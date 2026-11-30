@@ -49,6 +49,7 @@ import {
 import { SecuritySettingsModal } from './SecuritySettingsModal';
 import { getUstadzPinsMap, addSecurityAuditLog } from '../services/securityService';
 import { getUstadzTitle, formatSupervisorDisplayName, isMemberUnderUstadzah } from '../services/ustadzTitle';
+import { HalaqahAnalyticsChart } from './HalaqahAnalyticsChart';
 
 export interface HalaqahDetail {
   id: string;
@@ -853,7 +854,7 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
   };
 
   // Dashboard browsing states (Lihat Halaqah, List Karyawan, List Ustadz/ah, Rekap Presensi, Kelola Amalan Paten, Pantau Tugas Ustadz)
-  const [deptHxTab, setDeptHxTab] = useState<'halaqah' | 'students' | 'ustadz' | 'presensi' | 'amalan-paten' | 'tugas-ustadz'>('halaqah');
+  const [deptHxTab, setDeptHxTab] = useState<'halaqah' | 'students' | 'ustadz' | 'presensi' | 'amalan-paten' | 'tugas-ustadz' | 'statistik'>('halaqah');
   const [ustadzSearchQuery, setUstadzSearchQuery] = useState<string>('');
   const [selectedStudentDetail, setSelectedStudentDetail] = useState<any | null>(null);
 
@@ -1310,7 +1311,11 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
             phone: u.phone || '',
             isHaidMode: Boolean(u.isHaidMode),
             haidLockedForDate: u.haidLockedForDate || '',
-            haidEndedAfterDzuhurDate: u.haidEndedAfterDzuhurDate || ''
+            haidEndedAfterDzuhurDate: u.haidEndedAfterDzuhurDate || '',
+            lastActiveDate: u.lastActiveDate,
+            longestStreak: u.longestStreak,
+            activeDates: u.activeDates,
+            dailyCompletions: u.dailyCompletions
           };
           const key = `${u.role}:${normalizePersonNameKey(u.name, u.role)}`;
           const existing = byNameRole.get(key);
@@ -1971,6 +1976,17 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
               {ibadahDirectives.length}
             </span>
           )}
+        </button>
+        <button
+          onClick={() => { setDeptHxTab('statistik'); setSelectedHalaqahGroup(null); }}
+          className={`shrink-0 md:flex-1 py-2 px-3 sm:px-3.5 rounded-xl text-[11px] sm:text-xs font-bold transition-all flex items-center justify-center gap-1.5 cursor-pointer min-h-[44px] active:scale-95 whitespace-nowrap ${
+            deptHxTab === 'statistik'
+              ? 'bg-[#012d1d] text-white shadow-xs'
+              : 'text-[#414844] hover:bg-[#f1f3ff]'
+          }`}
+        >
+          <span className="material-symbols-outlined text-[18px] text-[#fed488]">monitoring</span>
+          <span>Grafik XP &amp; Streak</span>
         </button>
       </div>
 
@@ -3496,6 +3512,21 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
         </div>
       )}
 
+      {deptHxTab === 'statistik' && (
+        <div className="space-y-4">
+          <HalaqahAnalyticsChart
+            users={allStudentsList.filter((s: ActiveUser) => s.role === 'member') as ActiveUser[]}
+            allEmployees={allStudentsList.filter((s: ActiveUser) => s.role === 'member') as ActiveUser[]}
+            halaqahNames={allHalaqahPresets.map((h) => h.name)}
+            attendanceSessions={activeAttendanceSessions}
+            isDeptHX={true}
+            scopeLabel="Seluruh Halaqah"
+            allowPeriodToggle={true}
+            allowPersonMode={true}
+          />
+        </div>
+      )}
+
       {/* Modal: Edit Aturan Amalan Paten & Haid */}
       {editingPaten && (() => {
         const editingCondType = getAmalanConditionType(editingPaten);
@@ -4757,7 +4788,7 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
                           <span>
                             {selectedStudentDetail.isHaidMode
                               ? 'Mode Mutabaah Haid Aktif'
-                              : 'Karyawan Perempuan (Pengampu Ustadzah)'}
+                              : 'Karyawan Perempuan'}
                           </span>
                         </span>
                       </div>

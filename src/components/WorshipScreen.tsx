@@ -121,7 +121,9 @@ export const WorshipScreen: React.FC<WorshipScreenProps> = ({
     const izin = employeeAttendanceRecords.filter(r => r.status === 'izin').length;
     const sakit = employeeAttendanceRecords.filter(r => r.status === 'sakit').length;
     const alpa = employeeAttendanceRecords.filter(r => r.status === 'alpa').length;
-    const rate = total > 0 ? Math.round((hadir / total) * 100) : 0;
+    const earnedXp = employeeAttendanceRecords.reduce((sum, r) => sum + r.xpVal, 0);
+    const maxXp = total * 15;
+    const rate = maxXp > 0 ? Math.min(100, Math.round((earnedXp / maxXp) * 100)) : 0;
     return { total, hadir, izin, sakit, alpa, rate };
   }, [employeeAttendanceRecords]);
 
@@ -271,6 +273,17 @@ export const WorshipScreen: React.FC<WorshipScreenProps> = ({
   const [showRegionModal, setShowRegionModal] = useState(false);
   const [isDetectingGpsRegion, setIsDetectingGpsRegion] = useState(false);
   const [searchRegionQuery, setSearchRegionQuery] = useState('');
+
+  const filteredIndonesianRegions = useMemo(() => {
+    const q = searchRegionQuery.trim().toLowerCase();
+    if (!q) return DEFAULT_INDONESIAN_REGIONS;
+    return DEFAULT_INDONESIAN_REGIONS.filter(
+      (reg) =>
+        reg.name.toLowerCase().includes(q) ||
+        reg.province.toLowerCase().includes(q) ||
+        reg.timezoneName.toLowerCase().includes(q)
+    );
+  }, [searchRegionQuery]);
 
   useEffect(() => {
     try {
@@ -1912,15 +1925,13 @@ export const WorshipScreen: React.FC<WorshipScreenProps> = ({
                   return (
                     <div
                       key={session.id || idx}
-                      className="p-3.5 rounded-2xl bg-[#f9f9ff] hover:bg-[#f1f3ff] transition-all border border-[#1b4332]/5 flex items-start justify-between gap-3 text-xs"
+                      className="p-3.5 rounded-2xl bg-[#f9f9ff] hover:bg-[#f1f3ff] transition-all border border-[#1b4332]/8 flex flex-col gap-2.5 text-xs"
                     >
-                      <div className="min-w-0 flex-1 space-y-1">
-                        <div className="flex items-center gap-1.5 flex-wrap">
-                          <span className="font-bold text-[#141b2b]">
-                            {session.sessionTitle}
-                          </span>
+                      <div className="min-w-0 space-y-1">
+                        <div className="font-bold text-[#141b2b] text-[13px] leading-snug">
+                          {session.sessionTitle}
                         </div>
-                        <p className="text-[11px] text-[#414844]">
+                        <p className="text-[11px] text-[#414844] leading-relaxed">
                           📅 {session.date} • ⏰ {session.timeStr} • 📍 {session.location}
                         </p>
                         <p className="text-[11px] text-[#414844]">
@@ -1933,15 +1944,15 @@ export const WorshipScreen: React.FC<WorshipScreenProps> = ({
                         )}
                       </div>
 
-                      <div className="shrink-0 pt-0.5 flex flex-col items-end gap-1">
+                      <div className="pt-2 border-t border-[#1b4332]/8 flex items-center justify-between gap-2 flex-wrap">
                         <span className={`px-2.5 py-1 rounded-full text-[11px] font-bold inline-flex items-center gap-1 ${badgeColor}`}>
                           <span className="material-symbols-outlined text-[14px]">{badgeIcon}</span>
                           <span>{badgeLabel}</span>
                         </span>
                         {status !== 'belum-direkap' && (
                           <span
-                            className={`text-[10px] font-extrabold px-2 py-0.5 rounded-full ${
-                              xpVal > 0 ? 'bg-emerald-50 text-[#00452c]' : 'bg-rose-50 text-rose-700'
+                            className={`text-[10px] font-extrabold px-2.5 py-1 rounded-full ${
+                              xpVal > 0 ? 'bg-emerald-50 text-[#00452c] border border-emerald-200/70' : 'bg-rose-50 text-rose-700 border border-rose-200/70'
                             }`}
                           >
                             {xpVal > 0 ? `+${xpVal} XP` : '0 XP'}
@@ -2033,12 +2044,18 @@ export const WorshipScreen: React.FC<WorshipScreenProps> = ({
               </span>
             </div>
 
-            {/* Search / Filter City */}
-            <div>
-              <label className="block text-xs font-bold text-[#141b2b] mb-1">
-                Pilih Kota / Daerah yang Sedang Dikunjungi
-              </label>
-              <div className="relative mb-2">
+            {/* Search & Filter City / Province */}
+            <div className="space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <label className="block text-xs font-bold text-[#141b2b]">
+                  Pilih Kota / Kabupaten se-Indonesia
+                </label>
+                <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-[#f1f3ff] text-[#00452c] border border-[#1b4332]/10 whitespace-nowrap">
+                  {filteredIndonesianRegions.length} daerah
+                </span>
+              </div>
+
+              <div className="relative">
                 <span className="material-symbols-outlined absolute left-3 top-2.5 text-[16px] text-[#717973]">
                   search
                 </span>
@@ -2046,50 +2063,62 @@ export const WorshipScreen: React.FC<WorshipScreenProps> = ({
                   type="text"
                   value={searchRegionQuery}
                   onChange={(e) => setSearchRegionQuery(e.target.value)}
-                  placeholder="Cari Purbalingga, Jakarta, Bandung, Surabaya, dll..."
-                  className="w-full pl-9 pr-3 py-2 rounded-xl bg-[#f9f9ff] border border-[#1b4332]/15 text-xs text-[#141b2b] placeholder-[#717973]/70 focus:outline-none focus:ring-2 focus:ring-[#00452c]/30 font-medium"
+                  placeholder="Cari kota, kabupaten, atau provinsi (cth: Aceh, Jayapura, Purbalingga)..."
+                  className="w-full pl-9 pr-8 py-2 rounded-xl bg-[#f9f9ff] border border-[#1b4332]/15 text-xs text-[#141b2b] placeholder-[#717973]/70 focus:outline-none focus:ring-2 focus:ring-[#00452c]/30 font-medium"
                 />
+                {searchRegionQuery && (
+                  <button
+                    type="button"
+                    onClick={() => setSearchRegionQuery('')}
+                    className="absolute right-2.5 top-2 text-[#717973] hover:text-[#141b2b] p-0.5 rounded-full cursor-pointer"
+                    aria-label="Hapus pencarian daerah"
+                  >
+                    <span className="material-symbols-outlined text-[15px]">close</span>
+                  </button>
+                )}
               </div>
 
               {/* City List */}
-              <div className="max-h-52 overflow-y-auto space-y-1.5 pr-1 scrollbar-thin">
-                {DEFAULT_INDONESIAN_REGIONS.filter(
-                  (reg) =>
-                    reg.name.toLowerCase().includes(searchRegionQuery.toLowerCase()) ||
-                    reg.province.toLowerCase().includes(searchRegionQuery.toLowerCase())
-                ).map((reg) => {
-                  const isSelected = reg.id === currentRegion.id;
-                  return (
-                    <button
-                      key={reg.id}
-                      type="button"
-                      onClick={() => {
-                        setCurrentRegion(reg);
-                        setShowRegionModal(false);
-                        onShowToast(`Waktu shalat disesuaikan dengan ${reg.name} (${reg.timezoneName}) 📍`);
-                      }}
-                      className={`w-full p-2.5 rounded-xl text-left flex items-center justify-between transition-all cursor-pointer ${
-                        isSelected
-                          ? 'bg-[#00452c] text-white shadow-xs font-bold'
-                          : 'bg-[#f1f3ff] hover:bg-[#e4e7fa] text-[#141b2b]'
-                      }`}
-                    >
-                      <div className="min-w-0">
-                        <span className="text-xs font-bold block truncate">{reg.name}</span>
-                        <span className={`text-[10px] block truncate ${isSelected ? 'text-[#92f7c3]' : 'text-[#717973]'}`}>
-                          {reg.province}
-                        </span>
-                      </div>
-                      <span
-                        className={`text-[10px] font-mono px-2 py-0.5 rounded-full ${
-                          isSelected ? 'bg-white/20 text-[#92f7c3]' : 'bg-white text-[#414844]'
+              <div className="max-h-56 overflow-y-auto space-y-1.5 pr-1 scrollbar-thin">
+                {filteredIndonesianRegions.length === 0 ? (
+                  <div className="py-6 text-center rounded-xl bg-[#f9f9ff] border border-dashed border-[#1b4332]/15 text-xs text-[#717973]">
+                    Tidak ditemukan daerah yang sesuai dengan filter &quot;{searchRegionQuery}&quot;.
+                  </div>
+                ) : (
+                  filteredIndonesianRegions.map((reg) => {
+                    const isSelected = reg.id === currentRegion.id;
+                    return (
+                      <button
+                        key={reg.id}
+                        type="button"
+                        onClick={() => {
+                          setCurrentRegion(reg);
+                          setShowRegionModal(false);
+                          onShowToast(`Waktu shalat disesuaikan dengan ${reg.name} (${reg.timezoneName}) 📍`);
+                        }}
+                        className={`w-full p-2.5 rounded-xl text-left flex items-center justify-between gap-2 transition-all cursor-pointer ${
+                          isSelected
+                            ? 'bg-[#00452c] text-white shadow-xs font-bold'
+                            : 'bg-[#f1f3ff] hover:bg-[#e4e7fa] text-[#141b2b]'
                         }`}
                       >
-                        {reg.timezoneName}
-                      </span>
-                    </button>
-                  );
-                })}
+                        <div className="min-w-0">
+                          <span className="text-xs font-bold block truncate">{reg.name}</span>
+                          <span className={`text-[10px] block truncate ${isSelected ? 'text-[#92f7c3]' : 'text-[#717973]'}`}>
+                            {reg.province}
+                          </span>
+                        </div>
+                        <span
+                          className={`text-[10px] font-mono px-2 py-0.5 rounded-full shrink-0 ${
+                            isSelected ? 'bg-white/20 text-[#92f7c3]' : 'bg-white text-[#414844]'
+                          }`}
+                        >
+                          {reg.timezoneName}
+                        </span>
+                      </button>
+                    );
+                  })
+                )}
               </div>
             </div>
           </div>

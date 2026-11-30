@@ -17,6 +17,14 @@ import {
 import { pushNotification } from '../services/notificationService';
 import { PremiumInitialAvatar } from './PremiumInitialAvatar';
 import { getUstadzTitle, formatSupervisorDisplayName } from '../services/ustadzTitle';
+import {
+  readUnifiedHalaqahs,
+  readUserHalaqahOverrides,
+  readDeletedStudentIds,
+  normalizeHalaqahName,
+  isPlaceholderHalaqahName,
+  resolveEffectiveUserHalaqah
+} from '../services/halaqahUtils';
 
 export interface RecitationExamRecord {
   id: string;
@@ -147,18 +155,65 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
   const [studentSearchQuery, setStudentSearchQuery] = useState<string>('');
   const [studentHalaqahFilter, setStudentHalaqahFilter] = useState<string>('all');
   const [customUstadzNote, setCustomUstadzNote] = useState<string>('');
+  const [halaqahSyncTick, setHalaqahSyncTick] = useState<number>(0);
+
+  useEffect(() => {
+    const handleSync = () => setHalaqahSyncTick((t) => t + 1);
+    window.addEventListener('noorworship_halaqah_updated', handleSync);
+    window.addEventListener('storage', handleSync);
+    return () => {
+      window.removeEventListener('noorworship_halaqah_updated', handleSync);
+      window.removeEventListener('storage', handleSync);
+    };
+  }, []);
+
   // Candidate Students combined from registered users and default students
   const candidateStudents: ActiveUser[] = useMemo(() => {
+    const overrides = readUserHalaqahOverrides();
+    const deletedIds = readDeletedStudentIds();
     const list = [...DEFAULT_STUDENTS];
     if (registeredUsers && registeredUsers.length > 0) {
       registeredUsers.forEach((reg) => {
-        if (reg.role === 'member' && !list.some((s) => s.id === reg.id || s.name === reg.name)) {
-          list.unshift(reg);
+        if (
+          reg.role === 'member' &&
+          !deletedIds.has(reg.id) &&
+          !list.some((s) => s.id === reg.id || s.name === reg.name)
+        ) {
+          const effectiveHalaqah = resolveEffectiveUserHalaqah(reg, overrides);
+          list.unshift({ ...reg, halaqah: effectiveHalaqah || reg.halaqah });
         }
       });
     }
     return list;
-  }, [registeredUsers]);
+  }, [registeredUsers, halaqahSyncTick]);
+
+  // Dynamic list of existing halaqahs (from unified halaqahs storage + active students)
+  const availableHalaqahNames: string[] = useMemo(() => {
+    let deletedNames = new Set<string>();
+    try {
+      const savedDel = localStorage.getItem('noorworship_deleted_halaqah_names_prod_v1');
+      if (savedDel) {
+        const parsed = JSON.parse(savedDel);
+        if (Array.isArray(parsed)) {
+          deletedNames = new Set(parsed.map((d: string) => normalizeHalaqahName(d)));
+        }
+      }
+    } catch {}
+
+    const map = new Map<string, string>();
+    const addName = (raw?: string | null) => {
+      const clean = (raw || '').trim();
+      if (!clean || isPlaceholderHalaqahName(clean)) return;
+      const key = normalizeHalaqahName(clean);
+      if (deletedNames.has(key)) return;
+      if (!map.has(key)) map.set(key, clean);
+    };
+
+    readUnifiedHalaqahs().forEach((h) => addName(h.name));
+    candidateStudents.forEach((s) => addName(s.halaqah));
+
+    return Array.from(map.values());
+  }, [candidateStudents, halaqahSyncTick]);
 
   const [recapSelectedStudentNames, setRecapSelectedStudentNames] = useState<string[]>(() => candidateStudents.map(s => s.name));
   const [recapMonthFilter, setRecapMonthFilter] = useState<string>('all');
@@ -178,7 +233,7 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
       if (studentHalaqahFilter === 'untested') {
         return !examRecords.some((r) => r.studentId === student.id || r.studentName === student.name);
       }
-      return student.halaqah === studentHalaqahFilter;
+      return normalizeHalaqahName(student.halaqah) === normalizeHalaqahName(studentHalaqahFilter);
     });
   }, [candidateStudents, studentSearchQuery, studentHalaqahFilter, examRecords]);
 
@@ -212,10 +267,15 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
   const [isLoadingSurah, setIsLoadingSurah] = useState<boolean>(false);
   const [startAyahNum, setStartAyahNum] = useState<number>(1);
   const [endAyahNum, setEndAyahNum] = useState<number>(ALL_QURAN_SURAHS[0].ayahNumber);
+  const [openAyahDropdown, setOpenAyahDropdown] = useState<'start' | 'end' | null>(null);
+  const [ayahDropdownSearch, setAyahDropdownSearch] = useState<string>('');
 
   const surahDropdownRef = useRef<HTMLDivElement | null>(null);
   const surahSearchInputRef = useRef<HTMLInputElement | null>(null);
   const activeSurahItemRef = useRef<HTMLButtonElement | null>(null);
+  const ayahRangeDropdownRef = useRef<HTMLDivElement | null>(null);
+  const ayahSearchInputRef = useRef<HTMLInputElement | null>(null);
+  const activeAyahBtnRef = useRef<HTMLButtonElement | null>(null);
 
   // Close surah dropdown on outside click or Escape key
   useEffect(() => {
@@ -240,6 +300,31 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
     };
   }, [isSurahDropdownOpen]);
 
+  // Close ayah range dropdown on outside click or Escape key
+  useEffect(() => {
+    if (!openAyahDropdown) return;
+
+    const handleClickOutside = (event: MouseEvent) => {
+      if (ayahRangeDropdownRef.current && !ayahRangeDropdownRef.current.contains(event.target as Node)) {
+        setOpenAyahDropdown(null);
+        setAyahDropdownSearch('');
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setOpenAyahDropdown(null);
+        setAyahDropdownSearch('');
+      }
+    };
+
+    document.addEventListener('mousedown', handleClickOutside);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handleClickOutside);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [openAyahDropdown]);
+
   // Focus search input & scroll active surah into view when dropdown opens
   useEffect(() => {
     if (!isSurahDropdownOpen) return;
@@ -249,6 +334,18 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
     }, 40);
     return () => window.clearTimeout(timer);
   }, [isSurahDropdownOpen]);
+
+  // Scroll active ayah into view when ayah range dropdown opens
+  useEffect(() => {
+    if (!openAyahDropdown) return;
+    const timer = window.setTimeout(() => {
+      if (baseSurah.ayahNumber > 15) {
+        ayahSearchInputRef.current?.focus();
+      }
+      activeAyahBtnRef.current?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    }, 35);
+    return () => window.clearTimeout(timer);
+  }, [openAyahDropdown]);
 
   // Strip any leading numbers like "114. " or "[114] " from surah names
   const formatCleanSurahName = (rawName: string): string => {
@@ -758,8 +855,8 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
         return (resultItem[0]?.transcript || '').trim();
       };
 
-      // Deduplicate cumulative results produced by Android Chrome's webkitSpeechRecognition
-      const deduplicateSegments = (segments: string[]): string => {
+      // Deduplicate cumulative results produced by Android Chrome's webkitSpeechRecognition within a session
+      const deduplicateSegments = (segments: string[], mergeAcrossSessions: boolean = false): string => {
         const deduped: string[] = [];
         for (const rawSeg of segments) {
           const seg = rawSeg.trim();
@@ -775,8 +872,9 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
               deduped[deduped.length - 1] = seg;
               continue;
             }
-            // If previous segment already starts with this shorter/duplicate segment, skip
-            if (normPrev === normSeg || normPrev.endsWith(normSeg)) {
+            // Inside the same session, skip truncated duplicates of the previous item;
+            // across separate sessions (after pauses), keep repeated Quranic ayahs unless identical
+            if (mergeAcrossSessions ? normPrev === normSeg : (normPrev === normSeg || normPrev.endsWith(normSeg))) {
               continue;
             }
           }
@@ -822,13 +920,13 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
               }
             }
 
-            const sessionClean = deduplicateSegments(rawSessionParts);
+            const sessionClean = deduplicateSegments(rawSessionParts, false);
             currentSessionTranscriptRef.current = sessionClean;
 
             const combined = deduplicateSegments([
               ...committedSpeechSegmentsRef.current,
               sessionClean,
-            ]);
+            ], true);
             if (combined) {
               speechTranscriptRef.current = combined;
               setSpeechTranscript(combined);
@@ -849,7 +947,7 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
                 currentSessionTranscriptRef.current.trim(),
               ];
               currentSessionTranscriptRef.current = '';
-              const updatedFull = deduplicateSegments(committedSpeechSegmentsRef.current);
+              const updatedFull = deduplicateSegments(committedSpeechSegmentsRef.current, true);
               if (updatedFull) {
                 speechTranscriptRef.current = updatedFull;
                 setSpeechTranscript(updatedFull);
@@ -1118,6 +1216,9 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
         }
       }
 
+      let transcriptForEval = capturedTranscript;
+      let audioEndpointUnavailable = false;
+
       // First try deep acoustic phonetic + harakat verification via /api/tilawah/evaluate-audio
       if (base64Audio) {
         try {
@@ -1144,8 +1245,14 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
               applyEvaluationDataToState(mergedResult);
               return;
             }
+            if (acousticPayload?.useLocalAlignmentWithTranscript && typeof acousticPayload.transcribedText === 'string') {
+              transcriptForEval = acousticPayload.transcribedText.trim() || capturedTranscript;
+            }
+          } else {
+            audioEndpointUnavailable = true;
           }
         } catch (apiErr) {
+          audioEndpointUnavailable = true;
           console.warn('Acoustic harakat API fallback to local evaluator:', apiErr);
         }
       }
@@ -1153,7 +1260,12 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
       setAnalysisStep('Mengevaluasi kata demi kata dan ketepatan harakat secara berurutan...');
       await new Promise((r) => setTimeout(r, 250));
 
-      applyTranscriptEvaluation(capturedTranscript, duration);
+      applyTranscriptEvaluation(transcriptForEval, duration);
+      if (!transcriptForEval && audioEndpointUnavailable) {
+        onShowToast(
+          'Suara terekam, namun transkripsi Arab browser kosong & analisis audio server belum aktif. Gunakan Chrome/Edge dan baca lebih dekat ke mikrofon.'
+        );
+      }
     } finally {
       setIsAnalyzing(false);
     }
@@ -1865,13 +1977,6 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
         {/* Top Breadcrumb & Actions Bar */}
         <div className="flex items-center justify-between flex-wrap gap-2">
           <div className="flex items-center gap-2 flex-wrap">
-            <button
-              onClick={onBack}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-white hover:bg-[#e9edff] text-xs font-semibold text-[#012d1d] shadow-sm transition-colors border border-[#1b4332]/5 cursor-pointer"
-            >
-              <span className="material-symbols-outlined text-[18px]">arrow_back</span>
-              <span>Kembali ke Dashboard</span>
-            </button>
             {isDeptHX && (
               <button
                 onClick={() => setDeptHxViewMode('studio')}
@@ -1956,26 +2061,32 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
             >
               Semua Karyawan ({candidateStudents.length})
             </button>
-            <button
-              onClick={() => setStudentHalaqahFilter('Halaqah Al-Fajr')}
-              className={`px-3 py-1 rounded-full text-xs font-semibold whitespace-nowrap transition-colors cursor-pointer ${
-                studentHalaqahFilter === 'Halaqah Al-Fajr'
-                  ? 'bg-[#012d1d] text-white shadow-xs'
-                  : 'bg-white text-[#414844] hover:bg-[#e9edff] border border-[#1b4332]/5'
-              }`}
-            >
-              Halaqah Al-Fajr
-            </button>
-            <button
-              onClick={() => setStudentHalaqahFilter('Hafiz Circle')}
-              className={`px-3 py-1 rounded-full text-xs font-semibold whitespace-nowrap transition-colors cursor-pointer ${
-                studentHalaqahFilter === 'Hafiz Circle'
-                  ? 'bg-[#012d1d] text-white shadow-xs'
-                  : 'bg-white text-[#414844] hover:bg-[#e9edff] border border-[#1b4332]/5'
-              }`}
-            >
-              Hafiz Circle
-            </button>
+            {availableHalaqahNames.map((halName) => {
+              const isSelected = normalizeHalaqahName(studentHalaqahFilter) === normalizeHalaqahName(halName);
+              const count = candidateStudents.filter(
+                (s) => normalizeHalaqahName(s.halaqah) === normalizeHalaqahName(halName)
+              ).length;
+              return (
+                <button
+                  key={halName}
+                  onClick={() => setStudentHalaqahFilter(halName)}
+                  className={`px-3 py-1 rounded-full text-xs font-semibold whitespace-nowrap transition-colors cursor-pointer inline-flex items-center gap-1 ${
+                    isSelected
+                      ? 'bg-[#012d1d] text-white shadow-xs'
+                      : 'bg-white text-[#414844] hover:bg-[#e9edff] border border-[#1b4332]/5'
+                  }`}
+                >
+                  <span>{halName}</span>
+                  <span
+                    className={`px-1.5 py-0.2 rounded-full text-[10px] ${
+                      isSelected ? 'bg-white/20 text-white' : 'bg-[#e9edff] text-[#012d1d]'
+                    }`}
+                  >
+                    {count}
+                  </span>
+                </button>
+              );
+            })}
             <button
               onClick={() => setStudentHalaqahFilter('tested')}
               className={`px-3 py-1 rounded-full text-xs font-semibold whitespace-nowrap transition-colors cursor-pointer ${
@@ -2127,7 +2238,10 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
               <span className="hidden sm:inline">Riwayat Karyawan</span>
             </button>
             <button
-              onClick={() => setSelectedStudent(null)}
+              onClick={() => {
+                setSelectedStudent(null);
+                if (isDeptHX) setDeptHxViewMode('students');
+              }}
               className="px-2.5 sm:px-3 py-1.5 rounded-full bg-white/15 hover:bg-white/25 text-white text-[11px] sm:text-xs font-bold transition-all flex items-center gap-1 cursor-pointer shrink-0 whitespace-nowrap"
             >
               <span className="material-symbols-outlined text-[15px] sm:text-[16px]">swap_horiz</span>
@@ -2422,42 +2536,222 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
               Pilih Ayat:
             </span>
 
-            <div className="inline-flex items-center gap-1.5 bg-[#f8f9ff] px-2.5 py-1 rounded-xl border border-[#1b4332]/15">
-              <span className="text-[11px] text-[#414844]">Ayat</span>
-              <select
-                value={effectiveStartAyah}
-                onChange={(e) => {
-                  const newStart = parseInt(e.target.value, 10) || 1;
-                  handleChangeAyahRange(newStart, Math.max(newStart, effectiveEndAyah));
-                }}
-                className="bg-white border border-[#1b4332]/20 rounded-lg px-2 py-0.5 text-xs font-bold text-[#012d1d] focus:outline-none focus:ring-1 focus:ring-[#00452c] cursor-pointer"
-              >
-                {Array.from({ length: baseSurah.ayahNumber }, (_, i) => i + 1).map((num) => (
-                  <option key={`start-${num}`} value={num}>
-                    {num}
-                  </option>
-                ))}
-              </select>
+            <div
+              ref={ayahRangeDropdownRef}
+              className="relative inline-flex items-center gap-1.5 bg-[#f8f9ff] p-1 rounded-xl border border-[#1b4332]/15 shadow-2xs"
+            >
+              {/* Start Ayah Custom Dropdown */}
+              <div className="relative">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAyahDropdownSearch('');
+                    setOpenAyahDropdown((prev) => (prev === 'start' ? null : 'start'));
+                  }}
+                  aria-expanded={openAyahDropdown === 'start'}
+                  aria-haspopup="listbox"
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#012d1d] hover:bg-[#053825] border border-[#1b4332]/30 text-xs font-bold text-[#fed488] shadow-xs transition-all cursor-pointer focus:outline-none focus:ring-2 focus:ring-[#00452c]/40"
+                >
+                  <span className="text-[10px] font-medium text-[#c1ecd4]/80">Ayat</span>
+                  <span className="tabular-nums">{effectiveStartAyah}</span>
+                  <span
+                    className={`material-symbols-outlined text-[15px] text-[#fed488]/90 transition-transform duration-150 ${
+                      openAyahDropdown === 'start' ? 'rotate-180' : ''
+                    }`}
+                  >
+                    expand_more
+                  </span>
+                </button>
 
-              <span className="text-[11px] text-[#414844] font-semibold">s/d</span>
+                {openAyahDropdown === 'start' && (() => {
+                  const allStartNums = Array.from({ length: baseSurah.ayahNumber }, (_, i) => i + 1);
+                  const filteredNums = ayahDropdownSearch.trim()
+                    ? allStartNums.filter((n) => String(n).includes(ayahDropdownSearch.trim()))
+                    : allStartNums;
+                  return (
+                    <div
+                      role="listbox"
+                      aria-label="Pilih Ayat Awal"
+                      className="absolute left-0 top-[calc(100%+6px)] z-50 w-64 bg-white rounded-2xl border border-[#1b4332]/15 shadow-[0_18px_42px_-12px_rgba(1,45,29,0.24)] overflow-hidden"
+                    >
+                      <div className="px-3 py-2 bg-[#f8f9ff] border-b border-[#1b4332]/10 flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-bold text-[#012d1d]">Ayat Mulai</span>
+                        <span className="text-[10px] font-medium text-[#414844]">
+                          1–{baseSurah.ayahNumber}
+                        </span>
+                      </div>
+                      {baseSurah.ayahNumber > 15 && (
+                        <div className="p-2 border-b border-[#f1f3ff] bg-white">
+                          <div className="relative">
+                            <span className="material-symbols-outlined absolute left-2.5 top-1/2 -translate-y-1/2 text-[15px] text-[#414844]/70">
+                              search
+                            </span>
+                            <input
+                              ref={ayahSearchInputRef}
+                              type="text"
+                              inputMode="numeric"
+                              value={ayahDropdownSearch}
+                              onChange={(e) => setAyahDropdownSearch(e.target.value.replace(/[^0-9]/g, ''))}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter' && filteredNums.length > 0) {
+                                  e.preventDefault();
+                                  const picked = filteredNums[0];
+                                  handleChangeAyahRange(picked, Math.max(picked, effectiveEndAyah));
+                                  setOpenAyahDropdown(null);
+                                  setAyahDropdownSearch('');
+                                }
+                              }}
+                              placeholder="Cari nomor ayat..."
+                              className="w-full pl-8 pr-3 py-1.5 bg-[#f8f9ff] border border-[#1b4332]/15 rounded-lg text-xs text-[#141b2b] placeholder-[#414844]/60 focus:outline-none focus:ring-1 focus:ring-[#00452c]"
+                            />
+                          </div>
+                        </div>
+                      )}
+                      <div className="p-2 grid grid-cols-5 gap-1 max-h-52 overflow-y-auto">
+                        {filteredNums.length === 0 ? (
+                          <p className="col-span-5 py-4 text-center text-[11px] text-[#414844]">
+                            Ayat tidak ditemukan
+                          </p>
+                        ) : (
+                          filteredNums.map((num) => {
+                            const isActive = num === effectiveStartAyah;
+                            return (
+                              <button
+                                key={`start-opt-${num}`}
+                                ref={isActive ? activeAyahBtnRef : undefined}
+                                type="button"
+                                role="option"
+                                aria-selected={isActive}
+                                onClick={() => {
+                                  handleChangeAyahRange(num, Math.max(num, effectiveEndAyah));
+                                  setOpenAyahDropdown(null);
+                                  setAyahDropdownSearch('');
+                                }}
+                                className={`py-1.5 rounded-lg text-xs font-bold tabular-nums transition-colors cursor-pointer ${
+                                  isActive
+                                    ? 'bg-[#012d1d] text-[#fed488] shadow-xs'
+                                    : 'bg-[#f8f9ff] text-[#141b2b] hover:bg-[#eff7f3] hover:text-[#00452c]'
+                                }`}
+                              >
+                                {num}
+                              </button>
+                            );
+                          })
+                        )}
+                      </div>
+                    </div>
+                  );
+                })()}
+              </div>
 
-              <select
-                value={effectiveEndAyah}
-                onChange={(e) => {
-                  const newEnd = parseInt(e.target.value, 10) || effectiveStartAyah;
-                  handleChangeAyahRange(effectiveStartAyah, newEnd);
-                }}
-                className="bg-white border border-[#1b4332]/20 rounded-lg px-2 py-0.5 text-xs font-bold text-[#012d1d] focus:outline-none focus:ring-1 focus:ring-[#00452c] cursor-pointer"
-              >
-                {Array.from(
-                  { length: baseSurah.ayahNumber - effectiveStartAyah + 1 },
-                  (_, i) => effectiveStartAyah + i
-                ).map((num) => (
-                  <option key={`end-${num}`} value={num}>
-                    {num}
-                  </option>
-                ))}
-              </select>
+              <span className="text-[11px] text-[#414844] font-semibold px-0.5 select-none">s/d</span>
+
+              {/* End Ayah Custom Dropdown */}
+              <div className="relative">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAyahDropdownSearch('');
+                    setOpenAyahDropdown((prev) => (prev === 'end' ? null : 'end'));
+                  }}
+                  aria-expanded={openAyahDropdown === 'end'}
+                  aria-haspopup="listbox"
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#012d1d] hover:bg-[#053825] border border-[#1b4332]/30 text-xs font-bold text-[#fed488] shadow-xs transition-all cursor-pointer focus:outline-none focus:ring-2 focus:ring-[#00452c]/40"
+                >
+                  <span className="text-[10px] font-medium text-[#c1ecd4]/80">Ayat</span>
+                  <span className="tabular-nums">{effectiveEndAyah}</span>
+                  <span
+                    className={`material-symbols-outlined text-[15px] text-[#fed488]/90 transition-transform duration-150 ${
+                      openAyahDropdown === 'end' ? 'rotate-180' : ''
+                    }`}
+                  >
+                    expand_more
+                  </span>
+                </button>
+
+                {openAyahDropdown === 'end' && (() => {
+                  const allEndNums = Array.from(
+                    { length: baseSurah.ayahNumber - effectiveStartAyah + 1 },
+                    (_, i) => effectiveStartAyah + i
+                  );
+                  const filteredNums = ayahDropdownSearch.trim()
+                    ? allEndNums.filter((n) => String(n).includes(ayahDropdownSearch.trim()))
+                    : allEndNums;
+                  return (
+                    <div
+                      role="listbox"
+                      aria-label="Pilih Ayat Akhir"
+                      className="absolute left-0 sm:left-auto sm:right-0 top-[calc(100%+6px)] z-50 w-64 bg-white rounded-2xl border border-[#1b4332]/15 shadow-[0_18px_42px_-12px_rgba(1,45,29,0.24)] overflow-hidden"
+                    >
+                      <div className="px-3 py-2 bg-[#f8f9ff] border-b border-[#1b4332]/10 flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-bold text-[#012d1d]">Ayat Akhir</span>
+                        <span className="text-[10px] font-medium text-[#414844]">
+                          {effectiveStartAyah}–{baseSurah.ayahNumber}
+                        </span>
+                      </div>
+                      {allEndNums.length > 15 && (
+                        <div className="p-2 border-b border-[#f1f3ff] bg-white">
+                          <div className="relative">
+                            <span className="material-symbols-outlined absolute left-2.5 top-1/2 -translate-y-1/2 text-[15px] text-[#414844]/70">
+                              search
+                            </span>
+                            <input
+                              ref={ayahSearchInputRef}
+                              type="text"
+                              inputMode="numeric"
+                              value={ayahDropdownSearch}
+                              onChange={(e) => setAyahDropdownSearch(e.target.value.replace(/[^0-9]/g, ''))}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter' && filteredNums.length > 0) {
+                                  e.preventDefault();
+                                  const picked = filteredNums[0];
+                                  handleChangeAyahRange(effectiveStartAyah, picked);
+                                  setOpenAyahDropdown(null);
+                                  setAyahDropdownSearch('');
+                                }
+                              }}
+                              placeholder="Cari nomor ayat..."
+                              className="w-full pl-8 pr-3 py-1.5 bg-[#f8f9ff] border border-[#1b4332]/15 rounded-lg text-xs text-[#141b2b] placeholder-[#414844]/60 focus:outline-none focus:ring-1 focus:ring-[#00452c]"
+                            />
+                          </div>
+                        </div>
+                      )}
+                      <div className="p-2 grid grid-cols-5 gap-1 max-h-52 overflow-y-auto">
+                        {filteredNums.length === 0 ? (
+                          <p className="col-span-5 py-4 text-center text-[11px] text-[#414844]">
+                            Ayat tidak ditemukan
+                          </p>
+                        ) : (
+                          filteredNums.map((num) => {
+                            const isActive = num === effectiveEndAyah;
+                            return (
+                              <button
+                                key={`end-opt-${num}`}
+                                ref={isActive ? activeAyahBtnRef : undefined}
+                                type="button"
+                                role="option"
+                                aria-selected={isActive}
+                                onClick={() => {
+                                  handleChangeAyahRange(effectiveStartAyah, num);
+                                  setOpenAyahDropdown(null);
+                                  setAyahDropdownSearch('');
+                                }}
+                                className={`py-1.5 rounded-lg text-xs font-bold tabular-nums transition-colors cursor-pointer ${
+                                  isActive
+                                    ? 'bg-[#012d1d] text-[#fed488] shadow-xs'
+                                    : 'bg-[#f8f9ff] text-[#141b2b] hover:bg-[#eff7f3] hover:text-[#00452c]'
+                                }`}
+                              >
+                                {num}
+                              </button>
+                            );
+                          })
+                        )}
+                      </div>
+                    </div>
+                  );
+                })()}
+              </div>
             </div>
 
             {/* Quick Ayah Range Presets */}
@@ -2712,7 +3006,7 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
                     Suara Tidak Terdeteksi (0%)
                   </h4>
                   <p className="text-xs text-[#414844]">
-                    Pastikan mikrofon aktif atau isi teks transkripsi di atas lalu klik Evaluasi Bacaan.
+                    Pastikan mikrofon aktif dan izinkan akses suara di browser lalu klik Coba Lagi.
                   </p>
                 </div>
               </div>
@@ -2819,11 +3113,116 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
                   </div>
                 </div>
 
+                {/* Selected Word Correction Detail Card */}
+                {selectedWord && (() => {
+                  const selIdx = currentAyah.words.findIndex((w) => w.id === selectedWord.id);
+                  const selEval = selIdx >= 0 ? evaluationJson.detail_kata[selIdx] : null;
+                  if (!selEval) return null;
+                  const selTajwid = selEval.daftar_tajwid || surahTajweedByWord[selIdx] || [];
+                  return (
+                    <div className="p-3.5 rounded-xl bg-[#f8f9ff] border border-[#00452c]/20 space-y-2">
+                      <div className="flex items-start justify-between gap-2 flex-wrap">
+                        <div className="flex items-center gap-2.5 flex-wrap">
+                          <span className="font-amiri text-2xl text-[#012d1d] leading-none" dir="rtl">
+                            {selEval.kata_target}
+                          </span>
+                          <span className="text-xs text-[#414844]">
+                            Terbaca:{' '}
+                            <span className="font-amiri text-base font-bold text-[#141b2b]" dir="rtl">
+                              {selEval.kata_terbaca}
+                            </span>
+                          </span>
+                          <span
+                            className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase ${
+                              selEval.status === 'benar'
+                                ? 'bg-[#c1ecd4] text-[#00452c]'
+                                : selEval.status === 'terlewat'
+                                ? 'bg-[#fed488] text-[#785a1a]'
+                                : 'bg-[#ffdad6] text-[#ba1a1a]'
+                            }`}
+                          >
+                            {selEval.status}
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => handlePlayIsolatedPhonetic(selectedWord)}
+                            disabled={isPlayingPhonetic}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#012d1d] hover:bg-[#1b4332] text-white text-[11px] font-bold cursor-pointer"
+                          >
+                            <span className="material-symbols-outlined text-[14px]">volume_up</span>
+                            <span>Dengar Lafaz</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setSelectedWord(null)}
+                            className="w-6 h-6 rounded-lg bg-white border border-[#1b4332]/15 text-[#414844] flex items-center justify-center cursor-pointer"
+                            aria-label="Tutup detail kata"
+                          >
+                            <span className="material-symbols-outlined text-[14px]">close</span>
+                          </button>
+                        </div>
+                      </div>
+                      <p className="text-xs text-[#141b2b] leading-relaxed">
+                        {selEval.catatan_kesalahan ||
+                          `Lafaz dan kaidah tajwid (${selEval.hukum_tajwid || 'Makhraj & Tartil'}) sudah terbaca dengan tepat.`}
+                      </p>
+                      {selTajwid.length > 0 && (
+                        <div className="flex flex-wrap gap-1">
+                          {selTajwid.map((rule, rIdx) => (
+                            <span
+                              key={`sel-${rule.name}-${rIdx}`}
+                              className={`inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold border ${rule.colorClass}`}
+                              title={rule.description}
+                            >
+                              {rule.name}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
+
+                {/* Filter Bar for Word Evaluation Table */}
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <div className="flex items-center gap-1.5">
+                    {[
+                      { key: 'all' as const, label: `Semua Kata (${evaluationJson.detail_kata.length})` },
+                      {
+                        key: 'needs-correction' as const,
+                        label: `Perlu Koreksi (${evaluationJson.detail_kata.filter((d) => d.status !== 'benar').length})`
+                      },
+                      {
+                        key: 'fluent' as const,
+                        label: `Benar (${evaluationJson.detail_kata.filter((d) => d.status === 'benar').length})`
+                      }
+                    ].map((tab) => (
+                      <button
+                        key={tab.key}
+                        type="button"
+                        onClick={() => setFilterMode(tab.key)}
+                        className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition-colors cursor-pointer ${
+                          filterMode === tab.key
+                            ? 'bg-[#012d1d] text-white'
+                            : 'bg-[#f1f3ff] text-[#414844] hover:bg-[#e9edff]'
+                        }`}
+                      >
+                        {tab.label}
+                      </button>
+                    ))}
+                  </div>
+                  <span className="text-[11px] text-[#414844]">
+                    Klik kata untuk mendengar &amp; melihat detail koreksi
+                  </span>
+                </div>
+
                 {/* Word-by-Word Evaluation & Tajwid Table (detail_kata) */}
                 <div className="rounded-xl border border-[#1b4332]/15 overflow-hidden">
-                  <div className="overflow-x-auto">
+                  <div className="overflow-x-auto max-h-[420px] overflow-y-auto">
                     <table className="w-full text-left border-collapse text-xs">
-                      <thead>
+                      <thead className="sticky top-0 z-10">
                         <tr className="bg-[#f8f9ff] text-[#414844] border-b border-[#1b4332]/10 text-[11px]">
                           <th className="py-2 px-3 font-bold w-10">#</th>
                           <th className="py-2 px-3 font-bold text-right">Kata Target</th>
@@ -2835,6 +3234,8 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
                       </thead>
                       <tbody className="divide-y divide-[#1b4332]/10">
                         {evaluationJson.detail_kata.map((item, idx) => {
+                          if (filterMode === 'needs-correction' && item.status === 'benar') return null;
+                          if (filterMode === 'fluent' && item.status !== 'benar') return null;
                           const tajwidRules = item.daftar_tajwid || surahTajweedByWord[idx] || [];
                           const targetWordObj = evaluatedWords[idx] || currentAyah.words[idx];
                           const isRowSelected = selectedWord && targetWordObj && selectedWord.id === targetWordObj.id;
