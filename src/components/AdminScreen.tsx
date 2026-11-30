@@ -624,10 +624,12 @@ export default function AdminScreen({
   };
 
 
-  // Hanya tampilkan tugas yang dibuat khusus untuk halaqah ampuan Ustadz/ah ini
+  // Hanya tampilkan tugas yang masih aktif (belum lewat masanya) dan khusus untuk halaqah ampuan Ustadz/ah ini
   const ownHalaqahDirectives = useMemo(() => {
-    return (ibadahDirectives || []).filter((item) =>
-      doesDirectiveBelongToHalaqah(item, activeUser?.halaqah, registeredUsers)
+    return (ibadahDirectives || []).filter(
+      (item) =>
+        isDirectiveCurrentlyActive(item) &&
+        doesDirectiveBelongToHalaqah(item, activeUser?.halaqah, registeredUsers)
     );
   }, [ibadahDirectives, activeUser?.halaqah, registeredUsers]);
 

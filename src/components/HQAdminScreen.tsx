@@ -2905,6 +2905,7 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
           {/* Task Directives List */}
           {(() => {
             const list = (ibadahDirectives || []).filter((d) => {
+              if (!isDirectiveCurrentlyActive(d)) return false;
               const matchFilter =
                 ustadzTaskHalaqahFilter === 'all' ||
                 doesDirectiveBelongToHalaqah(d, ustadzTaskHalaqahFilter, registeredUsers);

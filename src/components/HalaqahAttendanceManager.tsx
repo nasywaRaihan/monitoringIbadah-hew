@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useRef, useEffect } from 'react';
 import {
   ActiveUser,
   HalaqahAttendanceSession,
@@ -9,6 +9,42 @@ import {
 } from '../types';
 import { PremiumInitialAvatar } from './PremiumInitialAvatar';
 import { getUstadzTitle, formatSupervisorDisplayName } from '../services/ustadzTitle';
+
+const INDONESIAN_MONTHS = [
+  'Januari',
+  'Februari',
+  'Maret',
+  'April',
+  'Mei',
+  'Juni',
+  'Juli',
+  'Agustus',
+  'September',
+  'Oktober',
+  'November',
+  'Desember'
+];
+
+const INDONESIAN_DAYS_SHORT = ['Min', 'Sen', 'Sel', 'Rab', 'Kam', 'Jum', 'Sab'];
+const INDONESIAN_DAYS_FULL = ['Minggu', 'Senin', 'Selasa', 'Rabu', 'Kamis', 'Jumat', 'Sabtu'];
+
+const formatIndonesianDateFull = (isoDate: string): string => {
+  if (!isoDate || isoDate === '-') return '-';
+  const parts = isoDate.split('-').map(Number);
+  if (parts.length !== 3 || parts.some(isNaN)) return isoDate;
+  const [year, month, day] = parts;
+  const d = new Date(year, month - 1, day);
+  const dayName = INDONESIAN_DAYS_FULL[d.getDay()] || '';
+  const monthName = INDONESIAN_MONTHS[month - 1] || '';
+  return `${dayName}, ${day} ${monthName} ${year}`;
+};
+
+const HALAQAH_TIME_PRESETS = [
+  { time: '09:00 WIB', label: '09:00', icon: 'wb_sunny' },
+  { time: '13:00 WIB', label: '13:00', icon: 'sunny' },
+  { time: '15:00 WIB', label: '15:00', icon: 'partly_cloudy_day' },
+  { time: '15:30 WIB', label: '15:30', icon: 'schedule' }
+];
 
 const ARRIVAL_CATEGORY_OPTIONS: Array<{
   val: ArrivalTimeCategory;
@@ -102,9 +138,150 @@ export const HalaqahAttendanceManager: React.FC<HalaqahAttendanceManagerProps> =
   // Form State: Sesi Presensi
   const todayStr = new Date().toISOString().split('T')[0];
   const [sessionDate, setSessionDate] = useState<string>(todayStr);
-  const [sessionTime, setSessionTime] = useState<string>('05:30 WIB');
+  const [sessionTime, setSessionTime] = useState<string>('09:00 WIB');
   const [sessionTitle, setSessionTitle] = useState<string>('Pertemuan ke- 1: Perkenalan');
   const [sessionLocation, setSessionLocation] = useState<string>('Masjid Herba Emas');
+
+  // Premium Calendar & Time Picker Pop-up States
+  const [isDatePickerOpen, setIsDatePickerOpen] = useState<boolean>(false);
+  const [isTimePickerOpen, setIsTimePickerOpen] = useState<boolean>(false);
+  const datePickerRef = useRef<HTMLDivElement | null>(null);
+  const timePickerRef = useRef<HTMLDivElement | null>(null);
+
+  const initialDateParts = useMemo(() => {
+    const parts = (sessionDate || todayStr).split('-').map(Number);
+    if (parts.length === 3 && !parts.some(isNaN)) {
+      return { year: parts[0], month: parts[1] - 1 };
+    }
+    const now = new Date();
+    return { year: now.getFullYear(), month: now.getMonth() };
+  }, [sessionDate, todayStr]);
+
+  const [calendarViewYear, setCalendarViewYear] = useState<number>(initialDateParts.year);
+  const [calendarViewMonth, setCalendarViewMonth] = useState<number>(initialDateParts.month);
+
+  // Sync calendar month/year view when sessionDate changes externally
+  useEffect(() => {
+    const parts = (sessionDate || todayStr).split('-').map(Number);
+    if (parts.length === 3 && !parts.some(isNaN)) {
+      setCalendarViewYear(parts[0]);
+      setCalendarViewMonth(parts[1] - 1);
+    }
+  }, [sessionDate, todayStr]);
+
+  // Parse hour and minute from sessionTime (e.g. "09:00 WIB")
+  const parsedTimeParts = useMemo(() => {
+    const match = (sessionTime || '09:00 WIB').match(/(\d{1,2}):(\d{2})/);
+    if (match) {
+      const h = Math.max(0, Math.min(23, parseInt(match[1], 10)));
+      const m = Math.max(0, Math.min(59, parseInt(match[2], 10)));
+      return {
+        hour: String(h).padStart(2, '0'),
+        minute: String(m).padStart(2, '0')
+      };
+    }
+    return { hour: '09', minute: '00' };
+  }, [sessionTime]);
+
+  const handleSelectHourMinute = (newHour: string, newMinute: string) => {
+    setSessionTime(`${newHour}:${newMinute} WIB`);
+  };
+
+  // Close popups when clicking outside
+  useEffect(() => {
+    const handleClickOutside = (event: MouseEvent) => {
+      if (
+        isDatePickerOpen &&
+        datePickerRef.current &&
+        !datePickerRef.current.contains(event.target as Node)
+      ) {
+        setIsDatePickerOpen(false);
+      }
+      if (
+        isTimePickerOpen &&
+        timePickerRef.current &&
+        !timePickerRef.current.contains(event.target as Node)
+      ) {
+        setIsTimePickerOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleClickOutside);
+    return () => document.removeEventListener('mousedown', handleClickOutside);
+  }, [isDatePickerOpen, isTimePickerOpen]);
+
+  // Build calendar days matrix for current calendarViewYear & calendarViewMonth
+  const calendarDaysGrid = useMemo(() => {
+    const firstDayOfWeek = new Date(calendarViewYear, calendarViewMonth, 1).getDay();
+    const daysInMonth = new Date(calendarViewYear, calendarViewMonth + 1, 0).getDate();
+    const daysInPrevMonth = new Date(calendarViewYear, calendarViewMonth, 0).getDate();
+
+    const cells: Array<{
+      dateStr: string;
+      dayNum: number;
+      isCurrentMonth: boolean;
+    }> = [];
+
+    // Leading days from previous month
+    const prevMonth = calendarViewMonth === 0 ? 11 : calendarViewMonth - 1;
+    const prevYear = calendarViewMonth === 0 ? calendarViewYear - 1 : calendarViewYear;
+    for (let i = firstDayOfWeek - 1; i >= 0; i--) {
+      const d = daysInPrevMonth - i;
+      const mStr = String(prevMonth + 1).padStart(2, '0');
+      const dStr = String(d).padStart(2, '0');
+      cells.push({
+        dateStr: `${prevYear}-${mStr}-${dStr}`,
+        dayNum: d,
+        isCurrentMonth: false
+      });
+    }
+
+    // Current month days
+    const currMStr = String(calendarViewMonth + 1).padStart(2, '0');
+    for (let d = 1; d <= daysInMonth; d++) {
+      const dStr = String(d).padStart(2, '0');
+      cells.push({
+        dateStr: `${calendarViewYear}-${currMStr}-${dStr}`,
+        dayNum: d,
+        isCurrentMonth: true
+      });
+    }
+
+    // Trailing days from next month to complete 6 rows (42 cells) or 5 rows (35 cells)
+    const totalCells = cells.length > 35 ? 42 : 35;
+    const nextMonth = calendarViewMonth === 11 ? 0 : calendarViewMonth + 1;
+    const nextYear = calendarViewMonth === 11 ? calendarViewYear + 1 : calendarViewYear;
+    const nextMStr = String(nextMonth + 1).padStart(2, '0');
+    let nextDay = 1;
+    while (cells.length < totalCells) {
+      const dStr = String(nextDay).padStart(2, '0');
+      cells.push({
+        dateStr: `${nextYear}-${nextMStr}-${dStr}`,
+        dayNum: nextDay,
+        isCurrentMonth: false
+      });
+      nextDay++;
+    }
+
+    return cells;
+  }, [calendarViewYear, calendarViewMonth]);
+
+  const handlePrevMonth = () => {
+    if (calendarViewMonth === 0) {
+      setCalendarViewMonth(11);
+      setCalendarViewYear((y) => y - 1);
+    } else {
+      setCalendarViewMonth((m) => m - 1);
+    }
+  };
+
+  const handleNextMonth = () => {
+    if (calendarViewMonth === 11) {
+      setCalendarViewMonth(0);
+      setCalendarViewYear((y) => y + 1);
+    } else {
+      setCalendarViewMonth((m) => m + 1);
+    }
+  };
 
   // Form State: Presensi Ustadz
   const [ustadzStatus, setUstadzStatus] = useState<UstadzAttendanceStatus>('hadir');
@@ -145,7 +322,7 @@ export const HalaqahAttendanceManager: React.FC<HalaqahAttendanceManagerProps> =
       // Restore defaults if switching back from Izin/Sakit (optional, but good for UX)
       if (sessionTitle === 'Tidak Ada Halaqah') setSessionTitle('Pertemuan ke- 1: Perkenalan');
       if (sessionLocation === '-') setSessionLocation('Masjid Herba Emas');
-      if (sessionTime === '-') setSessionTime('05:30 WIB');
+      if (sessionTime === '-') setSessionTime('09:00 WIB');
       if (ustadzNotes === '-') setUstadzNotes('Materi: Adab Penuntut Ilmu & Muraqabah Tartil Ayat');
     }
 
@@ -223,7 +400,7 @@ export const HalaqahAttendanceManager: React.FC<HalaqahAttendanceManagerProps> =
   const handleCancelEdit = () => {
     setEditingSessionId(null);
     setSessionDate(todayStr);
-    setSessionTime('05:30 WIB');
+    setSessionTime('09:00 WIB');
     setSessionTitle('Pertemuan ke- 1: Perkenalan');
     setSessionLocation('Masjid Herba Emas');
     setUstadzStatus('hadir');
@@ -484,32 +661,366 @@ export const HalaqahAttendanceManager: React.FC<HalaqahAttendanceManagerProps> =
                 />
               </div>
 
-              <div>
+              {/* Tanggal Presensi (Premium Calendar Pop-up) */}
+              <div className="relative" ref={datePickerRef}>
                 <label className="block font-bold text-[#141b2b] mb-1">
                   Tanggal Presensi
                 </label>
-                <input
-                  type="date"
-                  value={sessionDate}
-                  onChange={(e) => setSessionDate(e.target.value)}
+                <button
+                  type="button"
                   disabled={ustadzStatus === 'izin' || ustadzStatus === 'sakit'}
-                  className="w-full px-3.5 py-2.5 rounded-xl bg-[#f9f9ff] border border-[#1b4332]/15 text-xs text-[#141b2b] focus:outline-none focus:ring-2 focus:ring-[#00452c]/30 font-medium disabled:opacity-50 disabled:bg-gray-100"
-                  required
-                />
+                  onClick={() => {
+                    setIsDatePickerOpen((prev) => !prev);
+                    setIsTimePickerOpen(false);
+                  }}
+                  className={`w-full px-3.5 py-2.5 rounded-xl border text-left transition-all flex items-center justify-between gap-2 cursor-pointer disabled:opacity-50 disabled:bg-gray-100 ${
+                    isDatePickerOpen
+                      ? 'bg-white border-[#00452c] ring-2 ring-[#00452c]/25 shadow-sm'
+                      : 'bg-[#f9f9ff] border-[#1b4332]/15 hover:border-[#00452c]/40 hover:bg-white'
+                  }`}
+                >
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <div className="w-7 h-7 rounded-lg bg-gradient-to-br from-[#012d1d] to-[#00452c] text-[#92f7c3] flex items-center justify-center shrink-0 shadow-2xs">
+                      <span className="material-symbols-outlined text-[16px]">calendar_month</span>
+                    </div>
+                    <div className="min-w-0">
+                      <span className="font-bold text-xs text-[#141b2b] block truncate">
+                        {formatIndonesianDateFull(sessionDate)}
+                      </span>
+                    </div>
+                  </div>
+                  <span
+                    className={`material-symbols-outlined text-[18px] text-[#00452c] transition-transform duration-200 ${
+                      isDatePickerOpen ? 'rotate-180' : ''
+                    }`}
+                  >
+                    expand_more
+                  </span>
+                </button>
+
+                {/* Premium Calendar Pop-up */}
+                {isDatePickerOpen && (
+                  <div className="absolute left-0 top-full mt-2 z-50 w-full sm:w-[330px] rounded-3xl bg-white shadow-2xl border border-[#1b4332]/15 overflow-hidden animate-in fade-in zoom-in-95 duration-150">
+                    {/* Emerald Premium Calendar Header */}
+                    <div className="p-3.5 bg-gradient-to-br from-[#012d1d] via-[#1b4332] to-[#00452c] text-white relative overflow-hidden">
+                      <div className="absolute -right-6 -top-6 w-24 h-24 rounded-full bg-[#92f7c3]/15 blur-xl pointer-events-none" />
+                      <div className="relative z-10 flex items-center justify-between gap-2">
+                        <div>
+                          <span className="text-[10px] uppercase tracking-wider font-extrabold text-[#92f7c3] block">
+                            Kalender Presensi Halaqah
+                          </span>
+                          <h4 className="text-sm font-extrabold text-white mt-0.5">
+                            {formatIndonesianDateFull(sessionDate)}
+                          </h4>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSessionDate(todayStr);
+                            setIsDatePickerOpen(false);
+                          }}
+                          className="px-2.5 py-1 rounded-xl bg-[#92f7c3] text-[#002114] text-[10px] font-extrabold hover:brightness-105 active:scale-95 transition-all cursor-pointer shadow-2xs shrink-0"
+                        >
+                          Hari Ini
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Month & Year Navigation Bar */}
+                    <div className="px-3.5 py-2.5 bg-[#f9f9ff] border-b border-[#1b4332]/10 flex items-center justify-between">
+                      <button
+                        type="button"
+                        onClick={handlePrevMonth}
+                        className="w-8 h-8 rounded-xl bg-white border border-gray-200 hover:border-[#00452c] hover:bg-[#e9fbf2] text-[#012d1d] flex items-center justify-center transition-all cursor-pointer active:scale-95 shadow-2xs"
+                        title="Bulan Sebelumnya"
+                      >
+                        <span className="material-symbols-outlined text-[18px]">chevron_left</span>
+                      </button>
+
+                      <div className="text-center">
+                        <span className="font-extrabold text-xs sm:text-sm text-[#012d1d]">
+                          {INDONESIAN_MONTHS[calendarViewMonth]} {calendarViewYear}
+                        </span>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={handleNextMonth}
+                        className="w-8 h-8 rounded-xl bg-white border border-gray-200 hover:border-[#00452c] hover:bg-[#e9fbf2] text-[#012d1d] flex items-center justify-center transition-all cursor-pointer active:scale-95 shadow-2xs"
+                        title="Bulan Berikutnya"
+                      >
+                        <span className="material-symbols-outlined text-[18px]">chevron_right</span>
+                      </button>
+                    </div>
+
+                    {/* Days of Week Header */}
+                    <div className="p-3 space-y-2">
+                      <div className="grid grid-cols-7 gap-1 text-center">
+                        {INDONESIAN_DAYS_SHORT.map((dayLabel, i) => (
+                          <span
+                            key={dayLabel}
+                            className={`text-[10px] font-extrabold uppercase py-1 ${
+                              i === 0
+                                ? 'text-rose-600'
+                                : i === 5
+                                ? 'text-[#00452c]'
+                                : 'text-[#717973]'
+                            }`}
+                          >
+                            {dayLabel}
+                          </span>
+                        ))}
+                      </div>
+
+                      {/* Calendar Days Grid */}
+                      <div className="grid grid-cols-7 gap-1">
+                        {calendarDaysGrid.map((cell) => {
+                          const isSelected = cell.dateStr === sessionDate;
+                          const isToday = cell.dateStr === todayStr;
+                          const hasRecordedSession = halaqahHistory.some(
+                            (s) => s.date === cell.dateStr
+                          );
+
+                          return (
+                            <button
+                              key={cell.dateStr}
+                              type="button"
+                              onClick={() => {
+                                setSessionDate(cell.dateStr);
+                                setIsDatePickerOpen(false);
+                              }}
+                              className={`relative h-9 rounded-xl text-xs font-bold transition-all flex flex-col items-center justify-center cursor-pointer active:scale-95 ${
+                                isSelected
+                                  ? 'bg-gradient-to-br from-[#012d1d] to-[#00452c] text-[#92f7c3] font-extrabold shadow-md ring-2 ring-[#92f7c3]/70'
+                                  : isToday
+                                  ? 'bg-[#e9fbf2] text-[#00452c] border border-[#00452c]/40 font-extrabold'
+                                  : cell.isCurrentMonth
+                                  ? 'text-[#141b2b] hover:bg-[#f1f3ff]'
+                                  : 'text-gray-300 hover:bg-gray-50'
+                              }`}
+                            >
+                              <span>{cell.dayNum}</span>
+                              {hasRecordedSession && (
+                                <span
+                                  className={`w-1.5 h-1.5 rounded-full mt-0.5 ${
+                                    isSelected ? 'bg-[#fed488]' : 'bg-[#00452c]'
+                                  }`}
+                                  title="Ada riwayat presensi pada tanggal ini"
+                                />
+                              )}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    {/* Calendar Footer */}
+                    <div className="px-3.5 py-2.5 bg-[#f9f9ff] border-t border-[#1b4332]/10 flex items-center justify-between text-[11px]">
+                      <div className="flex items-center gap-1.5 text-[#717973]">
+                        <span className="w-2 h-2 rounded-full bg-[#00452c] inline-block" />
+                        <span>Sesi tercatat</span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setIsDatePickerOpen(false)}
+                        className="px-3 py-1 rounded-lg bg-[#012d1d] text-white font-bold text-[11px] hover:bg-[#1b4332] cursor-pointer"
+                      >
+                        Selesai
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
 
-              <div>
+              {/* Waktu Pelaksanaan (Premium Time Picker Pop-up / Pop-up Jam) */}
+              <div className="relative" ref={timePickerRef}>
                 <label className="block font-bold text-[#141b2b] mb-1">
                   Waktu Pelaksanaan
                 </label>
-                <input
-                  type="text"
-                  value={ustadzStatus === 'izin' || ustadzStatus === 'sakit' ? '-' : sessionTime}
-                  onChange={(e) => setSessionTime(e.target.value)}
+                <button
+                  type="button"
                   disabled={ustadzStatus === 'izin' || ustadzStatus === 'sakit'}
-                  placeholder="Contoh: 05:30 WIB, Ba'da Ashar"
-                  className="w-full px-3.5 py-2.5 rounded-xl bg-[#f9f9ff] border border-[#1b4332]/15 text-xs text-[#141b2b] focus:outline-none focus:ring-2 focus:ring-[#00452c]/30 font-medium disabled:opacity-50 disabled:bg-gray-100"
-                />
+                  onClick={() => {
+                    setIsTimePickerOpen((prev) => !prev);
+                    setIsDatePickerOpen(false);
+                  }}
+                  className={`w-full px-3.5 py-2.5 rounded-xl border text-left transition-all flex items-center justify-between gap-2 cursor-pointer disabled:opacity-50 disabled:bg-gray-100 ${
+                    isTimePickerOpen
+                      ? 'bg-white border-[#00452c] ring-2 ring-[#00452c]/25 shadow-sm'
+                      : 'bg-[#f9f9ff] border-[#1b4332]/15 hover:border-[#00452c]/40 hover:bg-white'
+                  }`}
+                >
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <div className="w-7 h-7 rounded-lg bg-gradient-to-br from-[#012d1d] to-[#00452c] text-[#fed488] flex items-center justify-center shrink-0 shadow-2xs">
+                      <span className="material-symbols-outlined text-[16px]">schedule</span>
+                    </div>
+                    <div className="min-w-0">
+                      <span className="font-bold text-xs text-[#141b2b] block truncate">
+                        {ustadzStatus === 'izin' || ustadzStatus === 'sakit' ? '-' : sessionTime}
+                      </span>
+                    </div>
+                  </div>
+                  <span
+                    className={`material-symbols-outlined text-[18px] text-[#00452c] transition-transform duration-200 ${
+                      isTimePickerOpen ? 'rotate-180' : ''
+                    }`}
+                  >
+                    expand_more
+                  </span>
+                </button>
+
+                {/* Premium Time Picker Pop-up (Pop-up Jam) */}
+                {isTimePickerOpen && (
+                  <div className="absolute right-0 top-full mt-2 z-50 w-full sm:w-[340px] rounded-3xl bg-white shadow-2xl border border-[#1b4332]/15 overflow-hidden animate-in fade-in zoom-in-95 duration-150">
+                    {/* Emerald Clock Display Header */}
+                    <div className="p-3.5 bg-gradient-to-br from-[#012d1d] via-[#1b4332] to-[#00452c] text-white relative overflow-hidden">
+                      <div className="absolute -right-6 -top-6 w-24 h-24 rounded-full bg-[#fed488]/15 blur-xl pointer-events-none" />
+                      <div className="relative z-10 flex items-center justify-between gap-2">
+                        <div>
+                          <span className="text-[10px] uppercase tracking-wider font-extrabold text-[#92f7c3] block">
+                            Pilih Jam Pelaksanaan
+                          </span>
+                          <div className="flex items-baseline gap-1.5 mt-0.5">
+                            <span className="text-xl font-black font-mono tracking-wider text-white">
+                              {parsedTimeParts.hour}:{parsedTimeParts.minute}
+                            </span>
+                            <span className="text-xs font-extrabold text-[#fed488]">WIB</span>
+                          </div>
+                        </div>
+                        <span className="px-2.5 py-1 rounded-xl bg-white/15 text-[#92f7c3] text-[10px] font-bold border border-white/10">
+                          {HALAQAH_TIME_PRESETS.find((p) => p.time === sessionTime)?.label ||
+                            'Waktu Kustom'}
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="p-3.5 space-y-3">
+                      {/* Dual Selector: Jam (00-23) & Menit (00-55) */}
+                      <div className="grid grid-cols-2 gap-2.5">
+                        {/* Jam Column */}
+                        <div className="p-2 rounded-2xl bg-[#f9f9ff] border border-[#1b4332]/10">
+                          <span className="text-[10px] font-extrabold uppercase tracking-wider text-[#717973] block text-center mb-1.5">
+                            Jam (00 - 23)
+                          </span>
+                          <div className="grid grid-cols-4 gap-1 max-h-32 overflow-y-auto pr-0.5">
+                            {Array.from({ length: 24 }, (_, h) =>
+                              String(h).padStart(2, '0')
+                            ).map((hStr) => {
+                              const active = parsedTimeParts.hour === hStr;
+                              return (
+                                <button
+                                  key={hStr}
+                                  type="button"
+                                  onClick={() =>
+                                    handleSelectHourMinute(hStr, parsedTimeParts.minute)
+                                  }
+                                  className={`py-1.5 rounded-lg text-[11px] font-mono font-bold transition-all cursor-pointer ${
+                                    active
+                                      ? 'bg-[#00452c] text-[#92f7c3] shadow-xs font-extrabold'
+                                      : 'bg-white text-[#141b2b] hover:bg-[#e9fbf2] border border-gray-100'
+                                  }`}
+                                >
+                                  {hStr}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+
+                        {/* Menit Column */}
+                        <div className="p-2 rounded-2xl bg-[#f9f9ff] border border-[#1b4332]/10">
+                          <span className="text-[10px] font-extrabold uppercase tracking-wider text-[#717973] block text-center mb-1.5">
+                            Menit (00 - 55)
+                          </span>
+                          <div className="grid grid-cols-3 gap-1 max-h-32 overflow-y-auto pr-0.5">
+                            {[
+                              '00',
+                              '05',
+                              '10',
+                              '15',
+                              '20',
+                              '25',
+                              '30',
+                              '35',
+                              '40',
+                              '45',
+                              '50',
+                              '55'
+                            ].map((mStr) => {
+                              const active = parsedTimeParts.minute === mStr;
+                              return (
+                                <button
+                                  key={mStr}
+                                  type="button"
+                                  onClick={() =>
+                                    handleSelectHourMinute(parsedTimeParts.hour, mStr)
+                                  }
+                                  className={`py-1.5 rounded-lg text-[11px] font-mono font-bold transition-all cursor-pointer ${
+                                    active
+                                      ? 'bg-[#00452c] text-[#fed488] shadow-xs font-extrabold'
+                                      : 'bg-white text-[#141b2b] hover:bg-[#e9fbf2] border border-gray-100'
+                                  }`}
+                                >
+                                  :{mStr}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Quick Islamic / Halaqah Time Presets */}
+                      <div>
+                        <span className="text-[10px] font-extrabold uppercase tracking-wider text-[#717973] block mb-1.5">
+                          Pilihan Cepat Waktu Halaqah:
+                        </span>
+                        <div className="grid grid-cols-2 gap-1.5">
+                          {HALAQAH_TIME_PRESETS.map((preset) => {
+                            const isSelected = sessionTime === preset.time;
+                            return (
+                              <button
+                                key={preset.time}
+                                type="button"
+                                onClick={() => {
+                                  setSessionTime(preset.time);
+                                  setIsTimePickerOpen(false);
+                                }}
+                                className={`px-2.5 py-1.5 rounded-xl border text-left transition-all flex items-center gap-2 cursor-pointer active:scale-95 ${
+                                  isSelected
+                                    ? 'bg-[#e9fbf2] border-[#00452c] text-[#00452c] font-extrabold shadow-2xs'
+                                    : 'bg-[#f9f9ff] border-gray-200/80 text-[#141b2b] hover:bg-white hover:border-[#00452c]/40'
+                                }`}
+                              >
+                                <span className="material-symbols-outlined text-[15px] text-[#00452c] shrink-0">
+                                  {preset.icon}
+                                </span>
+                                <div className="min-w-0">
+                                  <span className="text-[11px] font-extrabold block leading-tight">
+                                    {preset.time}
+                                  </span>
+                                </div>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Time Picker Footer */}
+                    <div className="px-3.5 py-2.5 bg-[#f9f9ff] border-t border-[#1b4332]/10 flex items-center justify-between">
+                      <span className="text-[11px] font-bold text-[#00452c]">
+                        Terpilih: {sessionTime}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setIsTimePickerOpen(false)}
+                        className="px-3.5 py-1.5 rounded-xl bg-gradient-to-r from-[#012d1d] to-[#00452c] text-white font-bold text-[11px] hover:brightness-110 cursor-pointer shadow-2xs"
+                      >
+                        Terapkan Waktu
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
             </div>
           </div>

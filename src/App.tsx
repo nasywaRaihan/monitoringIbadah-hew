@@ -739,16 +739,23 @@ export default function App() {
     return () => clearInterval(interval);
   }, []);
 
-  // Automatically deactivate expired non-recurring Yaumiyah (1d) / Usbu'iyah (7d) directives,
+  // Automatically delete expired non-recurring Yaumiyah (1d) / Usbu'iyah (7d) directives,
   // or roll forward recurring directives to their next period in Firestore.
   useEffect(() => {
     if (ibadahDirectives.length === 0) return;
 
     ibadahDirectives.forEach(async (d) => {
-      if (d.status !== 'Aktif') return;
-      if (!isDirectiveExpired(d, directiveClockMs)) return;
+      const isAlreadyExpiredOrFinished =
+        d.isRecurring !== true &&
+        (d.autoDeactivated === true ||
+          d.status === 'Selesai' ||
+          isDirectiveExpired(d, directiveClockMs));
+      const isRecurringReadyToRoll =
+        d.isRecurring === true && d.status === 'Aktif' && isDirectiveExpired(d, directiveClockMs);
 
-      const expiryKey = `${d.id}_${d.expiresAt || d.createdAt || ''}`;
+      if (!isAlreadyExpiredOrFinished && !isRecurringReadyToRoll) return;
+
+      const expiryKey = `${d.id}_${d.expiresAt || d.createdAt || ''}_${d.status}`;
       if (processedExpirationKeysRef.current.has(expiryKey)) return;
       processedExpirationKeysRef.current.add(expiryKey);
 
@@ -775,11 +782,15 @@ export default function App() {
             });
           }
         } else {
-          await updateDoc(doc(db, 'ibadahDirectives', d.id), {
-            status: 'Selesai',
-            autoDeactivated: true,
-            deactivatedAt: new Date(directiveClockMs).toISOString()
-          });
+          // Non-recurring task has passed its validity period: remove from local state & delete from Firestore
+          setIbadahDirectives((prev) => prev.filter((item) => item.id !== d.id));
+          try {
+            const subSnap = await getDocs(collection(db, `ibadahDirectives/${d.id}/submissions`));
+            for (const subDoc of subSnap.docs) {
+              await deleteDoc(subDoc.ref);
+            }
+          } catch {}
+          await deleteDoc(doc(db, 'ibadahDirectives', d.id));
         }
       } catch (e) {
         console.error('Error processing directive expiration:', e);
