@@ -25,12 +25,15 @@ import {
   getDirectiveDurationMs,
   getDirectiveExpiresAtMs,
   isDirectiveCurrentlyActive,
-  isDirectiveExpired
+  isDirectiveExpired,
+  doesDirectiveBelongToHalaqah,
+  resolveDirectiveHalaqah
 } from './services/directiveLifecycle';
 import {
   getUstadzTitle,
   formatSupervisorDisplayName,
-  inferUstadzGender
+  inferUstadzGender,
+  isMemberUnderUstadzah
 } from './services/ustadzTitle';
 import {
   initAuth,
@@ -82,8 +85,16 @@ import {
   getStoredStandardAmalan,
   applyCloudStandardAmalan,
   serializeStandardAmalanForFirestore,
+  getStoredHaidAmalan,
+  applyCloudHaidAmalan,
+  serializeHaidAmalanForFirestore,
   findConflictingStandardAmalan,
-  isFiveDailyFardhuPrayer
+  isFiveDailyFardhuPrayer,
+  DEFAULT_HAID_AMALAN_HX,
+  evaluateHaidTaskTimeLock,
+  evaluatePostHaidTaskLock,
+  getCurrentPrayerPeriod,
+  resolveSharedTaskCompletion
 } from './services/amalanPaten';
 import {
   recordDailyActivityStreak,
@@ -496,10 +507,22 @@ export default function App() {
     return () => unsub();
   }, []);
 
-  const getAttendanceMemberXp = (m?: { status?: string; xpAwarded?: number }): number => {
+  const getAttendanceMemberXp = (m?: {
+    status?: string;
+    arrivalCategory?: string;
+    xpAwarded?: number;
+  }): number => {
     if (!m) return 0;
+    if (typeof m.xpAwarded === 'number' && m.xpAwarded > 0) {
+      return m.xpAwarded;
+    }
     if (m.status === 'hadir') {
-      return typeof m.xpAwarded === 'number' ? m.xpAwarded : 15;
+      if (m.arrivalCategory === 'pertengahan') return 13;
+      if (m.arrivalCategory === 'akhir_waktu') return 11;
+      return 15;
+    }
+    if (m.status === 'izin' || m.status === 'sakit') {
+      return 5;
     }
     return 0;
   };
@@ -668,7 +691,7 @@ export default function App() {
       const countToDisplay = deductedCount || hadirCountInSession;
       showToast(
         countToDisplay > 0
-          ? `Sesi presensi dihapus & poin XP (-15 XP) dari ${countToDisplay} anggota telah dikurangi.`
+          ? `Sesi presensi dihapus & poin XP presensi dari ${countToDisplay} anggota telah dikurangi.`
           : 'Sesi presensi berhasil dihapus.'
       );
     } catch (e) {
@@ -957,10 +980,18 @@ export default function App() {
   const [standardAmalanItems, setStandardAmalanItems] = useState<StandardAmalanHX[]>(() =>
     getStoredStandardAmalan()
   );
-  // Real-time sync for Amalan Pasti Dept HX across localStorage events and Firestore
+  const [haidAmalanItems, setHaidAmalanItems] = useState<StandardAmalanHX[]>(() =>
+    getStoredHaidAmalan()
+  );
+  // Real-time sync for Amalan Pasti & Amalan Haid Dept HX across localStorage events and Firestore
   useEffect(() => {
     const updateIfDifferent = (next: StandardAmalanHX[]) => {
       setStandardAmalanItems((prev) =>
+        JSON.stringify(prev) === JSON.stringify(next) ? prev : next
+      );
+    };
+    const updateHaidIfDifferent = (next: StandardAmalanHX[]) => {
+      setHaidAmalanItems((prev) =>
         JSON.stringify(prev) === JSON.stringify(next) ? prev : next
       );
     };
@@ -968,9 +999,17 @@ export default function App() {
     const handleLocalStandardAmalanUpdate = () => {
       updateIfDifferent(getStoredStandardAmalan());
     };
+    const handleLocalHaidAmalanUpdate = () => {
+      updateHaidIfDifferent(getStoredHaidAmalan());
+    };
+    const handleStorageUpdate = () => {
+      updateIfDifferent(getStoredStandardAmalan());
+      updateHaidIfDifferent(getStoredHaidAmalan());
+    };
 
     window.addEventListener('noorworship_standard_amalan_updated', handleLocalStandardAmalanUpdate);
-    window.addEventListener('storage', handleLocalStandardAmalanUpdate);
+    window.addEventListener('noorworship_haid_amalan_updated', handleLocalHaidAmalanUpdate);
+    window.addEventListener('storage', handleStorageUpdate);
 
     const unsubFirestorePaten = onSnapshot(
       doc(db, 'systemSettings', 'standardAmalanHX'),
@@ -998,26 +1037,112 @@ export default function App() {
       () => {}
     );
 
+    const unsubFirestoreHaid = onSnapshot(
+      doc(db, 'systemSettings', 'haidAmalanHX'),
+      (snap) => {
+        if (snap.exists()) {
+          const data = snap.data();
+          if (Array.isArray(data?.items) && data.items.length > 0) {
+            const synced = applyCloudHaidAmalan(data.items as StandardAmalanHX[]);
+            updateHaidIfDifferent(synced);
+          }
+        } else {
+          const currentLocalHaid = getStoredHaidAmalan();
+          safeFirestoreWrite(() =>
+            setDoc(
+              doc(db, 'systemSettings', 'haidAmalanHX'),
+              {
+                items: serializeHaidAmalanForFirestore(currentLocalHaid),
+                updatedAt: new Date().toISOString()
+              },
+              { merge: true }
+            )
+          );
+        }
+      },
+      () => {}
+    );
+
     return () => {
       window.removeEventListener('noorworship_standard_amalan_updated', handleLocalStandardAmalanUpdate);
-      window.removeEventListener('storage', handleLocalStandardAmalanUpdate);
+      window.removeEventListener('noorworship_haid_amalan_updated', handleLocalHaidAmalanUpdate);
+      window.removeEventListener('storage', handleStorageUpdate);
       unsubFirestorePaten();
+      unsubFirestoreHaid();
     };
   }, []);
 
-  // Merge 11 Amalan Paten Dept HX + Ustadz directives for activeUser
+  // Merge 11 Amalan Paten Dept HX + Ustadz directives (or Mutaba'ah Haid for female employees under Ustadzah)
   useEffect(() => {
     if (!activeUser) return;
 
     const todayStr = currentLocalTodayStr;
     const userCompletions = getEffectiveTodayCompletions(activeUser, registeredUsers, todayStr);
+    const isFemaleUnderUstadzah = isMemberUnderUstadzah(activeUser, registeredUsers);
+    const hasCompletedHaidToday =
+      Object.keys(userCompletions).some(
+        (k) => k.startsWith('haid-') && Boolean(userCompletions[k]?.completed)
+      ) || activeUser.haidLockedForDate === todayStr;
+
+    // If female employee (under Ustadzah) is currently in Haid mode, show Mutaba'ah Haid
+    if (isFemaleUnderUstadzah && activeUser.isHaidMode) {
+      const nowForHaid = new Date();
+      const activeHaidItems = haidAmalanItems.filter((h) => h.isActive);
+      const haidTasks: DailyTask[] = activeHaidItems.map((h) => {
+        const taskId = h.id;
+        const { comp, isCompleted, completedInOtherMode } = resolveSharedTaskCompletion(
+          { id: taskId, title: h.title },
+          userCompletions
+        );
+        const displayXp =
+          isCompleted && comp?.xp !== undefined ? Number(comp.xp) : Number(h.baseXp);
+        const haidLock = !isCompleted
+          ? evaluateHaidTaskTimeLock(h, nowForHaid, undefined, activeUser.haidStartedAt)
+          : { isLocked: false };
+
+        const baseNote = (isCompleted && comp?.note) || h.note;
+        const syncedNote =
+          completedInOtherMode && baseNote && !baseNote.includes('Sinkron dari Amalan Umum')
+            ? `${baseNote} • (Tersinkronisasi otomatis dari checklist Amalan Umum hari ini)`
+            : baseNote;
+
+        return {
+          id: taskId,
+          title: h.title,
+          category: h.category,
+          xp: displayXp,
+          completed: isCompleted,
+          isPatenHX: true,
+          isHaidTask: true,
+          prayerId: h.prayerId,
+          hasJamaahOption: false,
+          isFastingTask: false,
+          timeWindowInfo: h.timeWindowDescription,
+          note: syncedNote,
+          ...(haidLock.isLocked
+            ? {
+                isLocked: true,
+                lockReason: haidLock.lockReason
+              }
+            : {})
+        };
+      });
+
+      setTasks((prev) => (JSON.stringify(prev) === JSON.stringify(haidTasks) ? prev : haidTasks));
+      return;
+    }
+
+    const endedHaidToday =
+      isFemaleUnderUstadzah && activeUser.haidEndedAfterDzuhurDate === todayStr;
 
     // 1. Amalan Paten Dept HX (11 Baku)
     const patenItems = standardAmalanItems.filter((p) => p.isActive);
     const patenTasks: DailyTask[] = patenItems.map((p) => {
       const taskId = `paten-${p.id}`;
-      const comp = userCompletions[taskId];
-      const isCompleted = Boolean(comp?.completed);
+      const { comp, isCompleted, completedInOtherMode } = resolveSharedTaskCompletion(
+        { id: taskId, title: p.title },
+        userCompletions
+      );
       const isFardhu5 = isFiveDailyFardhuPrayer(p);
       const currentFullXp =
         isFardhu5 && comp?.isJamaah
@@ -1025,14 +1150,27 @@ export default function App() {
           : Number(p.baseXp);
       const currentLateXp = Math.round(currentFullXp * 0.75 * 100) / 100;
       const displayXp = isCompleted
-        ? comp?.xp !== undefined &&
-          (Math.abs(Number(comp.xp) - currentFullXp) < 0.05 ||
-            Math.abs(Number(comp.xp) - currentLateXp) < 0.05)
+        ? completedInOtherMode && comp?.xp !== undefined
+          ? Number(comp.xp)
+          : comp?.xp !== undefined &&
+            (Math.abs(Number(comp.xp) - currentFullXp) < 0.05 ||
+              Math.abs(Number(comp.xp) - currentLateXp) < 0.05)
           ? Number(comp.xp)
           : comp?.xp !== undefined && Number(comp.xp) % 1 !== 0
           ? currentLateXp
           : currentFullXp
         : p.baseXp;
+
+      const postHaidLock =
+        endedHaidToday && !isCompleted
+          ? evaluatePostHaidTaskLock(p, activeUser.haidEndedAt)
+          : { isLocked: false, lockReason: undefined };
+
+      const baseNote = (isCompleted && comp?.note) || p.note;
+      const syncedNote =
+        completedInOtherMode && baseNote && !baseNote.includes('Sinkron dari Mutabaah Haid')
+          ? `${baseNote} • (Tersinkronisasi otomatis dari checklist Mutabaah Haid hari ini)`
+          : baseNote;
 
       return {
         id: taskId,
@@ -1046,19 +1184,22 @@ export default function App() {
         hasJamaahOption: p.hasJamaahOption,
         isFastingTask: p.isFastingTask,
         timeWindowInfo: p.timeWindowDescription,
-        note: (isCompleted && comp?.note) || p.note
+        note: syncedNote,
+        ...(postHaidLock.isLocked
+          ? {
+              isLocked: true,
+              lockReason: postHaidLock.lockReason
+            }
+          : {})
       };
     });
 
-    // 2. Ustadz Directives for activeUser's halaqah (exclude expired non-recurring tasks and duplicates of Dept HX Amalan Pasti)
+    // 2. Ustadz Directives for activeUser's halaqah (strictly scoped to activeUser.halaqah only)
     const activeUserCleanName = (activeUser.name || '').trim().toLowerCase();
     const ustadzTasks: DailyTask[] = ibadahDirectives
       .filter((d) => isDirectiveCurrentlyActive(d, directiveClockMs))
       .filter((d) => !findConflictingStandardAmalan(d.title, patenItems))
-      .filter((d) => {
-        const target = (d as any).targetHalaqah;
-        return !target || target === 'Semua Halaqah' || target === 'Semua' || target === activeUser.halaqah;
-      })
+      .filter((d) => doesDirectiveBelongToHalaqah(d, activeUser.halaqah, registeredUsers))
       .map((d) => {
         const taskId = `task-directive-${d.id}`;
         const submission = d.submissions?.find(
@@ -1072,6 +1213,16 @@ export default function App() {
           Boolean(submission?.isCompleted) && (submission as any)?.completedDate === todayStr;
         const isDone = Boolean(isSubmissionCompletedToday || (!resetAfterMidnight && comp?.completed));
         const validityDays = d.type === 'yaumiyah' ? 1 : 7;
+        const postHaidLock =
+          endedHaidToday && !isDone
+            ? evaluatePostHaidTaskLock(
+                { id: taskId, title: d.title, note: d.target },
+                activeUser.haidEndedAt
+              )
+            : { isLocked: false, lockReason: undefined };
+
+        const resolvedTargetHalaqah =
+          resolveDirectiveHalaqah(d, registeredUsers) || activeUser.halaqah;
 
         return {
           id: taskId,
@@ -1087,7 +1238,13 @@ export default function App() {
           validityDays: d.validityDays || validityDays,
           expiresAt: d.expiresAt || (getDirectiveExpiresAtMs(d) ? new Date(getDirectiveExpiresAtMs(d)!).toISOString() : undefined),
           note: (isDone && comp?.note) || d.target,
-          targetHalaqah: (d as any).targetHalaqah || activeUser.halaqah
+          targetHalaqah: resolvedTargetHalaqah,
+          ...(postHaidLock.isLocked
+            ? {
+                isLocked: true,
+                lockReason: postHaidLock.lockReason
+              }
+            : {})
         };
       });
 
@@ -1095,10 +1252,17 @@ export default function App() {
     setTasks((prev) => (JSON.stringify(prev) === JSON.stringify(nextTasks) ? prev : nextTasks));
   }, [
     standardAmalanItems,
+    haidAmalanItems,
     ibadahDirectives,
     activeUser?.id,
     activeUser?.name,
     activeUser?.halaqah,
+    activeUser?.supervisor,
+    activeUser?.isHaidMode,
+    activeUser?.haidStartedAt,
+    activeUser?.haidEndedAt,
+    activeUser?.haidLockedForDate,
+    activeUser?.haidEndedAfterDzuhurDate,
     activeUser?.dailyCompletions,
     registeredUsers,
     directiveClockMs,
@@ -1889,6 +2053,12 @@ export default function App() {
       ...getEffectiveTodayCompletions(activeUser, registeredUsers, localTodayStr)
     };
 
+    const existingShared = resolveSharedTaskCompletion(task, userCompletions);
+    if (existingShared.isCompleted) {
+      showToast('Amalan ini sudah ter-checklist hari ini dan tersinkronisasi otomatis.');
+      return;
+    }
+
     const finalXp = extraDetails?.earnedXp !== undefined ? extraDetails.earnedXp : task.xp;
     const fastingNoteStr = extraDetails?.fastingNote ? ` (Niat: ${extraDetails.fastingNote})` : '';
 
@@ -1931,6 +2101,8 @@ export default function App() {
       [localTodayStr]: userCompletions
     });
 
+    const isCheckingHaidTask = Boolean(task.isHaidTask || taskId.startsWith('haid-'));
+
     const updatedUser: ActiveUser = {
       ...activeUser,
       totalXp: newXp,
@@ -1938,7 +2110,13 @@ export default function App() {
       longestStreak: isMonitoringHx ? 0 : streakResult.longestStreak,
       lastActiveDate: streakResult.lastActiveDate,
       activeDates: streakResult.activeDates,
-      dailyCompletions: updatedDailyCompletions
+      dailyCompletions: updatedDailyCompletions,
+      ...(isCheckingHaidTask
+        ? {
+            isHaidMode: true,
+            haidLockedForDate: localTodayStr
+          }
+        : {})
     };
     setActiveUser(updatedUser);
 
@@ -1964,7 +2142,13 @@ export default function App() {
             longestStreak: streakResult.longestStreak,
             lastActiveDate: streakResult.lastActiveDate,
             activeDates: streakResult.activeDates,
-            dailyCompletions: updatedDailyCompletions
+            dailyCompletions: updatedDailyCompletions,
+            ...(isCheckingHaidTask
+              ? {
+                  isHaidMode: true,
+                  haidLockedForDate: localTodayStr
+                }
+              : {})
           }),
           { merge: true }
         ),
@@ -2016,7 +2200,14 @@ export default function App() {
       return;
     }
 
-    const targetHalaqah = newTask.targetHalaqah || activeUser?.halaqah || 'Halaqah Al-Fajr';
+    // Amalan tambahan dari Ustadz/ah wajib dikunci khusus untuk halaqah ampuan Ustadz/ah tersebut
+    const targetHalaqah =
+      activeUser?.halaqah ||
+      (newTask.targetHalaqah &&
+      newTask.targetHalaqah !== 'Semua Halaqah' &&
+      newTask.targetHalaqah !== 'Semua'
+        ? newTask.targetHalaqah
+        : 'Halaqah Al-Fajr');
     const directiveId = newTask.directiveId || `ibadah-${Date.now()}`;
 
     const taskWithDirective: DailyTask = {
@@ -2055,14 +2246,18 @@ export default function App() {
       await setDoc(doc(db, 'ibadahDirectives', directiveId), newDirective, { merge: true });
 
       const studentMap = new Map<string, any>();
-      DEFAULT_HALAQAH_ROSTER.forEach(s => {
-        if (s.halaqah === targetHalaqah || targetHalaqah === 'Semua Halaqah' || targetHalaqah === 'Semua') {
+      const cleanTargetHalaqah = targetHalaqah.trim().toLowerCase();
+      DEFAULT_HALAQAH_ROSTER.forEach((s) => {
+        if ((s.halaqah || '').trim().toLowerCase() === cleanTargetHalaqah) {
           studentMap.set(s.id, s);
         }
       });
       if (registeredUsers && registeredUsers.length > 0) {
-        registeredUsers.forEach(u => {
-          if (u.role === 'member' && (u.halaqah === targetHalaqah || targetHalaqah === 'Semua Halaqah' || targetHalaqah === 'Semua')) {
+        registeredUsers.forEach((u) => {
+          if (
+            u.role === 'member' &&
+            (u.halaqah || '').trim().toLowerCase() === cleanTargetHalaqah
+          ) {
             studentMap.set(u.id, u);
           }
         });
@@ -2079,7 +2274,7 @@ export default function App() {
         });
       }
 
-      showToast(`Amalan "${newTask.title}" berhasil disiarkan ke karyawan ${targetHalaqah}!`);
+      showToast(`Amalan "${newTask.title}" berhasil disiarkan khusus ke anggota ${targetHalaqah}!`);
     } catch (e) {
       console.error('Error saving task to Firestore:', e);
       showToast(`Amalan "${newTask.title}" ditambahkan untuk ${targetHalaqah}.`);
@@ -2233,6 +2428,109 @@ export default function App() {
             registeredUsers={registeredUsers}
             onOpenAuth={() => setIsAuthOpen(true)}
             attendanceSessions={attendanceSessions}
+            onUpdateHaidStatus={async (
+              mode: 'start_haid' | 'cancel_haid' | 'end_haid',
+              options?: { isAfterDzuhur?: boolean; dzuhurTimeStr?: string; periodLabel?: string }
+            ) => {
+              const localTodayStr = getLocalDateString();
+              const personKey = normalizePersonKey(activeUser.name, activeUser.role);
+              const userCompletions = getEffectiveTodayCompletions(
+                activeUser,
+                registeredUsers,
+                localTodayStr
+              );
+              const hasCompletedHaidToday = Object.keys(userCompletions).some(
+                (k) => k.startsWith('haid-') && Boolean(userCompletions[k]?.completed)
+              );
+
+              if (mode === 'cancel_haid' && hasCompletedHaidToday) {
+                showToast(
+                  '🔒 Anda sudah mencentang amalan di halaman Mutaba\'ah Haid hari ini. Tidak dapat kembali ke halaman semula tanpa tombol Selesai Haid.'
+                );
+                return;
+              }
+
+              const nowDate = new Date();
+              const nowIso = nowDate.toISOString();
+              const currentPeriod = getCurrentPrayerPeriod(nowDate);
+              const resolvedPeriodLabel = options?.periodLabel || currentPeriod.periodLabel;
+              const resolvedTimeStr = options?.dzuhurTimeStr || currentPeriod.timeStr;
+              const hasPassedPriorWorship =
+                options?.isAfterDzuhur ?? currentPeriod.hasPassedPriorWorship;
+
+              const nextPatch: Partial<ActiveUser> =
+                mode === 'start_haid'
+                  ? {
+                      isHaidMode: true,
+                      haidStartedAt: nowIso
+                    }
+                  : mode === 'cancel_haid'
+                  ? {
+                      isHaidMode: false,
+                      haidEndedAt: '',
+                      haidLockedForDate: '',
+                      haidEndedAfterDzuhurDate: ''
+                    }
+                  : {
+                      isHaidMode: false,
+                      haidEndedAt: nowIso,
+                      haidEndedAfterDzuhurDate: hasPassedPriorWorship ? localTodayStr : ''
+                    };
+
+              const updatedUser: ActiveUser = {
+                ...activeUser,
+                ...nextPatch
+              };
+              setActiveUser(updatedUser);
+
+              setRegisteredUsers((prev) => {
+                const updatedList = prev.map((u) =>
+                  u.id === activeUser.id ||
+                  (personKey && normalizePersonKey(u.name, u.role) === personKey)
+                    ? { ...u, ...nextPatch }
+                    : u
+                );
+                try {
+                  localStorage.setItem(
+                    'noorworship_registered_users_prod_v1',
+                    JSON.stringify(updatedList)
+                  );
+                } catch {}
+                return updatedList;
+              });
+
+              try {
+                localStorage.setItem('noorworship_active_user_prod_v1', JSON.stringify(updatedUser));
+              } catch {}
+
+              await safeFirestoreWrite(
+                () =>
+                  setDoc(
+                    doc(db, 'users', activeUser.id),
+                    sanitizeFirestoreData(nextPatch),
+                    { merge: true }
+                  ),
+                { force: true }
+              );
+
+              if (mode === 'start_haid') {
+                showToast(
+                  `🌸 Mode Mutaba'ah Haid diaktifkan (patokan saat ini: ${resolvedPeriodLabel}). Jika belum mencentang amalan apa pun, Anda masih dapat kembali ke halaman semula.`
+                );
+              } else if (mode === 'cancel_haid') {
+                showToast(
+                  'Kembali ke halaman Amalan Ibadah semula (belum ada amalan haid yang dicentang).'
+                );
+              } else if (hasPassedPriorWorship) {
+                showToast(
+                  `Alhamdulillah, Selesai Haid tercatat pada ${resolvedPeriodLabel} (${resolvedTimeStr}). Amalan sebelum ${resolvedPeriodLabel} otomatis tidak dapat diisi hari ini.`
+                );
+              } else {
+                showToast(
+                  'Alhamdulillah, Selesai Haid tercatat. Daftar amalan kembali ke Amalan Ibadah Umum.'
+                );
+              }
+            }}
           />
         )}
         {currentTab === 'recitation' && <RecitationScreen onBack={() => { if (currentRole === 'admin') setCurrentTab('admin'); else if (currentRole === 'dept-hx' || currentRole === 'hq-admin') setCurrentTab('dept-hx'); else setCurrentTab('worship'); }} onSubmitRecitation={handleSubmitRecitation} onShowToast={showToast} currentRole={currentRole} activeUser={activeUser} registeredUsers={registeredUsers} googleToken={googleToken} spreadsheetId={spreadsheet?.id} />}

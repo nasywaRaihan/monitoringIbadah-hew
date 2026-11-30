@@ -13,7 +13,8 @@ import { db } from '../services/firebase';
 import {
   formatDirectiveRemainingTime,
   isDirectiveCurrentlyActive,
-  isDirectiveExpired
+  isDirectiveExpired,
+  doesDirectiveBelongToHalaqah
 } from '../services/directiveLifecycle';
 import { findConflictingStandardAmalan } from '../services/amalanPaten';
 import { pushNotification } from '../services/notificationService';
@@ -220,7 +221,11 @@ export default function AdminScreen({
       }
 
       const otherYaumiyahTasks = (ibadahDirectives || []).filter(
-        (d) => d.id !== editingDirective.id && isDirectiveCurrentlyActive(d) && d.type === 'yaumiyah'
+        (d) =>
+          d.id !== editingDirective.id &&
+          isDirectiveCurrentlyActive(d) &&
+          d.type === 'yaumiyah' &&
+          doesDirectiveBelongToHalaqah(d, activeUser?.halaqah, registeredUsers)
       );
       const otherYaumiyahXp = otherYaumiyahTasks.reduce((sum, d) => sum + (d.xp || 0), 0);
 
@@ -414,9 +419,7 @@ export default function AdminScreen({
         (d) =>
           isDirectiveCurrentlyActive(d) &&
           d.type === 'yaumiyah' &&
-          ((d as any).targetHalaqah === halaqahTarget ||
-            (d as any).targetHalaqah === 'Semua Halaqah' ||
-            (d as any).targetHalaqah === 'Semua')
+          doesDirectiveBelongToHalaqah(d, halaqahTarget, registeredUsers)
       );
 
       const currentYaumiyahXp = activeYaumiyahTasks.reduce((sum, d) => sum + (d.xp || 0), 0);
@@ -460,23 +463,15 @@ export default function AdminScreen({
       await setDoc(doc(db, 'ibadahDirectives', directiveId), newDirective);
 
       const studentMap = new Map<string, any>();
+      const cleanTarget = halaqahTarget.trim().toLowerCase();
       DEFAULT_HALAQAH_ROSTER.forEach((s) => {
-        if (
-          s.halaqah === halaqahTarget ||
-          halaqahTarget === 'Semua Halaqah' ||
-          halaqahTarget === 'Semua'
-        ) {
+        if ((s.halaqah || '').trim().toLowerCase() === cleanTarget) {
           studentMap.set(s.id, s);
         }
       });
       if (registeredUsers && registeredUsers.length > 0) {
         registeredUsers.forEach((u) => {
-          if (
-            u.role === 'member' &&
-            (u.halaqah === halaqahTarget ||
-              halaqahTarget === 'Semua Halaqah' ||
-              halaqahTarget === 'Semua')
-          ) {
+          if (u.role === 'member' && (u.halaqah || '').trim().toLowerCase() === cleanTarget) {
             studentMap.set(u.id, u);
           }
         });
@@ -546,9 +541,7 @@ export default function AdminScreen({
         (d) =>
           isDirectiveCurrentlyActive(d) &&
           d.type === 'yaumiyah' &&
-          ((d as any).targetHalaqah === halaqahTarget ||
-            (d as any).targetHalaqah === 'Semua Halaqah' ||
-            (d as any).targetHalaqah === 'Semua')
+          doesDirectiveBelongToHalaqah(d, halaqahTarget, registeredUsers)
       );
 
       const currentYaumiyahXp = activeYaumiyahTasks.reduce((sum, d) => sum + (d.xp || 0), 0);
@@ -587,23 +580,15 @@ export default function AdminScreen({
       await setDoc(doc(db, 'ibadahDirectives', directiveId), newDirective);
 
       const studentMap = new Map<string, any>();
+      const cleanTarget = halaqahTarget.trim().toLowerCase();
       DEFAULT_HALAQAH_ROSTER.forEach((s) => {
-        if (
-          s.halaqah === halaqahTarget ||
-          halaqahTarget === 'Semua Halaqah' ||
-          halaqahTarget === 'Semua'
-        ) {
+        if ((s.halaqah || '').trim().toLowerCase() === cleanTarget) {
           studentMap.set(s.id, s);
         }
       });
       if (registeredUsers && registeredUsers.length > 0) {
         registeredUsers.forEach((u) => {
-          if (
-            u.role === 'member' &&
-            (u.halaqah === halaqahTarget ||
-              halaqahTarget === 'Semua Halaqah' ||
-              halaqahTarget === 'Semua')
-          ) {
+          if (u.role === 'member' && (u.halaqah || '').trim().toLowerCase() === cleanTarget) {
             studentMap.set(u.id, u);
           }
         });
@@ -639,7 +624,14 @@ export default function AdminScreen({
   };
 
 
-  const filteredIbadahDirectives = ibadahDirectives.filter((item) => {
+  // Hanya tampilkan tugas yang dibuat khusus untuk halaqah ampuan Ustadz/ah ini
+  const ownHalaqahDirectives = useMemo(() => {
+    return (ibadahDirectives || []).filter((item) =>
+      doesDirectiveBelongToHalaqah(item, activeUser?.halaqah, registeredUsers)
+    );
+  }, [ibadahDirectives, activeUser?.halaqah, registeredUsers]);
+
+  const filteredIbadahDirectives = ownHalaqahDirectives.filter((item) => {
     if (ibadahFilter === 'all') return true;
     return item.type === ibadahFilter;
   });
@@ -692,7 +684,7 @@ export default function AdminScreen({
               <span className="text-[10px] sm:text-[11px] text-[#86af99] font-medium leading-tight">Tugas Aktif</span>
               <div className="flex items-baseline flex-wrap gap-x-1 gap-y-0 mt-1 sm:mt-0.5">
                 <span className="text-base sm:text-lg font-bold text-white tabular-nums leading-none">
-                  {ibadahDirectives.filter((d) => isDirectiveCurrentlyActive(d)).length}
+                  {ownHalaqahDirectives.filter((d) => isDirectiveCurrentlyActive(d)).length}
                 </span>
                 <span className="text-[10px] sm:text-xs text-[#92f7c3] font-semibold leading-tight">Tugas</span>
               </div>
@@ -840,7 +832,7 @@ export default function AdminScreen({
             <div className="flex items-center justify-between gap-2 flex-wrap">
               <span className="text-sm font-bold text-[#141b2b]">Instruksi Cepat {getUstadzTitle(activeUser)}</span>
               <button
-                onClick={() => onShowToast(`${ibadahDirectives.length} tugas ibadah halaqah sedang aktif`)}
+                onClick={() => onShowToast(`${ownHalaqahDirectives.length} tugas ibadah ${activeUser?.halaqah || 'halaqah'} sedang aktif`)}
                 className="text-xs text-[#012d1d] font-semibold hover:underline cursor-pointer shrink-0 whitespace-nowrap"
               >
                 Kelola Tugas
@@ -928,11 +920,11 @@ export default function AdminScreen({
                   Tugas Ibadah Usbu'iyah &amp; Yaumiyah
                 </span>
                 <span className="px-2.5 py-0.5 rounded-full bg-[#e9edff] text-[#012d1d] text-[10px] font-bold shrink-0 whitespace-nowrap inline-flex items-center">
-                  {ibadahDirectives.length} Target
+                  {ownHalaqahDirectives.length} Target
                 </span>
               </div>
               <span className="text-[11px] text-[#414844] block mt-0.5 leading-snug">
-                Target mutaba'ah amalan harian &amp; mingguan {activeUser?.halaqah || 'Halaqah Al-Fajr'}
+                Target mutaba'ah amalan harian &amp; mingguan khusus {activeUser?.halaqah || 'Halaqah Al-Fajr'}
               </span>
             </div>
           </div>
@@ -948,7 +940,7 @@ export default function AdminScreen({
                 : 'bg-[#f1f3ff] text-[#414844] hover:bg-[#e9edff]'
             }`}
           >
-            Semua ({ibadahDirectives.length})
+            Semua ({ownHalaqahDirectives.length})
           </button>
           <button
             onClick={() => setIbadahFilter('yaumiyah')}

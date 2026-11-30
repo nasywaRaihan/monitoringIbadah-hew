@@ -129,6 +129,9 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   const [isSubmittingSantri, setIsSubmittingSantri] = useState(false);
   const [isHistoryDropdownOpen, setIsHistoryDropdownOpen] = useState(false);
   const nameFieldContainerRef = useRef<HTMLDivElement>(null);
+  const halaqahFieldContainerRef = useRef<HTMLDivElement>(null);
+  const [isHalaqahDropdownOpen, setIsHalaqahDropdownOpen] = useState(false);
+  const [halaqahSearchQuery, setHalaqahSearchQuery] = useState('');
 
   useEffect(() => {
     const handleOutsideTouchOrClick = (e: MouseEvent | TouchEvent) => {
@@ -137,6 +140,12 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
         !nameFieldContainerRef.current.contains(e.target as Node)
       ) {
         setIsHistoryDropdownOpen(false);
+      }
+      if (
+        halaqahFieldContainerRef.current &&
+        !halaqahFieldContainerRef.current.contains(e.target as Node)
+      ) {
+        setIsHalaqahDropdownOpen(false);
       }
     };
     document.addEventListener('mousedown', handleOutsideTouchOrClick);
@@ -223,7 +232,17 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
 
   // Dynamically load registered Halaqahs created by Dept HX
   const availableHalaqahs = useMemo(() => {
-    const map = new Map<string, { name: string; code: string; pin: string; supervisor: string }>();
+    const map = new Map<
+      string,
+      {
+        name: string;
+        code: string;
+        pin: string;
+        supervisor: string;
+        memberCount: number;
+        isUstadzah: boolean;
+      }
+    >();
     let deletedNames: string[] = [];
     try {
       const savedDel = localStorage.getItem('noorworship_deleted_halaqah_names_prod_v1');
@@ -246,6 +265,13 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       );
     };
 
+    const countMembersInHalaqah = (hName: string) => {
+      const target = hName.trim().toLowerCase();
+      return registeredUsers.filter(
+        (u) => u.role === 'member' && (u.halaqah || '').trim().toLowerCase() === target
+      ).length;
+    };
+
     try {
       const saved = localStorage.getItem('noorworship_unified_halaqahs_prod_v1');
       if (saved) {
@@ -253,11 +279,14 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
         if (Array.isArray(parsed)) {
           parsed.forEach((h: any) => {
             if (h && h.name && !isInvalidHalaqah(h.name)) {
+              const sup = formatSupervisorDisplayName(h.supervisor);
               map.set(h.name, {
                 name: h.name,
                 code: h.code || 'HL-1001',
                 pin: getUstadzPasscodeForHalaqah(h.name, registeredUsers),
-                supervisor: formatSupervisorDisplayName(h.supervisor)
+                supervisor: sup,
+                memberCount: countMembersInHalaqah(h.name),
+                isUstadzah: sup.toLowerCase().includes('ustadzah')
               });
             }
           });
@@ -267,11 +296,17 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
 
     registeredUsers.forEach((u) => {
       if (u.halaqah && !isInvalidHalaqah(u.halaqah) && !map.has(u.halaqah)) {
+        const sup =
+          u.role === 'admin'
+            ? formatSupervisorDisplayName(u.name, u.gender)
+            : formatSupervisorDisplayName(u.supervisor);
         map.set(u.halaqah, {
           name: u.halaqah,
           code: u.halaqahCode || 'HL-1001',
           pin: getUstadzPasscodeForHalaqah(u.halaqah, registeredUsers),
-          supervisor: u.role === 'admin' ? formatSupervisorDisplayName(u.name, u.gender) : formatSupervisorDisplayName(u.supervisor)
+          supervisor: sup,
+          memberCount: countMembersInHalaqah(u.halaqah),
+          isUstadzah: sup.toLowerCase().includes('ustadzah')
         });
       }
     });
@@ -280,6 +315,17 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   }, [registeredUsers]);
 
   // --- USTADZ (HALAQOH) LOGIN STATE ---
+  const [rememberedHalaqahNames, setRememberedHalaqahNames] = useState<string[]>(() => {
+    try {
+      const raw = localStorage.getItem('noorworship_remembered_ustadz_halaqahs_v1');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) return parsed.filter((x) => typeof x === 'string').slice(0, 4);
+      }
+    } catch {}
+    return [];
+  });
+
   const [selectedHalaqah, setSelectedHalaqah] = useState<string>(
     () => availableHalaqahs[0]?.name || ''
   );
@@ -287,6 +333,28 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   const [showUstadzPasscode, setShowUstadzPasscode] = useState(false);
   const [ustadzError, setUstadzError] = useState<string | null>(null);
   const [isSubmittingUstadz, setIsSubmittingUstadz] = useState(false);
+
+  useEffect(() => {
+    if (!selectedHalaqah && availableHalaqahs.length > 0) {
+      setSelectedHalaqah(availableHalaqahs[0].name);
+    }
+  }, [availableHalaqahs, selectedHalaqah]);
+
+  const activeHalaqahObj = useMemo(() => {
+    const target = selectedHalaqah || availableHalaqahs[0]?.name || '';
+    return availableHalaqahs.find((h) => h.name === target) || availableHalaqahs[0] || null;
+  }, [availableHalaqahs, selectedHalaqah]);
+
+  const filteredHalaqahsForDropdown = useMemo(() => {
+    const q = halaqahSearchQuery.trim().toLowerCase();
+    if (!q) return availableHalaqahs;
+    return availableHalaqahs.filter(
+      (h) =>
+        h.name.toLowerCase().includes(q) ||
+        h.code.toLowerCase().includes(q) ||
+        h.supervisor.toLowerCase().includes(q)
+    );
+  }, [availableHalaqahs, halaqahSearchQuery]);
 
   // --- DEPT HX LOGIN STATE ---
   const [deptHXPasscode, setDeptHXPasscode] = useState('');
@@ -419,6 +487,17 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       resetFailedAuthAttempts('ustadz');
       setIsSubmittingUstadz(false);
 
+      try {
+        const updatedRem = [
+          targetHalaqahName,
+          ...rememberedHalaqahNames.filter(
+            (n) => n.trim().toLowerCase() !== targetHalaqahName.trim().toLowerCase()
+          )
+        ].slice(0, 4);
+        setRememberedHalaqahNames(updatedRem);
+        localStorage.setItem('noorworship_remembered_ustadz_halaqahs_v1', JSON.stringify(updatedRem));
+      } catch {}
+
       const targetUstadz: ActiveUser = existingUstadz
         ? { ...existingUstadz, passcode: cleanPass }
         : {
@@ -547,7 +626,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
         </div>
 
         {/* Main Auth Container Card */}
-        <div className="bg-white rounded-3xl p-5 sm:p-7 shadow-xl border border-[#1b4332]/8 relative overflow-hidden backdrop-blur-xl">
+        <div className="bg-white rounded-3xl p-5 sm:p-7 shadow-xl border border-[#1b4332]/8 relative overflow-visible backdrop-blur-xl">
           {/* Segmented Tab: Karyawan vs Ustadz vs Dept HX */}
           <div className="flex bg-[#f1f3ff] p-1.5 rounded-2xl mb-5 gap-1 overflow-x-auto no-scrollbar">
             <button
@@ -946,27 +1025,252 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                 </div>
               )}
 
-              <div>
-                <label className="block text-xs font-bold text-[#141b2b] mb-1">
-                  Pilih Lingkaran Halaqah Ampuan
-                </label>
+              <div ref={halaqahFieldContainerRef} className="relative">
+                <div className="flex items-center justify-between mb-1">
+                  <label className="block text-xs font-bold text-[#141b2b]">
+                    Pilih Lingkaran Halaqah Ampuan
+                  </label>
+                </div>
+
                 {availableHalaqahs.length > 0 ? (
-                  <div className="relative flex items-center">
-                    <select
-                      value={selectedHalaqah || availableHalaqahs[0]?.name || ''}
-                      onChange={(e) => {
-                        setSelectedHalaqah(e.target.value);
-                        if (ustadzError) setUstadzError(null);
-                      }}
-                      className="w-full px-3 py-2.5 rounded-xl bg-[#f1f3ff] text-xs font-bold text-[#012d1d] focus:bg-white focus:ring-2 focus:ring-[#012d1d] focus:outline-none"
-                    >
-                      {availableHalaqahs.map((h) => (
-                        <option key={h.name} value={h.name}>
-                          {h.name} ({h.code}) — {h.supervisor}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
+                  <>
+                    {/* Custom Trigger / Search Input Box matching Nama Lengkap Karyawan */}
+                    <div className="relative flex items-center">
+                      <span className="material-symbols-outlined text-[18px] text-[#012d1d] absolute left-3 pointer-events-none">
+                        groups
+                      </span>
+                      <input
+                        type="text"
+                        value={
+                          isHalaqahDropdownOpen
+                            ? halaqahSearchQuery
+                            : activeHalaqahObj
+                            ? `${activeHalaqahObj.supervisor} — ${activeHalaqahObj.name} (${activeHalaqahObj.code})`
+                            : ''
+                        }
+                        onFocus={() => {
+                          setIsHalaqahDropdownOpen(true);
+                          setHalaqahSearchQuery('');
+                        }}
+                        onClick={() => {
+                          if (!isHalaqahDropdownOpen) {
+                            setIsHalaqahDropdownOpen(true);
+                            setHalaqahSearchQuery('');
+                          }
+                        }}
+                        onChange={(e) => {
+                          setHalaqahSearchQuery(e.target.value);
+                          setIsHalaqahDropdownOpen(true);
+                          if (ustadzError) setUstadzError(null);
+                        }}
+                        placeholder={
+                          activeHalaqahObj
+                            ? `Cari Ustadz/ah atau halaqah (${activeHalaqahObj.supervisor})...`
+                            : 'Ketik nama Ustadz/ah atau lingkaran halaqah...'
+                        }
+                        className="w-full pl-9.5 pr-14 py-2.5 rounded-xl bg-[#f1f3ff] text-xs font-bold text-[#012d1d] placeholder:text-[#717973] placeholder:font-semibold focus:bg-white focus:ring-2 focus:ring-[#012d1d] focus:outline-none transition-all cursor-pointer"
+                      />
+                      <div className="absolute right-2.5 flex items-center gap-1">
+                        {isHalaqahDropdownOpen && halaqahSearchQuery && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setHalaqahSearchQuery('');
+                            }}
+                            className="w-5 h-5 rounded-full hover:bg-[#e9edff] text-[#717973] hover:text-[#141b2b] flex items-center justify-center cursor-pointer"
+                            title="Bersihkan pencarian"
+                          >
+                            <span className="material-symbols-outlined text-[15px]">close</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setIsHalaqahDropdownOpen((prev) => {
+                              const next = !prev;
+                              if (next) setHalaqahSearchQuery('');
+                              return next;
+                            });
+                          }}
+                          className="w-6 h-6 rounded-lg hover:bg-[#e4e7ff] text-[#012d1d] flex items-center justify-center cursor-pointer transition-transform"
+                          title="Buka daftar lingkaran halaqah"
+                        >
+                          <span
+                            className={`material-symbols-outlined text-[18px] transition-transform duration-200 ${
+                              isHalaqahDropdownOpen ? 'rotate-180' : ''
+                            }`}
+                          >
+                            expand_more
+                          </span>
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Floating Custom Dropdown matching Nama Lengkap Karyawan */}
+                    {isHalaqahDropdownOpen && (
+                      <div className="absolute left-0 right-0 top-full mt-1.5 z-50 bg-white rounded-2xl shadow-2xl border border-[#012d1d]/15 overflow-hidden max-h-64 overflow-y-auto animate-in fade-in duration-150">
+                        {/* Section 1: Riwayat Halaqah Tersimpan */}
+                        {rememberedHalaqahNames.filter((rName) =>
+                          filteredHalaqahsForDropdown.some(
+                            (h) => h.name.trim().toLowerCase() === rName.trim().toLowerCase()
+                          )
+                        ).length > 0 && (
+                          <div>
+                            <div className="px-3 py-1.5 bg-[#f1f3ff] border-b border-[#012d1d]/10 flex items-center justify-between">
+                              <span className="text-[10px] font-extrabold uppercase tracking-wider text-[#012d1d] flex items-center gap-1">
+                                <span className="material-symbols-outlined text-[13px]">
+                                  bookmark_added
+                                </span>
+                                <span>Riwayat Sesi Tersimpan</span>
+                              </span>
+                              <span className="text-[10px] text-[#717973]">Ketuk untuk pilih</span>
+                            </div>
+                            {rememberedHalaqahNames
+                              .map((rName) =>
+                                filteredHalaqahsForDropdown.find(
+                                  (h) => h.name.trim().toLowerCase() === rName.trim().toLowerCase()
+                                )
+                              )
+                              .filter(Boolean)
+                              .map((h) => {
+                                if (!h) return null;
+                                const isCurrent = activeHalaqahObj?.name === h.name;
+                                return (
+                                  <div
+                                    key={`rem-${h.name}`}
+                                    onClick={() => {
+                                      setSelectedHalaqah(h.name);
+                                      setHalaqahSearchQuery('');
+                                      setUstadzError(null);
+                                      setIsHalaqahDropdownOpen(false);
+                                    }}
+                                    className={`px-3 py-2.5 hover:bg-[#c1ecd4]/35 active:bg-[#c1ecd4]/50 border-b border-[#f1f3ff] flex items-center justify-between gap-2 cursor-pointer transition-colors ${
+                                      isCurrent ? 'bg-[#c1ecd4]/25' : ''
+                                    }`}
+                                  >
+                                    <div className="min-w-0 flex-1">
+                                      <div className="flex items-center gap-1.5 flex-wrap">
+                                        <span className="text-xs font-bold text-[#012d1d] truncate">
+                                          {h.supervisor}
+                                        </span>
+                                        <span className="px-1.5 py-0.2 rounded-full bg-[#c1ecd4] text-[#002114] text-[9px] font-bold shrink-0">
+                                          Tersimpan
+                                        </span>
+                                        <span
+                                          className={`px-1.5 py-0.2 rounded-full text-[9px] font-bold shrink-0 ${
+                                            h.isUstadzah
+                                              ? 'bg-pink-100 text-pink-800'
+                                              : 'bg-emerald-100 text-emerald-800'
+                                          }`}
+                                        >
+                                          {h.isUstadzah ? 'Akhwat' : 'Ikhwan'}
+                                        </span>
+                                      </div>
+                                      <p className="text-[10px] text-[#414844] truncate mt-0.5">
+                                        {h.name} ({h.code}) • {h.memberCount} Anggota
+                                      </p>
+                                    </div>
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        const updated = rememberedHalaqahNames.filter(
+                                          (n) =>
+                                            n.trim().toLowerCase() !== h.name.trim().toLowerCase()
+                                        );
+                                        setRememberedHalaqahNames(updated);
+                                        try {
+                                          localStorage.setItem(
+                                            'noorworship_remembered_ustadz_halaqahs_v1',
+                                            JSON.stringify(updated)
+                                          );
+                                        } catch {}
+                                      }}
+                                      className="w-6 h-6 rounded-full hover:bg-rose-100 text-[#717973] hover:text-rose-700 flex items-center justify-center shrink-0 cursor-pointer"
+                                      title="Hapus dari riwayat halaqah"
+                                    >
+                                      <span className="material-symbols-outlined text-[14px]">
+                                        close
+                                      </span>
+                                    </button>
+                                  </div>
+                                );
+                              })}
+                          </div>
+                        )}
+
+                        {/* Section 2: Daftar Lingkaran Halaqah Terdaftar */}
+                        <div>
+                          <div className="px-3 py-1.5 bg-[#f9f9ff] border-b border-[#012d1d]/10 flex items-center justify-between">
+                            <span className="text-[10px] font-bold uppercase tracking-wider text-[#414844] flex items-center gap-1">
+                              <span className="material-symbols-outlined text-[13px]">
+                                diversity_3
+                              </span>
+                              <span>Daftar Ustadz/ah</span>
+                            </span>
+                          </div>
+
+                          {filteredHalaqahsForDropdown.length > 0 ? (
+                            filteredHalaqahsForDropdown.map((h) => {
+                              const isCurrent = activeHalaqahObj?.name === h.name;
+                              return (
+                                <div
+                                  key={h.name}
+                                  onClick={() => {
+                                    setSelectedHalaqah(h.name);
+                                    setHalaqahSearchQuery('');
+                                    setUstadzError(null);
+                                    setIsHalaqahDropdownOpen(false);
+                                  }}
+                                  className={`px-3 py-2 hover:bg-[#f1f3ff] active:bg-[#e4e7ff] border-b border-[#f1f3ff] last:border-b-0 flex items-center justify-between gap-2 cursor-pointer transition-colors ${
+                                    isCurrent ? 'bg-[#c1ecd4]/30' : ''
+                                  }`}
+                                >
+                                  <div className="min-w-0 flex-1">
+                                    <div className="flex items-center gap-1.5 flex-wrap">
+                                      <p className="text-xs font-bold text-[#141b2b] truncate">
+                                        {h.supervisor}
+                                      </p>
+                                      <span
+                                        className={`px-1.5 py-0.2 rounded-full text-[9px] font-bold ${
+                                          h.isUstadzah
+                                            ? 'bg-pink-100 text-pink-800'
+                                            : 'bg-emerald-100 text-emerald-800'
+                                        }`}
+                                      >
+                                        {h.isUstadzah ? 'Akhwat' : 'Ikhwan'}
+                                      </span>
+                                    </div>
+                                    <p className="text-[10px] text-[#717973] truncate mt-0.5">
+                                      {h.name} ({h.code}) • {h.memberCount} Anggota
+                                    </p>
+                                  </div>
+                                  {isCurrent ? (
+                                    <span className="px-2 py-0.5 rounded-full bg-[#00452c] text-white text-[9px] font-bold shrink-0 flex items-center gap-0.5">
+                                      <span className="material-symbols-outlined text-[11px]">
+                                        check
+                                      </span>
+                                      <span>Dipilih</span>
+                                    </span>
+                                  ) : (
+                                    <span className="material-symbols-outlined text-[15px] text-[#012d1d] shrink-0">
+                                      north_west
+                                    </span>
+                                  )}
+                                </div>
+                              );
+                            })
+                          ) : (
+                            <div className="px-3 py-4 text-center text-[11px] text-[#717973]">
+                              Tidak ditemukan Ustadz/ah atau halaqah dengan kata kunci &ldquo;{halaqahSearchQuery}&rdquo;.
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    )}
+                  </>
                 ) : (
                   <div className="p-3 rounded-xl bg-[#fff8ef] border border-[#fed488]/60 text-[11px] text-[#785a1a]">
                     Belum ada kelompok Halaqah terdaftar. Silakan masuk ke tab <strong>Dept HX</strong> terlebih dahulu untuk membuat Halaqah atau mengimpor Excel.

@@ -15,14 +15,18 @@ import {
   isFiveDailyFardhuPrayer,
   calculateTaskXpWithLatePolicy,
   formatXpValue,
-  formatHijriDateIndonesian
+  formatHijriDateIndonesian,
+  isCurrentTimeAfterDzuhur,
+  evaluateHaidTaskTimeLock,
+  evaluatePostHaidTaskLock,
+  getCurrentPrayerPeriod
 } from '../services/amalanPaten';
 import { MuraqabahConfirmModal } from './MuraqabahConfirmModal';
 import { FastingSelectionModal } from './FastingSelectionModal';
 import { StreakModal } from './StreakModal';
 import { PremiumInitialAvatar } from './PremiumInitialAvatar';
 import { hasUserCompletedIbadahToday } from '../services/streakService';
-import { getUstadzTitle, formatSupervisorDisplayName } from '../services/ustadzTitle';
+import { getUstadzTitle, formatSupervisorDisplayName, isMemberUnderUstadzah } from '../services/ustadzTitle';
 
 interface WorshipScreenProps {
   tasks: DailyTask[];
@@ -41,6 +45,10 @@ interface WorshipScreenProps {
   registeredUsers?: ActiveUser[];
   onOpenAuth: () => void;
   attendanceSessions?: HalaqahAttendanceSession[];
+  onUpdateHaidStatus?: (
+    mode: 'start_haid' | 'cancel_haid' | 'end_haid',
+    options?: { isAfterDzuhur?: boolean; dzuhurTimeStr?: string; periodLabel?: string }
+  ) => void;
 }
 
 export const WorshipScreen: React.FC<WorshipScreenProps> = ({
@@ -56,7 +64,8 @@ export const WorshipScreen: React.FC<WorshipScreenProps> = ({
   activeUser,
   registeredUsers,
   onOpenAuth,
-  attendanceSessions
+  attendanceSessions,
+  onUpdateHaidStatus
 }) => {
   const [isOpeningStudio, setIsOpeningStudio] = useState(false);
   const [showHistoryModal, setShowHistoryModal] = useState(false);
@@ -81,9 +90,23 @@ export const WorshipScreen: React.FC<WorshipScreenProps> = ({
         const memberRecord = (session.members || []).find(
           (m) => m.userId === activeUser.id || (m.userName || '').toLowerCase() === userName
         );
+        const status = memberRecord ? memberRecord.status : 'belum-direkap';
+        const arrivalCategory = memberRecord?.arrivalCategory;
+        const xpVal =
+          status === 'hadir'
+            ? arrivalCategory === 'pertengahan'
+              ? 13
+              : arrivalCategory === 'akhir_waktu'
+              ? 11
+              : 15
+            : status === 'izin' || status === 'sakit'
+            ? 5
+            : 0;
         return {
           session,
-          status: memberRecord ? memberRecord.status : 'belum-direkap',
+          status,
+          arrivalCategory,
+          xpVal,
           notes: memberRecord?.notes || ''
         };
       })
@@ -230,23 +253,6 @@ export const WorshipScreen: React.FC<WorshipScreenProps> = ({
 
   const currentMinuteKey = Math.floor(currentTime.getTime() / 60000);
 
-  // Filter tasks: Santri only sees active, non-expired tasks assigned to their halaqah or general/all
-  const visibleTasks = useMemo(() => {
-    const nowMs = Date.now();
-    return tasks.filter((t) => {
-      if (t.isAssigned && t.isRecurring !== true && t.expiresAt) {
-        const expMs = Date.parse(t.expiresAt);
-        if (!Number.isNaN(expMs) && nowMs >= expMs) {
-          return false;
-        }
-      }
-      if (isUstadz) return true;
-      return !t.targetHalaqah || t.targetHalaqah === 'Semua Halaqah' || t.targetHalaqah === 'Semua' || t.targetHalaqah === activeUser.halaqah;
-    });
-  }, [tasks, isUstadz, activeUser.halaqah, currentMinuteKey]);
-
-  const doneCount = visibleTasks.filter((t) => t.completed).length;
-
   // --- REGIONAL LOCATION & VISITED AREA PRAYER TIMES STATE ---
   const [currentRegion, setCurrentRegion] = useState<RegionLocation>(() => {
     try {
@@ -274,6 +280,144 @@ export const WorshipScreen: React.FC<WorshipScreenProps> = ({
     }
   }, [currentRegion]);
 
+  // Deteksi karyawan perempuan berdasarkan pengampunya (jika pengampunya Ustadzah maka anggotanya perempuan semua)
+  const isFemaleByUstadzah = useMemo(() => {
+    return isMemberUnderUstadzah(activeUser, registeredUsers, resolvedSupervisorName);
+  }, [activeUser, registeredUsers, resolvedSupervisorName]);
+
+  const currentPeriodInfo = useMemo(() => {
+    return getCurrentPrayerPeriod(currentTime, currentRegion);
+  }, [currentTime, currentRegion]);
+
+  // Filter tasks: Santri only sees active, non-expired tasks assigned to their halaqah or general/all
+  const visibleTasks = useMemo(() => {
+    const nowMs = Date.now();
+    const nowDate = new Date();
+    const todayStr = `${nowDate.getFullYear()}-${String(nowDate.getMonth() + 1).padStart(
+      2,
+      '0'
+    )}-${String(nowDate.getDate()).padStart(2, '0')}`;
+    const endedHaidToday =
+      isFemaleByUstadzah &&
+      !activeUser.isHaidMode &&
+      activeUser.haidEndedAfterDzuhurDate === todayStr;
+
+    return tasks
+      .filter((t) => {
+        if (t.isAssigned && t.isRecurring !== true && t.expiresAt) {
+          const expMs = Date.parse(t.expiresAt);
+          if (!Number.isNaN(expMs) && nowMs >= expMs) {
+            return false;
+          }
+        }
+        // Amalan tambahan dari Ustadz/ah (isAssigned atau isCustomHalaqahTask) HANYA muncul untuk halaqah tersebut
+        if (t.isAssigned || t.isCustomHalaqahTask) {
+          const cleanTarget = (t.targetHalaqah || '').trim().toLowerCase();
+          const cleanUserHalaqah = (activeUser.halaqah || '').trim().toLowerCase();
+          return Boolean(cleanTarget) && Boolean(cleanUserHalaqah) && cleanTarget === cleanUserHalaqah;
+        }
+        return true;
+      })
+      .map((t) => {
+        if (!t.completed && (t.isHaidTask || t.id.startsWith('haid-'))) {
+          const haidLock = evaluateHaidTaskTimeLock(
+            t,
+            nowDate,
+            currentRegion,
+            activeUser.haidStartedAt
+          );
+          if (haidLock.isLocked) {
+            return {
+              ...t,
+              isLocked: true,
+              lockReason: haidLock.lockReason || 'Waktu Ibadah Telah Terlewat'
+            };
+          }
+        } else if (!t.completed && endedHaidToday) {
+          const postHaidLock = evaluatePostHaidTaskLock(
+            t,
+            activeUser.haidEndedAt,
+            nowDate,
+            currentRegion
+          );
+          if (postHaidLock.isLocked) {
+            return {
+              ...t,
+              isLocked: true,
+              lockReason: postHaidLock.lockReason
+            };
+          }
+          // If App.tsx had a generic lock from default region that doesn't apply here, clear it
+          if (t.isLocked && t.lockReason?.startsWith('Selesai Haid')) {
+            return {
+              ...t,
+              isLocked: false,
+              lockReason: undefined
+            };
+          }
+        }
+        return t;
+      });
+  }, [
+    tasks,
+    isUstadz,
+    isFemaleByUstadzah,
+    activeUser.halaqah,
+    activeUser.isHaidMode,
+    activeUser.haidStartedAt,
+    activeUser.haidEndedAt,
+    activeUser.haidEndedAfterDzuhurDate,
+    currentRegion,
+    currentMinuteKey
+  ]);
+
+  const doneCount = visibleTasks.filter((t) => t.completed).length;
+
+  const isHaidActive = useMemo(() => {
+    return (
+      isFemaleByUstadzah &&
+      (Boolean(activeUser.isHaidMode) ||
+        visibleTasks.some((t) => Boolean(t.isHaidTask) || t.id.startsWith('haid-')))
+    );
+  }, [isFemaleByUstadzah, activeUser.isHaidMode, visibleTasks]);
+
+  const hasCheckedHaidTaskToday = useMemo(() => {
+    const d = new Date();
+    const todayStr = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(
+      d.getDate()
+    ).padStart(2, '0')}`;
+    const todayMap = activeUser.dailyCompletions?.[todayStr] || {};
+    const checkedInMap = Object.keys(todayMap).some(
+      (k) => k.startsWith('haid-') && Boolean(todayMap[k]?.completed)
+    );
+    return checkedInMap || activeUser.haidLockedForDate === todayStr;
+  }, [activeUser.dailyCompletions, activeUser.haidLockedForDate]);
+
+  const postHaidBenchmarkPeriod = useMemo(() => {
+    const nowDate = new Date();
+    let endDate = nowDate;
+    if (activeUser.haidEndedAt) {
+      const parsed = new Date(activeUser.haidEndedAt);
+      if (
+        !Number.isNaN(parsed.getTime()) &&
+        parsed.getFullYear() === nowDate.getFullYear() &&
+        parsed.getMonth() === nowDate.getMonth() &&
+        parsed.getDate() === nowDate.getDate()
+      ) {
+        endDate = parsed;
+      }
+    }
+    return getCurrentPrayerPeriod(endDate, currentRegion);
+  }, [activeUser.haidEndedAt, currentRegion, currentMinuteKey]);
+
+  const hasPostDzuhurHaidLockToday = useMemo(() => {
+    return (
+      isFemaleByUstadzah &&
+      !isHaidActive &&
+      visibleTasks.some((t) => t.isLocked && t.lockReason?.startsWith('Selesai Haid'))
+    );
+  }, [isFemaleByUstadzah, isHaidActive, visibleTasks]);
+
   // --- ADD AMALAN IBADAH (KHUSUS USTADZ HALAQAH) STATE ---
   const [showAddAmalanModal, setShowAddAmalanModal] = useState(false);
   const [taskToDeleteInWorship, setTaskToDeleteInWorship] = useState<DailyTask | null>(null);
@@ -296,7 +440,24 @@ export const WorshipScreen: React.FC<WorshipScreenProps> = ({
     }
 
     if (task.isLocked) {
-      onShowToast(task.lockReason || 'Amalan ini belum dibuka');
+      if (task.lockReason?.startsWith('Selesai Haid')) {
+        onShowToast(
+          `🔒 ${task.title} otomatis tidak dapat diisi karena baru Selesai Haid pada ${postHaidBenchmarkPeriod.periodLabel}.`
+        );
+      } else if (task.isHaidTask || task.id.startsWith('haid-')) {
+        const haidLock = evaluateHaidTaskTimeLock(
+          task,
+          new Date(),
+          currentRegion,
+          activeUser.haidStartedAt
+        );
+        onShowToast(
+          haidLock.toastMessage ||
+            `🔒 ${task.title} sudah tidak dapat diisi karena waktunya telah terlewat (${task.lockReason || 'Waktu Terlewat'}).`
+        );
+      } else {
+        onShowToast(task.lockReason || 'Amalan ini belum dibuka');
+      }
       return;
     }
 
@@ -547,19 +708,20 @@ export const WorshipScreen: React.FC<WorshipScreenProps> = ({
       return;
     }
 
+    const targetHalaqahForUstadz = activeUser.halaqah || 'Halaqah Al-Fajr';
+
     const currentCustomXp = visibleTasks
       .filter(
         (t) =>
-          t.isCustomHalaqahTask &&
-          (t.targetHalaqah === newAmalanHalaqah ||
-            t.targetHalaqah === 'Semua Halaqah' ||
-            t.targetHalaqah === 'Semua')
+          (t.isCustomHalaqahTask || t.isAssigned) &&
+          (t.targetHalaqah || '').trim().toLowerCase() ===
+            targetHalaqahForUstadz.trim().toLowerCase()
       )
       .reduce((sum, t) => sum + (t.xp || 0), 0);
 
     if (currentCustomXp + chosenXp > 30) {
       onShowToast(
-        `Peringatan: Total poin amalan Ustadz/ah untuk ${newAmalanHalaqah} hari ini sudah ${currentCustomXp} XP. Penambahan ${chosenXp} XP ini melebihi batas maksimal 30 XP (Sisa kuota: ${Math.max(
+        `Peringatan: Total poin amalan Ustadz/ah untuk ${targetHalaqahForUstadz} hari ini sudah ${currentCustomXp} XP. Penambahan ${chosenXp} XP ini melebihi batas maksimal 30 XP (Sisa kuota: ${Math.max(
           0,
           30 - currentCustomXp
         )} XP).`
@@ -575,7 +737,7 @@ export const WorshipScreen: React.FC<WorshipScreenProps> = ({
       category: newAmalanCategory,
       xp: Number(newAmalanXp),
       completed: false,
-      targetHalaqah: newAmalanHalaqah,
+      targetHalaqah: targetHalaqahForUstadz,
       createdByName: activeUser.name,
       createdByRole: activeUser.role as any,
       isCustomHalaqahTask: true,
@@ -892,15 +1054,72 @@ export const WorshipScreen: React.FC<WorshipScreenProps> = ({
 
       {/* Worship To-Do Checklist */}
       <div className="flex flex-col space-y-2.5 pt-1">
-        <div className="flex flex-col space-y-1.5">
+        <div className="flex flex-col space-y-2">
           <div className="flex items-center justify-between flex-wrap gap-2">
-            <div className="flex items-center gap-2">
-              <h3 className="font-bold text-[#141b2b] text-base">Amalan Ibadah Halaqah</h3>
-              <span className="px-2.5 py-0.5 rounded-full bg-[#c1ecd4] text-[#002114] text-xs font-semibold">
+            <div className="flex items-center gap-2 flex-wrap">
+              <h3 className="font-bold text-[#141b2b] text-base">
+                {isHaidActive ? 'Mutabaah Haid' : 'Amalan Ibadah Halaqah'}
+              </h3>
+              <span
+                className={`px-2.5 py-0.5 rounded-full text-xs font-semibold ${
+                  isHaidActive
+                    ? 'bg-rose-100 text-rose-900 border border-rose-200'
+                    : 'bg-[#c1ecd4] text-[#002114]'
+                }`}
+              >
                 {doneCount}/{visibleTasks.length} Selesai
               </span>
             </div>
-            <div className="flex items-center gap-2">
+
+            <div className="flex items-center gap-2 flex-wrap">
+              {/* Tombol Haid / Kembali / Selesai Haid (Khusus Halaman Karyawan Perempuan dengan Pengampu Ustadzah) */}
+              {isFemaleByUstadzah && !isUstadz && (
+                <>
+                  {!isHaidActive ? (
+                    <button
+                      type="button"
+                      onClick={() => onUpdateHaidStatus?.('start_haid')}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-800 border border-rose-200 text-xs font-extrabold transition-all shadow-2xs cursor-pointer active:scale-95"
+                      title="Aktifkan Mode Mutabaah Haid (Khusus Karyawan Perempuan)"
+                    >
+                      <span className="material-symbols-outlined text-[15px] text-rose-600">spa</span>
+                      <span>Haid</span>
+                    </button>
+                  ) : (
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      {!hasCheckedHaidTaskToday && (
+                        <button
+                          type="button"
+                          onClick={() => onUpdateHaidStatus?.('cancel_haid')}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white hover:bg-slate-100 text-[#141b2b] border border-slate-300 text-xs font-extrabold transition-all shadow-2xs cursor-pointer active:scale-95"
+                          title="Belum ada amalan haid yang di-checklist — kembali ke halaman semula tanpa penguncian amalan sebelumnya"
+                        >
+                          <span className="material-symbols-outlined text-[15px]">arrow_back</span>
+                          <span>Kembali ke Halaman Semula</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const { isAfterDzuhur, dzuhurTimeStr, periodInfo } =
+                            isCurrentTimeAfterDzuhur(new Date(), currentRegion);
+                          onUpdateHaidStatus?.('end_haid', {
+                            isAfterDzuhur,
+                            dzuhurTimeStr,
+                            periodLabel: periodInfo.periodLabel
+                          });
+                        }}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#00452c] hover:bg-[#012d1d] text-white border border-[#00452c] text-xs font-extrabold transition-all shadow-2xs cursor-pointer active:scale-95"
+                        title={`Klik jika masa haid telah selesai (patokan saat ini: ${currentPeriodInfo.periodLabel} — amalan sebelum ${currentPeriodInfo.periodLabel} otomatis tidak dapat diisi)`}
+                      >
+                        <span className="material-symbols-outlined text-[15px]">check_circle</span>
+                        <span>Selesai Haid</span>
+                      </button>
+                    </div>
+                  )}
+                </>
+              )}
+
               {isUstadz ? (
                 <button
                   type="button"
@@ -919,6 +1138,57 @@ export const WorshipScreen: React.FC<WorshipScreenProps> = ({
               </button>
             </div>
           </div>
+
+          {/* Banner Informasi Mode Mutabaah Haid (Khusus Karyawan Perempuan) */}
+          {isHaidActive && (
+            <div className="p-3 rounded-2xl bg-rose-50/90 border border-rose-200 text-xs text-rose-950 space-y-1.5">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <div className="flex items-center gap-1.5 font-extrabold text-rose-900">
+                  <span className="material-symbols-outlined text-[16px] text-rose-600">spa</span>
+                  <span>Mode Mutabaah Haid Aktif (Khusus Karyawan Perempuan • {resolvedSupervisorName})</span>
+                </div>
+                <span className="px-2 py-0.5 rounded-full bg-rose-100 text-rose-800 text-[10px] font-bold border border-rose-200">
+                  Patokan: {currentPeriodInfo.periodLabel} • 8 Amalan (100 XP)
+                </span>
+              </div>
+              {hasCheckedHaidTaskToday ? (
+                <p className="text-[11px] text-rose-800 leading-relaxed flex items-start gap-1">
+                  <span className="material-symbols-outlined text-[14px] shrink-0 mt-0.5">lock</span>
+                  <span>
+                    Anda sudah mencentang amalan di halaman Mutabaah Haid hari ini, sehingga tidak dapat kembali bebas ke halaman semula. Jika haid telah berakhir, klik <strong>Selesai Haid</strong> <em>(patokan saat ini: <strong>{currentPeriodInfo.periodLabel}</strong> — amalan sebelum {currentPeriodInfo.periodLabel} otomatis tidak dapat diisi)</em>.
+                  </span>
+                </p>
+              ) : (
+                <p className="text-[11px] text-rose-800 leading-relaxed">
+                  Anda belum mencentang amalan haid apa pun — klik <strong>Kembali ke Halaman Semula</strong> jika ingin kembali normal tanpa penguncian amalan sebelumnya, atau klik <strong>Selesai Haid</strong> jika masa haid sudah berakhir <em>(patokan saat ini: <strong>{currentPeriodInfo.periodLabel}</strong>)</em>.
+                </p>
+              )}
+            </div>
+          )}
+
+          {/* Banner Informasi Selesai Haid Sesuai Patokan Waktu Sholat */}
+          {hasPostDzuhurHaidLockToday && (
+            <div className="p-2.5 rounded-xl bg-amber-50 border border-amber-200 text-[11px] text-amber-900 flex items-center justify-between gap-2 flex-wrap">
+              <div className="flex items-start gap-2 flex-1 min-w-[220px]">
+                <span className="material-symbols-outlined text-[16px] text-amber-700 shrink-0 mt-0.5">
+                  schedule
+                </span>
+                <span>
+                  <strong>Selesai Haid pada {postHaidBenchmarkPeriod.periodLabel}:</strong> Amalan sebelum {postHaidBenchmarkPeriod.periodLabel} otomatis dikunci dan tidak dapat diisi pada hari ini. Silakan kerjakan amalan mulai {postHaidBenchmarkPeriod.periodLabel} hingga malam.
+                </span>
+              </div>
+              {!hasCheckedHaidTaskToday && (
+                <button
+                  type="button"
+                  onClick={() => onUpdateHaidStatus?.('cancel_haid')}
+                  className="px-2.5 py-1 rounded-lg bg-white hover:bg-amber-100 text-amber-900 border border-amber-300 text-[10px] font-extrabold transition-all cursor-pointer shrink-0"
+                >
+                  Buka Kunci (Belum Isi Amalan Haid)
+                </button>
+              )}
+            </div>
+          )}
+
           {/* Role Guidance Notice */}
           {isUstadz ? (
             <div className="flex items-center justify-between p-2.5 rounded-xl bg-[#e9fbf2] border border-[#92f7c3]/50 text-xs text-[#00452c]">
@@ -934,7 +1204,8 @@ export const WorshipScreen: React.FC<WorshipScreenProps> = ({
                 Kurikulum mutaba&apos;ah ditetapkan oleh Departemen Human Experience dan <strong>{resolvedSupervisorName}</strong> ({activeUser.halaqah})
               </span>
             </div>
-          )}        </div>
+          )}
+        </div>
 
         {/* Task List */}
         <div className="space-y-2.5">
@@ -1059,6 +1330,13 @@ export const WorshipScreen: React.FC<WorshipScreenProps> = ({
                           {task.targetHalaqah}
                         </span>
                       )}
+                      {task.completed &&
+                        task.note?.includes('Tersinkronisasi otomatis dari checklist') && (
+                          <span className="px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-800 border border-indigo-200 text-[9px] font-extrabold inline-flex items-center gap-0.5">
+                            <span className="material-symbols-outlined text-[11px]">sync</span>
+                            <span>Tersinkronisasi Otomatis</span>
+                          </span>
+                        )}
                     </div>
                     <div className="flex items-center gap-1.5 mt-0.5 flex-wrap">
                       {task.isVerified ? (
@@ -1247,39 +1525,295 @@ export const WorshipScreen: React.FC<WorshipScreenProps> = ({
               </div>
             </div>
 
-            <div className="space-y-2 text-xs">
-              <span className="font-bold text-[#141b2b] block">Komponen Perolehan XP:</span>
-              <div className="p-3 rounded-xl bg-[#f9f9ff] border border-[#1b4332]/5 space-y-2">
-                <div className="flex justify-between items-center py-1 border-b border-[#f1f3ff]">
-                  <span className="flex items-center gap-1.5 text-[#414844]">
-                    <span className="material-symbols-outlined text-[15px] text-[#00452c]">mosque</span>
-                    Shalat Fardhu Berjamaah Masjid
-                  </span>
-                  <span className="font-bold text-[#00452c]">+70 XP / shalat</span>
+            {(() => {
+              const nowDate = new Date();
+              const todayStr = `${nowDate.getFullYear()}-${String(nowDate.getMonth() + 1).padStart(
+                2,
+                '0'
+              )}-${String(nowDate.getDate()).padStart(2, '0')}`;
+
+              const customTasks = visibleTasks.filter((t) => t.isAssigned || t.isCustomHalaqahTask);
+              const baseTasks = visibleTasks.filter((t) => !t.isAssigned && !t.isCustomHalaqahTask);
+
+              const fardhuTasks = baseTasks.filter((t) => isFiveDailyFardhuPrayer(t));
+              const sunnahPrayerTasks = baseTasks.filter(
+                (t) =>
+                  !isFiveDailyFardhuPrayer(t) &&
+                  (t.id === 'paten-dhuha' ||
+                    t.id === 'paten-qiyamullail' ||
+                    (t.category || '').toLowerCase().includes('shalat sunnah'))
+              );
+              const dzikirTasks = baseTasks.filter(
+                (t) =>
+                  !isFiveDailyFardhuPrayer(t) &&
+                  !sunnahPrayerTasks.includes(t) &&
+                  (t.id.includes('dzikir') ||
+                    t.id.includes('istighfar') ||
+                    t.id.includes('sholawat') ||
+                    (t.category || '').toLowerCase().includes('dzikir') ||
+                    (t.title || '').toLowerCase().includes('dzikir') ||
+                    (t.title || '').toLowerCase().includes('istighfar') ||
+                    (t.title || '').toLowerCase().includes('sholawat'))
+              );
+              const otherDailyTasks = baseTasks.filter(
+                (t) =>
+                  !fardhuTasks.includes(t) &&
+                  !sunnahPrayerTasks.includes(t) &&
+                  !dzikirTasks.includes(t)
+              );
+
+              const sumCompletedXp = (list: DailyTask[]) =>
+                list.filter((t) => t.completed).reduce((sum, t) => sum + (t.xp || 0), 0);
+
+              const fardhuDone = fardhuTasks.filter((t) => t.completed);
+              const fardhuXp = sumCompletedXp(fardhuTasks);
+
+              const sunnahDone = sunnahPrayerTasks.filter((t) => t.completed);
+              const sunnahXp = sumCompletedXp(sunnahPrayerTasks);
+
+              const dzikirDone = dzikirTasks.filter((t) => t.completed);
+              const dzikirXp = sumCompletedXp(dzikirTasks);
+
+              const otherDailyDone = otherDailyTasks.filter((t) => t.completed);
+              const otherDailyXp = sumCompletedXp(otherDailyTasks);
+
+              const customDone = customTasks.filter((t) => t.completed);
+              const customXp = sumCompletedXp(customTasks);
+
+              const todayAttendanceRecords = employeeAttendanceRecords.filter(
+                (r) => r.session.date === todayStr
+              );
+              const todayAttendanceXp = todayAttendanceRecords.reduce(
+                (sum, r) => sum + (r.xpVal || 0),
+                0
+              );
+              const totalAllAttendanceXp = employeeAttendanceRecords.reduce(
+                (sum, r) => sum + (r.xpVal || 0),
+                0
+              );
+
+              const totalAmalanTodayXp = sumCompletedXp(visibleTasks);
+              const totalEarnedTodayXp = totalAmalanTodayXp + todayAttendanceXp;
+
+              const categoryRows = isHaidActive
+                ? [
+                    {
+                      key: 'haid-dzikir',
+                      icon: 'wb_twilight',
+                      iconColor: 'text-[#9d174d]',
+                      title: 'Dzikir & Wirid Haid (Hari Ini)',
+                      doneCount: dzikirDone.length,
+                      totalCount: dzikirTasks.length,
+                      earnedXp: dzikirXp,
+                      completedItems: dzikirDone.map(
+                        (t) => `${t.title} (+${formatXpValue(t.xp)} XP)`
+                      ),
+                      emptyText: 'Belum ada dzikir/wirid haid yang dicentang hari ini'
+                    },
+                    {
+                      key: 'haid-other',
+                      icon: 'spa',
+                      iconColor: 'text-[#be185d]',
+                      title: 'Sedekah, Murajaah, Buku & Olahraga (Hari Ini)',
+                      doneCount: otherDailyDone.length,
+                      totalCount: otherDailyTasks.length,
+                      earnedXp: otherDailyXp,
+                      completedItems: otherDailyDone.map(
+                        (t) => `${t.title} (+${formatXpValue(t.xp)} XP)`
+                      ),
+                      emptyText: 'Belum ada amalan kebaikan haid yang dicentang hari ini'
+                    }
+                  ]
+                : [
+                    {
+                      key: 'fardhu',
+                      icon: 'mosque',
+                      iconColor: 'text-[#00452c]',
+                      title: 'Shalat Fardhu (Hari Ini)',
+                      doneCount: fardhuDone.length,
+                      totalCount: fardhuTasks.length,
+                      earnedXp: fardhuXp,
+                      completedItems: fardhuDone.map(
+                        (t) => `${t.title.replace(/^Shalat\s+/i, '')} (+${formatXpValue(t.xp)} XP)`
+                      ),
+                      emptyText: 'Belum ada shalat fardhu yang diisi hari ini'
+                    },
+                    {
+                      key: 'sunnah',
+                      icon: 'nights_stay',
+                      iconColor: 'text-[#012d1d]',
+                      title: 'Shalat Sunnah (Hari Ini)',
+                      doneCount: sunnahDone.length,
+                      totalCount: sunnahPrayerTasks.length,
+                      earnedXp: sunnahXp,
+                      completedItems: sunnahDone.map(
+                        (t) => `${t.title} (+${formatXpValue(t.xp)} XP)`
+                      ),
+                      emptyText: 'Belum ada shalat sunnah (Dhuha/Qiyamullail) hari ini'
+                    },
+                    {
+                      key: 'dzikir',
+                      icon: 'wb_twilight',
+                      iconColor: 'text-[#00452c]',
+                      title: 'Dzikir Pagi & Petang (Hari Ini)',
+                      doneCount: dzikirDone.length,
+                      totalCount: dzikirTasks.length,
+                      earnedXp: dzikirXp,
+                      completedItems: dzikirDone.map(
+                        (t) => `${t.title} (+${formatXpValue(t.xp)} XP)`
+                      ),
+                      emptyText: 'Belum ada dzikir pagi/petang yang diisi hari ini'
+                    },
+                    {
+                      key: 'other-daily',
+                      icon: 'fitness_center',
+                      iconColor: 'text-[#012d1d]',
+                      title: 'Puasa Sunnah & Olahraga (Hari Ini)',
+                      doneCount: otherDailyDone.length,
+                      totalCount: otherDailyTasks.length,
+                      earnedXp: otherDailyXp,
+                      completedItems: otherDailyDone.map(
+                        (t) => `${t.title} (+${formatXpValue(t.xp)} XP)`
+                      ),
+                      emptyText: 'Belum ada puasa sunnah / olahraga yang diisi hari ini'
+                    }
+                  ];
+
+              if (customTasks.length > 0) {
+                categoryRows.push({
+                  key: 'custom-halaqah',
+                  icon: 'assignment_turned_in',
+                  iconColor: 'text-[#00452c]',
+                  title: 'Amalan Tambahan Halaqah (Hari Ini)',
+                  doneCount: customDone.length,
+                  totalCount: customTasks.length,
+                  earnedXp: customXp,
+                  completedItems: customDone.map((t) => `${t.title} (+${formatXpValue(t.xp)} XP)`),
+                  emptyText: 'Belum ada tugas tambahan halaqah yang diselesaikan hari ini'
+                });
+              }
+
+              return (
+                <div className="space-y-2 text-xs">
+                  <div className="flex items-center justify-between">
+                    <span className="font-bold text-[#141b2b] block">
+                      Riwayat Perolehan XP Hari Ini:
+                    </span>
+                    <span className="text-[10px] font-bold text-[#00452c] bg-[#00452c]/10 px-2.5 py-0.5 rounded-full">
+                      Hari Ini: +{formatXpValue(totalEarnedTodayXp)} XP
+                    </span>
+                  </div>
+                  <div className="p-3.5 rounded-xl bg-[#f9f9ff] border border-[#1b4332]/10 space-y-2.5">
+                    {categoryRows.map((row) => {
+                      const isAllCompleted = row.totalCount > 0 && row.doneCount === row.totalCount;
+                      return (
+                        <div key={row.key} className="pb-2 border-b border-[#e5e9f5]">
+                          <div className="flex justify-between items-center gap-2">
+                            <span className="flex items-center gap-1.5 font-bold text-[#141b2b]">
+                              <span
+                                className={`material-symbols-outlined text-[16px] ${row.iconColor}`}
+                              >
+                                {row.icon}
+                              </span>
+                              <span>{row.title}</span>
+                              <span
+                                className={`text-[10px] px-1.5 py-0.5 rounded-full font-bold ${
+                                  isAllCompleted
+                                    ? 'bg-[#c1ecd4] text-[#00452c]'
+                                    : row.doneCount > 0
+                                    ? 'bg-[#e9edff] text-[#141b2b]'
+                                    : 'bg-slate-100 text-slate-500'
+                                }`}
+                              >
+                                {row.doneCount}/{row.totalCount}
+                              </span>
+                            </span>
+                            <span
+                              className={`font-extrabold tabular-nums shrink-0 ${
+                                row.earnedXp > 0 ? 'text-[#00452c]' : 'text-slate-400'
+                              }`}
+                            >
+                              +{formatXpValue(row.earnedXp)} XP
+                            </span>
+                          </div>
+                          <div className="mt-1 pl-5 text-[11px]">
+                            {row.completedItems.length > 0 ? (
+                              <span className="text-[#00452c] font-medium">
+                                {isAllCompleted ? '✓ Lengkap hari ini: ' : '✓ Terisi: '}
+                                {row.completedItems.join(' • ')}
+                              </span>
+                            ) : (
+                              <span className="text-[#717973] italic">{row.emptyText}</span>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+
+                    {/* Kehadiran Sesi Halaqah Hari Ini */}
+                    <div className="pb-2 border-b border-[#e5e9f5]">
+                      <div className="flex justify-between items-center gap-2">
+                        <span className="flex items-center gap-1.5 font-bold text-[#141b2b]">
+                          <span className="material-symbols-outlined text-[16px] text-[#785a1a]">
+                            groups
+                          </span>
+                          <span>Kehadiran Sesi Halaqah (Hari Ini)</span>
+                        </span>
+                        <span
+                          className={`font-extrabold tabular-nums shrink-0 ${
+                            todayAttendanceXp > 0 ? 'text-[#785a1a]' : 'text-slate-400'
+                          }`}
+                        >
+                          +{formatXpValue(todayAttendanceXp)} XP
+                        </span>
+                      </div>
+                      <div className="mt-1 pl-5 text-[11px] flex flex-col gap-0.5">
+                        {todayAttendanceRecords.length > 0 ? (
+                          <span className="text-[#785a1a] font-medium">
+                            ✓ Sesi hari ini:{' '}
+                            {todayAttendanceRecords
+                              .map((r) => {
+                                const label =
+                                  r.status === 'hadir'
+                                    ? r.arrivalCategory === 'pertengahan'
+                                      ? 'Hadir Pertengahan'
+                                      : r.arrivalCategory === 'akhir_waktu'
+                                      ? 'Hadir Akhir Waktu'
+                                      : 'Hadir Tepat Waktu'
+                                    : r.status === 'izin'
+                                    ? 'Izin'
+                                    : r.status === 'sakit'
+                                    ? 'Sakit'
+                                    : 'Alpa';
+                                return `${label} (+${r.xpVal} XP)`;
+                              })
+                              .join(' • ')}
+                          </span>
+                        ) : (
+                          <span className="text-[#717973] italic">
+                            Belum ada presensi sesi halaqah pada hari ini (Total seluruh sesi: +
+                            {formatXpValue(totalAllAttendanceXp)} XP)
+                          </span>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Total Akumulasi Perolehan Hari Ini */}
+                    <div className="pt-0.5 flex items-center justify-between">
+                      <span className="font-extrabold text-[#012d1d] flex items-center gap-1.5">
+                        <span className="material-symbols-outlined text-[16px] text-[#00452c]">
+                          stars
+                        </span>
+                        Total Akumulasi Perolehan Hari Ini
+                      </span>
+                      <span className="text-sm font-black text-[#00452c] tabular-nums">
+                        +{formatXpValue(totalEarnedTodayXp)} XP
+                      </span>
+                    </div>
+                  </div>
                 </div>
-                <div className="flex justify-between items-center py-1 border-b border-[#f1f3ff]">
-                  <span className="flex items-center gap-1.5 text-[#414844]">
-                    <span className="material-symbols-outlined text-[15px] text-[#012d1d]">menu_book</span>
-                    Rawatib & Dzikir Pagi Petang
-                  </span>
-                  <span className="font-bold text-[#012d1d]">+25 - 40 XP</span>
-                </div>
-                <div className="flex justify-between items-center py-1 border-b border-[#f1f3ff]">
-                  <span className="flex items-center gap-1.5 text-[#414844]">
-                    <span className="material-symbols-outlined text-[15px] text-[#ba1a1a]">mic</span>
-                    Setoran Tilawah & Diagnostik AI
-                  </span>
-                  <span className="font-bold text-[#ba1a1a]">+80 - 100 XP</span>
-                </div>
-                <div className="flex justify-between items-center py-1">
-                  <span className="flex items-center gap-1.5 text-[#414844]">
-                    <span className="material-symbols-outlined text-[15px] text-[#785a1a]">groups</span>
-                    Kehadiran Sesi Halaqah Ustadz/ah
-                  </span>
-                  <span className="font-bold text-[#785a1a]">+50 XP / sesi</span>
-                </div>
-              </div>
-            </div>
+              );
+            })()}
 
             <button
               type="button"
@@ -1346,14 +1880,20 @@ export const WorshipScreen: React.FC<WorshipScreenProps> = ({
                   Belum ada sesi pertemuan halaqah yang tercatat.
                 </div>
               ) : (
-                employeeAttendanceRecords.map(({ session, status, notes }, idx) => {
+                employeeAttendanceRecords.map(({ session, status, arrivalCategory, xpVal, notes }, idx) => {
                   let badgeColor = 'bg-[#f1f3ff] text-[#414844]';
                   let badgeLabel = 'Belum Direkap';
                   let badgeIcon = 'pending';
 
                   if (status === 'hadir') {
                     badgeColor = 'bg-[#c1ecd4] text-[#002114] border border-[#00452c]/20';
-                    badgeLabel = 'Hadir';
+                    const arrLabel =
+                      arrivalCategory === 'pertengahan'
+                        ? 'Pertengahan'
+                        : arrivalCategory === 'akhir_waktu'
+                        ? 'Akhir Waktu'
+                        : 'Tepat Waktu';
+                    badgeLabel = `Hadir • ${arrLabel}`;
                     badgeIcon = 'check_circle';
                   } else if (status === 'izin') {
                     badgeColor = 'bg-[#e9edff] text-[#012d1d] border border-[#012d1d]/20';
@@ -1393,11 +1933,20 @@ export const WorshipScreen: React.FC<WorshipScreenProps> = ({
                         )}
                       </div>
 
-                      <div className="shrink-0 pt-0.5">
+                      <div className="shrink-0 pt-0.5 flex flex-col items-end gap-1">
                         <span className={`px-2.5 py-1 rounded-full text-[11px] font-bold inline-flex items-center gap-1 ${badgeColor}`}>
                           <span className="material-symbols-outlined text-[14px]">{badgeIcon}</span>
                           <span>{badgeLabel}</span>
                         </span>
+                        {status !== 'belum-direkap' && (
+                          <span
+                            className={`text-[10px] font-extrabold px-2 py-0.5 rounded-full ${
+                              xpVal > 0 ? 'bg-emerald-50 text-[#00452c]' : 'bg-rose-50 text-rose-700'
+                            }`}
+                          >
+                            {xpVal > 0 ? `+${xpVal} XP` : '0 XP'}
+                          </span>
+                        )}
                       </div>
                     </div>
                   );
@@ -1633,21 +2182,15 @@ export const WorshipScreen: React.FC<WorshipScreenProps> = ({
                 </div>
               </div>
 
-              {/* Target Halaqah */}
+              {/* Target Halaqah (Khusus Halaqah Ampuan Ustadz/ah) */}
               <div>
                 <label className="block font-bold text-[#141b2b] mb-1">
                   Target Halaqah Karyawan
                 </label>
-                <select
-                  value={newAmalanHalaqah}
-                  onChange={(e) => setNewAmalanHalaqah(e.target.value)}
-                  className="w-full px-3.5 py-2.5 rounded-xl bg-[#f9f9ff] border border-[#1b4332]/15 text-xs text-[#141b2b] focus:outline-none focus:ring-2 focus:ring-[#00452c]/30 font-semibold"
-                >
-                  <option value={activeUser.halaqah}>{activeUser.halaqah} (Halaqah Ampuan Anda)</option>
-                  <option value="Halaqah Al-Fajr">Halaqah Al-Fajr</option>
-                  <option value="Hafiz Circle">Hafiz Circle</option>
-                  <option value="Semua Halaqah">Semua Halaqah (Umum)</option>
-                </select>
+                <div className="w-full px-3.5 py-2.5 rounded-xl bg-[#e9fbf2] border border-[#00452c]/20 text-xs text-[#00452c] font-bold flex items-center justify-between">
+                  <span>{activeUser.halaqah} (Khusus Anggota Halaqah Ampuan Anda)</span>
+                  <span className="material-symbols-outlined text-[16px]">verified</span>
+                </div>
               </div>
 
               {/* Reward XP */}

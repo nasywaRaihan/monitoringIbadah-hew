@@ -36,6 +36,7 @@ export interface DailyTask {
   penaltyApplied?: number;
   completedAtDate?: string;
   timeWindowInfo?: string;
+  isHaidTask?: boolean;
 }
 
 export interface StudentTaskSubmission {
@@ -156,6 +157,11 @@ export interface ActiveUser {
   assignedHalaqahBy?: string; // 'Dept HX'
   hxAssignmentId?: string;
   hxStatus?: 'Resmi Dept HX' | 'Terdaftar';
+  isHaidMode?: boolean;
+  haidStartedAt?: string;
+  haidLockedForDate?: string;
+  haidEndedAt?: string;
+  haidEndedAfterDzuhurDate?: string;
 }
 
 export type AttendanceStatus = 'hadir' | 'izin' | 'sakit' | 'alpa';

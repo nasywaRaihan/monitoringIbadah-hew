@@ -14,27 +14,31 @@ const ARRIVAL_CATEGORY_OPTIONS: Array<{
   val: ArrivalTimeCategory;
   label: string;
   shortLabel: string;
+  xp: number;
   activeCls: string;
   badgeCls: string;
 }> = [
   {
     val: 'tepat_waktu',
-    label: 'Datang Tepat Waktu',
+    label: 'Datang Tepat Waktu (15 XP)',
     shortLabel: 'Tepat Waktu',
+    xp: 15,
     activeCls: 'bg-[#00452c] text-white border-[#00452c] shadow-2xs',
     badgeCls: 'bg-emerald-100 text-emerald-900 border-emerald-200'
   },
   {
     val: 'pertengahan',
-    label: 'Pertengahan',
+    label: 'Pertengahan (13 XP)',
     shortLabel: 'Pertengahan',
+    xp: 13,
     activeCls: 'bg-amber-600 text-white border-amber-600 shadow-2xs',
     badgeCls: 'bg-amber-100 text-amber-900 border-amber-200'
   },
   {
     val: 'akhir_waktu',
-    label: 'Akhir Waktu',
+    label: 'Akhir Waktu (11 XP)',
     shortLabel: 'Akhir Waktu',
+    xp: 11,
     activeCls: 'bg-orange-600 text-white border-orange-600 shadow-2xs',
     badgeCls: 'bg-orange-100 text-orange-900 border-orange-200'
   }
@@ -44,6 +48,21 @@ export const formatArrivalCategoryLabel = (cat?: ArrivalTimeCategory): string =>
   if (cat === 'pertengahan') return 'Pertengahan';
   if (cat === 'akhir_waktu') return 'Akhir Waktu';
   return 'Datang Tepat Waktu';
+};
+
+export const calculateAttendanceXp = (
+  status?: AttendanceStatus | string,
+  arrivalCategory?: ArrivalTimeCategory | string
+): number => {
+  if (status === 'hadir') {
+    if (arrivalCategory === 'pertengahan') return 13;
+    if (arrivalCategory === 'akhir_waktu') return 11;
+    return 15;
+  }
+  if (status === 'izin' || status === 'sakit') {
+    return 5;
+  }
+  return 0;
 };
 
 interface HalaqahAttendanceManagerProps {
@@ -303,7 +322,7 @@ export const HalaqahAttendanceManager: React.FC<HalaqahAttendanceManagerProps> =
           : {}),
         notes: rec.notes.trim() || '',
         markedAt: `${new Date().toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' })} WIB`,
-        xpAwarded: rec.status === 'hadir' ? 15 : 0
+        xpAwarded: calculateAttendanceXp(rec.status, rec.arrivalCategory)
       };
     });
 
@@ -620,7 +639,7 @@ export const HalaqahAttendanceManager: React.FC<HalaqahAttendanceManagerProps> =
                     </h3>
                   </div>
                   <p className="text-xs text-[#717973] mt-0.5">
-                    Tandai kehadiran setiap anggota. Anggota hadir otomatis mendapatkan reward <strong>+15 XP</strong>.
+                    Aturan Poin Presensi: <strong>Hadir Tepat Waktu (+15 XP)</strong>, <strong>Hadir Pertengahan (+13 XP)</strong>, <strong>Hadir Akhir Waktu (+11 XP)</strong>, <strong>Izin &amp; Sakit (+5 XP)</strong>, <strong>Alpa (0 XP)</strong>.
                   </p>
                 </div>
 
@@ -654,6 +673,7 @@ export const HalaqahAttendanceManager: React.FC<HalaqahAttendanceManagerProps> =
                       arrivalCategory: 'tepat_waktu',
                       notes: ''
                     };
+                    const currentMemberXp = calculateAttendanceXp(record.status, record.arrivalCategory);
                     return (
                       <div
                         key={member.id}
@@ -676,9 +696,24 @@ export const HalaqahAttendanceManager: React.FC<HalaqahAttendanceManagerProps> =
                               className="w-10 h-10 rounded-full shrink-0 ring-1 ring-gray-200"
                             />
                             <div className="min-w-0">
-                              <span className="font-bold text-xs sm:text-sm text-[#141b2b] truncate block">
-                                {member.name}
-                              </span>
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                <span className="font-bold text-xs sm:text-sm text-[#141b2b] truncate block">
+                                  {member.name}
+                                </span>
+                                <span
+                                  className={`px-2 py-0.5 rounded-full text-[10px] font-extrabold ${
+                                    currentMemberXp >= 15
+                                      ? 'bg-emerald-100 text-emerald-900'
+                                      : currentMemberXp >= 11
+                                      ? 'bg-amber-100 text-amber-900'
+                                      : currentMemberXp > 0
+                                      ? 'bg-blue-100 text-blue-900'
+                                      : 'bg-rose-100 text-rose-800'
+                                  }`}
+                                >
+                                  {currentMemberXp > 0 ? `+${currentMemberXp} XP` : '0 XP'}
+                                </span>
+                              </div>
                               <span className="text-[11px] text-[#717973] block truncate">
                                 {member.totalXp} XP • Streak: {member.streakDays} hari
                               </span>
@@ -691,9 +726,9 @@ export const HalaqahAttendanceManager: React.FC<HalaqahAttendanceManagerProps> =
                               {(
                                 [
                                   { key: 'hadir' as const, label: 'Hadir', activeCls: 'bg-[#00452c] text-white shadow-xs' },
-                                  { key: 'izin' as const, label: 'Izin', activeCls: 'bg-blue-600 text-white shadow-xs' },
-                                  { key: 'sakit' as const, label: 'Sakit', activeCls: 'bg-amber-600 text-white shadow-xs' },
-                                  { key: 'alpa' as const, label: 'Alpa', activeCls: 'bg-rose-600 text-white shadow-xs' }
+                                  { key: 'izin' as const, label: 'Izin (5 XP)', activeCls: 'bg-blue-600 text-white shadow-xs' },
+                                  { key: 'sakit' as const, label: 'Sakit (5 XP)', activeCls: 'bg-amber-600 text-white shadow-xs' },
+                                  { key: 'alpa' as const, label: 'Alpa (0 XP)', activeCls: 'bg-rose-600 text-white shadow-xs' }
                                 ] as const
                               ).map((btn) => (
                                 <button
@@ -1035,9 +1070,18 @@ export const HalaqahAttendanceManager: React.FC<HalaqahAttendanceManagerProps> =
                       >
                         {m.status}
                       </span>
-                      {m.status === 'hadir' && (
-                        <span className="text-[10px] font-bold text-[#00452c]">+15 XP</span>
-                      )}
+                      {(() => {
+                        const xpVal = calculateAttendanceXp(m.status, m.arrivalCategory);
+                        return (
+                          <span
+                            className={`text-[10px] font-bold ${
+                              xpVal > 0 ? 'text-[#00452c]' : 'text-rose-600'
+                            }`}
+                          >
+                            {xpVal > 0 ? `+${xpVal} XP` : '0 XP'}
+                          </span>
+                        );
+                      })()}
                     </div>
                   </div>
                 ))}
@@ -1072,7 +1116,7 @@ export const HalaqahAttendanceManager: React.FC<HalaqahAttendanceManagerProps> =
               <div>
                 <h3 className="text-lg font-extrabold text-[#141b2b]">Hapus Sesi Presensi?</h3>
                 <p className="text-xs text-[#717973] mt-1 leading-relaxed">
-                  Apakah Anda yakin ingin menghapus riwayat sesi <strong>&ldquo;{sessionToDelete.sessionTitle}&rdquo;</strong>? Data yang dihapus tidak dapat dipulihkan dan poin presensi (<strong>-15 XP</strong>) dari setiap anggota yang hadir akan ikut dikurangi.
+                  Apakah Anda yakin ingin menghapus riwayat sesi <strong>&ldquo;{sessionToDelete.sessionTitle}&rdquo;</strong>? Data yang dihapus tidak dapat dipulihkan dan poin presensi XP dari setiap anggota pada sesi ini akan ikut dikurangi.
                 </p>
               </div>
             </div>
@@ -1089,7 +1133,22 @@ export const HalaqahAttendanceManager: React.FC<HalaqahAttendanceManagerProps> =
               <div className="flex justify-between">
                 <span className="text-[#717973]">Poin Anggota Dikurangi:</span>
                 <span className="font-bold text-rose-600">
-                  {sessionToDelete.members?.filter((m) => m.status === 'hadir').length || 0} Anggota (-15 XP/orang)
+                  {sessionToDelete.members?.filter(
+                    (m) =>
+                      (typeof m.xpAwarded === 'number'
+                        ? m.xpAwarded
+                        : calculateAttendanceXp(m.status, m.arrivalCategory)) > 0
+                  ).length || 0}{' '}
+                  Anggota (Total -
+                  {sessionToDelete.members?.reduce(
+                    (sum, m) =>
+                      sum +
+                      (typeof m.xpAwarded === 'number'
+                        ? m.xpAwarded
+                        : calculateAttendanceXp(m.status, m.arrivalCategory)),
+                    0
+                  ) || 0}{' '}
+                  XP)
                 </span>
               </div>
             </div>

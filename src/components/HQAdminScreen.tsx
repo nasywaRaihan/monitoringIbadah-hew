@@ -14,8 +14,14 @@ import { downloadPerColumnCSV } from '../services/csvExport';
 import {
   StandardAmalanHX,
   DEFAULT_STANDARD_AMALAN_HX,
+  DEFAULT_HAID_AMALAN_HX,
+  AmalanConditionType,
+  getAmalanConditionType,
+  getHaidCounterpartForStandardAmalan,
   getStoredStandardAmalan,
   saveStoredStandardAmalan,
+  getStoredHaidAmalan,
+  saveStoredHaidAmalan,
   isFiveDailyFardhuPrayer
 } from '../services/amalanPaten';
 import {
@@ -36,11 +42,13 @@ import { pushNotification } from '../services/notificationService';
 import {
   formatDirectiveRemainingTime,
   isDirectiveCurrentlyActive,
-  isDirectiveExpired
+  isDirectiveExpired,
+  doesDirectiveBelongToHalaqah,
+  resolveDirectiveHalaqah
 } from '../services/directiveLifecycle';
 import { SecuritySettingsModal } from './SecuritySettingsModal';
 import { getUstadzPinsMap, addSecurityAuditLog } from '../services/securityService';
-import { getUstadzTitle, formatSupervisorDisplayName } from '../services/ustadzTitle';
+import { getUstadzTitle, formatSupervisorDisplayName, isMemberUnderUstadzah } from '../services/ustadzTitle';
 
 export interface HalaqahDetail {
   id: string;
@@ -943,7 +951,15 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
               ? `HADIR (${formatArrivalCat(member.arrivalCategory)})`
               : member.status.toUpperCase(),
             member.notes || '-',
-            member.status === 'hadir' ? (member.xpAwarded || 15) : 0
+            member.status === 'hadir'
+              ? member.arrivalCategory === 'pertengahan'
+                ? 13
+                : member.arrivalCategory === 'akhir_waktu'
+                ? 11
+                : 15
+              : member.status === 'izin' || member.status === 'sakit'
+              ? 5
+              : 0
           ]);
         });
       } else {
@@ -983,20 +999,35 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
       m.status.toUpperCase(),
       m.status === 'hadir' ? formatArrivalCat(m.arrivalCategory) : '-',
       m.notes || '-',
-      m.status === 'hadir' ? (m.xpAwarded || 15) : 0
+      m.status === 'hadir'
+        ? m.arrivalCategory === 'pertengahan'
+          ? 13
+          : m.arrivalCategory === 'akhir_waktu'
+          ? 11
+          : 15
+        : m.status === 'izin' || m.status === 'sakit'
+        ? 5
+        : 0
     ]);
     const filename = `Presensi_${session.halaqahName.replace(/\s+/g, '_')}_${session.date}`;
     downloadPerColumnCSV(filename, headers, rows);
     onShowToast(`File Excel presensi sesi "${session.sessionTitle}" berhasil diunduh`);
   };
 
-  // Amalan Paten Dept HX states
+  // Amalan Paten & Amalan Haid Dept HX states
   const [standardAmalanList, setStandardAmalanList] = useState<StandardAmalanHX[]>(getStoredStandardAmalan);
+  const [haidAmalanList, setHaidAmalanList] = useState<StandardAmalanHX[]>(getStoredHaidAmalan);
   const [editingPaten, setEditingPaten] = useState<StandardAmalanHX | null>(null);
   const [showAddPatenModal, setShowAddPatenModal] = useState<boolean>(false);
   const [patenSearch, setPatenSearch] = useState<string>('');
+  const [patenConditionFilter, setPatenConditionFilter] = useState<'all' | AmalanConditionType>('all');
   const [ustadzTaskSearch, setUstadzTaskSearch] = useState<string>('');
   const [ustadzTaskHalaqahFilter, setUstadzTaskHalaqahFilter] = useState<string>('all');
+
+  const exclusiveHaidAmalanList = useMemo(
+    () => haidAmalanList.filter((item) => getAmalanConditionType(item) === 'khusus-haid'),
+    [haidAmalanList]
+  );
 
   useEffect(() => {
     const syncPatenList = () => {
@@ -1005,18 +1036,31 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
         JSON.stringify(prev) === JSON.stringify(next) ? prev : next
       );
     };
+    const syncHaidList = () => {
+      const nextHaid = getStoredHaidAmalan();
+      setHaidAmalanList((prev) =>
+        JSON.stringify(prev) === JSON.stringify(nextHaid) ? prev : nextHaid
+      );
+    };
+    const syncAllAmalan = () => {
+      syncPatenList();
+      syncHaidList();
+    };
     window.addEventListener('noorworship_standard_amalan_updated', syncPatenList);
-    window.addEventListener('storage', syncPatenList);
+    window.addEventListener('noorworship_haid_amalan_updated', syncHaidList);
+    window.addEventListener('storage', syncAllAmalan);
     return () => {
       window.removeEventListener('noorworship_standard_amalan_updated', syncPatenList);
-      window.removeEventListener('storage', syncPatenList);
+      window.removeEventListener('noorworship_haid_amalan_updated', syncHaidList);
+      window.removeEventListener('storage', syncAllAmalan);
     };
   }, []);
 
-  // Form states for Paten Amalan Editor
+  // Form states for Paten & Haid Amalan Editor
   const [formPatenTitle, setFormPatenTitle] = useState('');
   const [formPatenCategory, setFormPatenCategory] = useState('Shalat Wajib');
   const [formPatenBaseXp, setFormPatenBaseXp] = useState(15);
+  const [formPatenHaidXp, setFormPatenHaidXp] = useState(15);
   const [formPatenHasJamaah, setFormPatenHasJamaah] = useState(false);
   const [formPatenJamaahBonus, setFormPatenJamaahBonus] = useState(5);
   const [formPatenTimeWindow, setFormPatenTimeWindow] = useState('');
@@ -1024,13 +1068,20 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
   const [formPatenPenalty, setFormPatenPenalty] = useState(25);
   const [formPatenActive, setFormPatenActive] = useState(true);
 
-  // Open Edit Modal for Paten Amalan
+  // Open Edit Modal for Paten or Haid Amalan
   const handleOpenEditPaten = (item: StandardAmalanHX) => {
     const isFardhu5 = isFiveDailyFardhuPrayer(item);
+    const condType = getAmalanConditionType(item);
+    const counterpart =
+      condType === 'umum-dan-haid'
+        ? getHaidCounterpartForStandardAmalan(item, haidAmalanList)
+        : undefined;
+
     setEditingPaten(item);
     setFormPatenTitle(item.title);
     setFormPatenCategory(item.category);
     setFormPatenBaseXp(item.baseXp);
+    setFormPatenHaidXp(counterpart ? counterpart.baseXp : item.baseXp);
     setFormPatenHasJamaah(isFardhu5);
     setFormPatenJamaahBonus(isFardhu5 ? (item.jamaahBonusXp ?? 5) : 0);
     setFormPatenTimeWindow(item.timeWindowDescription || '');
@@ -1042,9 +1093,39 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
   const handleSaveEditPaten = () => {
     if (!editingPaten) return;
     const titleTrim = formPatenTitle.trim() || editingPaten.title;
-    const isFardhu5 = isFiveDailyFardhuPrayer({ ...editingPaten, title: titleTrim });
+    const condType = getAmalanConditionType(editingPaten);
+    const isExclusiveHaid = condType === 'khusus-haid';
+    const isSharedUmumHaid = condType === 'umum-dan-haid';
+    const isFardhu5 = !isExclusiveHaid && isFiveDailyFardhuPrayer({ ...editingPaten, title: titleTrim });
     const safeBaseXp = Math.max(1, Number(formPatenBaseXp) || 1);
+    const safeHaidXp = Math.max(1, Number(formPatenHaidXp) || safeBaseXp);
     const safeJamaahBonus = isFardhu5 ? Math.max(0, Number(formPatenJamaahBonus) || 0) : undefined;
+
+    if (isExclusiveHaid) {
+      const updatedHaid = haidAmalanList.map((item) => {
+        if (item.id === editingPaten.id) {
+          return {
+            ...item,
+            title: titleTrim,
+            category: formPatenCategory || 'Mutabaah Haid',
+            baseXp: safeBaseXp,
+            timeWindowDescription: formPatenTimeWindow,
+            note: formPatenNote,
+            penaltyLateXp: formPatenPenalty,
+            isActive: formPatenActive
+          };
+        }
+        return item;
+      });
+      saveStoredHaidAmalan(updatedHaid);
+      setHaidAmalanList(getStoredHaidAmalan());
+      setEditingPaten(null);
+      onShowToast(
+        `Amalan Haid "${titleTrim}" (+${safeBaseXp} XP) berhasil diperbarui & disinkronkan!`
+      );
+      return;
+    }
+
     const updated = standardAmalanList.map((item) => {
       if (item.id === editingPaten.id) {
         return {
@@ -1065,11 +1146,55 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
 
     saveStoredStandardAmalan(updated);
     setStandardAmalanList(getStoredStandardAmalan());
+
+    // If this is a shared Umum & Haid item (Dzikir Pagi, Dzikir Petang, Olahraga), sync its counterpart in haidAmalanList too
+    if (isSharedUmumHaid) {
+      const counterpart = getHaidCounterpartForStandardAmalan(editingPaten, haidAmalanList);
+      if (counterpart) {
+        const updatedHaid = haidAmalanList.map((hItem) => {
+          if (hItem.id === counterpart.id) {
+            return {
+              ...hItem,
+              baseXp: safeHaidXp,
+              timeWindowDescription: formPatenTimeWindow || hItem.timeWindowDescription,
+              isActive: formPatenActive
+            };
+          }
+          return hItem;
+        });
+        saveStoredHaidAmalan(updatedHaid);
+        setHaidAmalanList(getStoredHaidAmalan());
+      }
+    }
+
     setEditingPaten(null);
-    onShowToast(`Amalan Pasti "${titleTrim}" (+${safeBaseXp} XP) berhasil diperbarui & disinkronkan ke seluruh karyawan!`);
+    onShowToast(
+      isSharedUmumHaid
+        ? `Amalan "${titleTrim}" (Umum: +${safeBaseXp} XP • Haid: +${safeHaidXp} XP) berhasil diperbarui & disinkronkan!`
+        : `Amalan Pasti "${titleTrim}" (+${safeBaseXp} XP) berhasil diperbarui & disinkronkan ke seluruh karyawan!`
+    );
   };
 
   const handleTogglePatenActive = (id: string) => {
+    const inHaidOnly = exclusiveHaidAmalanList.some((h) => h.id === id);
+    if (inHaidOnly) {
+      const updatedHaid = haidAmalanList.map((item) => {
+        if (item.id === id) {
+          return { ...item, isActive: !item.isActive };
+        }
+        return item;
+      });
+      setHaidAmalanList(updatedHaid);
+      saveStoredHaidAmalan(updatedHaid);
+      const targetHaid = updatedHaid.find((i) => i.id === id);
+      onShowToast(
+        `Amalan Haid "${targetHaid?.title}" sekarang ${
+          targetHaid?.isActive ? 'Aktif (Tampil Saat Mode Haid)' : 'Dinonaktifkan'
+        }.`
+      );
+      return;
+    }
+
     const updated = standardAmalanList.map((item) => {
       if (item.id === id) {
         return { ...item, isActive: !item.isActive };
@@ -1079,6 +1204,19 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
     setStandardAmalanList(updated);
     saveStoredStandardAmalan(updated);
     const target = updated.find((i) => i.id === id);
+
+    // If shared Umum & Haid item, keep active state synced in haidAmalanList
+    if (target && getAmalanConditionType(target) === 'umum-dan-haid') {
+      const counterpart = getHaidCounterpartForStandardAmalan(target, haidAmalanList);
+      if (counterpart) {
+        const updatedHaid = haidAmalanList.map((h) =>
+          h.id === counterpart.id ? { ...h, isActive: target.isActive } : h
+        );
+        setHaidAmalanList(updatedHaid);
+        saveStoredHaidAmalan(updatedHaid);
+      }
+    }
+
     onShowToast(
       `Amalan "${target?.title}" sekarang ${target?.isActive ? 'Aktif (Muncul setiap hari)' : 'Dinonaktifkan'}.`
     );
@@ -1087,13 +1225,39 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
   const handleResetPatenToDefault = () => {
     setStandardAmalanList(DEFAULT_STANDARD_AMALAN_HX);
     saveStoredStandardAmalan(DEFAULT_STANDARD_AMALAN_HX);
-    onShowToast('Daftar Amalan Pasti berhasil dikembalikan ke 11 standar baku awal.');
+    setHaidAmalanList(DEFAULT_HAID_AMALAN_HX);
+    saveStoredHaidAmalan(DEFAULT_HAID_AMALAN_HX);
+    onShowToast('Daftar Amalan Pasti & Mutabaah Haid berhasil dikembalikan ke standar baku awal.');
   };
 
   const handleSaveNewPaten = () => {
     const titleTrim = formPatenTitle.trim();
     if (!titleTrim) {
-      onShowToast('Nama amalan pasti tidak boleh kosong');
+      onShowToast('Nama amalan tidak boleh kosong');
+      return;
+    }
+
+    if (formPatenCategory === 'Mutabaah Haid') {
+      const newHaidItem: StandardAmalanHX = {
+        id: `haid-custom-${Date.now()}`,
+        title: titleTrim,
+        category: 'Mutabaah Haid',
+        baseXp: Math.max(1, Number(formPatenBaseXp) || 10),
+        hasJamaahOption: false,
+        timeWindowDescription: formPatenTimeWindow || 'Sepanjang Hari',
+        note: formPatenNote || 'Amalan Mutabaah Haid resmi dari Dept HX',
+        penaltyLateXp: formPatenPenalty,
+        isActive: true,
+        recurrence: 'daily',
+        order: haidAmalanList.length + 1
+      };
+      const updatedHaid = [...haidAmalanList, newHaidItem];
+      setHaidAmalanList(updatedHaid);
+      saveStoredHaidAmalan(updatedHaid);
+      setShowAddPatenModal(false);
+      setFormPatenTitle('');
+      setFormPatenNote('');
+      onShowToast(`Amalan Haid "${titleTrim}" berhasil ditambahkan!`);
       return;
     }
 
@@ -1143,7 +1307,10 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
             tajweedAcc: 0,
             role: u.role,
             supervisor: formatSupervisorDisplayName(u.supervisor),
-            phone: u.phone || ''
+            phone: u.phone || '',
+            isHaidMode: Boolean(u.isHaidMode),
+            haidLockedForDate: u.haidLockedForDate || '',
+            haidEndedAfterDzuhurDate: u.haidEndedAfterDzuhurDate || ''
           };
           const key = `${u.role}:${normalizePersonNameKey(u.name, u.role)}`;
           const existing = byNameRole.get(key);
@@ -1768,9 +1935,9 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
           }`}
         >
           <span className="material-symbols-outlined text-[18px] text-[#fed488]">checklist_rtl</span>
-          <span>Amalan Pasti</span>
+          <span>Amalan Pasti &amp; Haid</span>
           <span className="px-1.5 py-0.2 rounded-full bg-[#fed488] text-[#261900] text-[9px] font-bold">
-            11
+            {standardAmalanList.length + exclusiveHaidAmalanList.length}
           </span>
         </button>
         <button
@@ -2394,10 +2561,10 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
 
               <div>
                 <h3 className="text-base sm:text-lg font-bold text-white tracking-tight">
-                  Kelola Amalan Ibadah Pasti &amp; Amalan
+                  Kelola Amalan Ibadah Pasti &amp; Mutabaah Haid
                 </h3>
                 <p className="text-xs text-[#86af99] mt-0.5 leading-relaxed max-w-2xl">
-                  Amalan-amalan ini selalu muncul otomatis setiap hari di layar karyawan tanpa perlu di-upload ulang. Pengisian shalat 5 waktu terikat waktu adzan, tersedia opsi jamaah (+5 XP), penyesuaian nilai 75% dari poin asli (potongan 25%) jika terlambat mengisi di luar rentang waktu, dan deteksi otomatis puasa sunnah.
+                  Daftar terpadu <strong>Amalan Umum</strong>, <strong>Amalan Umum &amp; Haid (Sinkron 2 Arah)</strong>, serta <strong>Amalan Khusus Haid</strong>. Amalan yang sama di kondisi Umum maupun Haid (<em>Dzikir Pagi, Dzikir Petang, dan Olahraga</em>) disatukan — jika karyawan sudah mencentang ibadah tersebut di halaman Umum lalu beralih ke Haid (atau sebaliknya dari Haid selesai ke Umum), status checklist otomatis tetap tercentang.
                 </p>
               </div>
 
@@ -2408,6 +2575,11 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
                 </span>
                 <span>•</span>
                 <span className="flex items-center gap-1">
+                  <span className="material-symbols-outlined text-[16px]">sync</span>
+                  Sinkronisasi Checklist 2 Arah (Dzikir Pagi, Petang &amp; Olahraga)
+                </span>
+                <span>•</span>
+                <span className="flex items-center gap-1">
                   <span className="material-symbols-outlined text-[16px]">lock</span>
                   Permanen Setelah Dicentang
                 </span>
@@ -2415,120 +2587,262 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
             </div>
           </div>
 
-          {/* Search Amalan Paten */}
-          <div className="relative">
-            <span className="material-symbols-outlined absolute left-3 top-2.5 text-[18px] text-[#717973]">
-              search
-            </span>
-            <input
-              type="text"
-              value={patenSearch}
-              onChange={(e) => setPatenSearch(e.target.value)}
-              placeholder="Cari amalan pasti (contoh: Dzuhur, Dhuha, Puasa, Olahraga)..."
-              className="w-full pl-9 pr-3 py-2.5 rounded-2xl bg-white text-xs font-medium text-[#141b2b] placeholder-[#717973] border border-[#1b4332]/10 focus:border-[#012d1d] focus:outline-none shadow-xs transition-all"
-            />
-          </div>
+          {/* Search & Condition Filter Bar */}
+          <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-2.5">
+            <div className="relative flex-1">
+              <span className="material-symbols-outlined absolute left-3 top-2.5 text-[18px] text-[#717973]">
+                search
+              </span>
+              <input
+                type="text"
+                value={patenSearch}
+                onChange={(e) => setPatenSearch(e.target.value)}
+                placeholder="Cari amalan pasti atau haid (contoh: Dzuhur, Dzikir Pagi, Istighfar, Murajaah, Olahraga)..."
+                className="w-full pl-9 pr-3 py-2.5 rounded-2xl bg-white text-xs font-medium text-[#141b2b] placeholder-[#717973] border border-[#1b4332]/10 focus:border-[#012d1d] focus:outline-none shadow-xs transition-all"
+              />
+            </div>
 
-          {/* Grid of Amalan Paten */}
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-            {standardAmalanList
-              .filter((item) =>
-                patenSearch.trim()
-                  ? item.title.toLowerCase().includes(patenSearch.toLowerCase()) ||
-                    item.category.toLowerCase().includes(patenSearch.toLowerCase())
-                  : true
-              )
-              .map((item, idx) => (
-                <div
-                  key={`${item.id}-${idx}`}
-                  onClick={() => handleOpenEditPaten(item)}
-                  className={`p-4 rounded-2xl border transition-all flex flex-col justify-between gap-3 shadow-xs cursor-pointer hover:shadow-md hover:border-[#012d1d]/30 ${
-                    item.isActive
-                      ? 'bg-white border-[#1b4332]/10'
-                      : 'bg-[#f1f3ff]/60 border-dashed border-[#717973]/30 opacity-70'
+            <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar py-0.5">
+              {[
+                {
+                  id: 'all' as const,
+                  label: `Semua (${standardAmalanList.length + exclusiveHaidAmalanList.length})`
+                },
+                {
+                  id: 'umum' as const,
+                  label: `🕌 Amalan Umum (${
+                    standardAmalanList.filter((i) => getAmalanConditionType(i) === 'umum').length
+                  })`
+                },
+                {
+                  id: 'umum-dan-haid' as const,
+                  label: `🔄 Umum & Haid (${
+                    standardAmalanList.filter((i) => getAmalanConditionType(i) === 'umum-dan-haid')
+                      .length
+                  })`
+                },
+                {
+                  id: 'khusus-haid' as const,
+                  label: `🌸 Khusus Haid (${exclusiveHaidAmalanList.length})`
+                }
+              ].map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setPatenConditionFilter(tab.id)}
+                  className={`px-3 py-2 rounded-xl text-[11px] font-bold whitespace-nowrap transition-all cursor-pointer ${
+                    patenConditionFilter === tab.id
+                      ? 'bg-[#012d1d] text-white shadow-xs'
+                      : 'bg-white text-[#414844] border border-[#1b4332]/10 hover:bg-[#f1f3ff]'
                   }`}
                 >
-                  <div className="space-y-2">
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="flex items-center gap-2">
-                        <span className="w-6 h-6 rounded-full bg-[#012d1d] text-white text-[11px] font-bold flex items-center justify-center shrink-0">
-                          {idx + 1}
-                        </span>
-                        <div>
-                          <h4 className="font-bold text-sm text-[#141b2b] leading-tight">
-                            {item.title}
-                          </h4>
-                          <span className="text-[11px] text-[#717973] font-medium">
-                            {item.category}
+                  {tab.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* Unified Grid of Amalan Pasti & Amalan Haid (Same Card Format & Editable) */}
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            {[...standardAmalanList, ...exclusiveHaidAmalanList]
+              .filter((item) => {
+                const condType = getAmalanConditionType(item);
+                if (patenConditionFilter !== 'all' && condType !== patenConditionFilter) {
+                  return false;
+                }
+                if (patenSearch.trim()) {
+                  const q = patenSearch.toLowerCase();
+                  return (
+                    item.title.toLowerCase().includes(q) ||
+                    item.category.toLowerCase().includes(q) ||
+                    (condType === 'khusus-haid' && 'haid'.includes(q)) ||
+                    (condType === 'umum-dan-haid' && ('haid'.includes(q) || 'sinkron'.includes(q)))
+                  );
+                }
+                return true;
+              })
+              .map((item, idx) => {
+                const condType = getAmalanConditionType(item);
+                const isExclusiveHaid = condType === 'khusus-haid';
+                const isSharedUmumHaid = condType === 'umum-dan-haid';
+                const haidCounterpart = isSharedUmumHaid
+                  ? getHaidCounterpartForStandardAmalan(item, haidAmalanList)
+                  : undefined;
+
+                return (
+                  <div
+                    key={`${item.id}-${idx}`}
+                    onClick={() => handleOpenEditPaten(item)}
+                    className={`p-4 rounded-2xl border transition-all flex flex-col justify-between gap-3 shadow-xs cursor-pointer hover:shadow-md ${
+                      !item.isActive
+                        ? 'bg-[#f1f3ff]/60 border-dashed border-[#717973]/30 opacity-70'
+                        : isExclusiveHaid
+                        ? 'bg-white border-rose-200/90 hover:border-rose-400'
+                        : isSharedUmumHaid
+                        ? 'bg-white border-indigo-200/90 hover:border-indigo-400'
+                        : 'bg-white border-[#1b4332]/10 hover:border-[#012d1d]/30'
+                    }`}
+                  >
+                    <div className="space-y-2">
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="flex items-start gap-2 min-w-0">
+                          <span
+                            className={`w-6 h-6 rounded-full text-white text-[11px] font-bold flex items-center justify-center shrink-0 mt-0.5 ${
+                              isExclusiveHaid
+                                ? 'bg-rose-700'
+                                : isSharedUmumHaid
+                                ? 'bg-indigo-800'
+                                : 'bg-[#012d1d]'
+                            }`}
+                          >
+                            {idx + 1}
                           </span>
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <h4 className="font-bold text-sm text-[#141b2b] leading-tight">
+                                {item.title}
+                              </h4>
+                              {isExclusiveHaid ? (
+                                <span className="px-2 py-0.5 rounded-full bg-rose-100 text-rose-800 border border-rose-200 text-[10px] font-extrabold inline-flex items-center gap-1">
+                                  <span>🌸 Khusus Haid</span>
+                                </span>
+                              ) : isSharedUmumHaid ? (
+                                <span className="px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-900 border border-indigo-200 text-[10px] font-extrabold inline-flex items-center gap-1">
+                                  <span>🔄 Umum &amp; Haid (Sinkron)</span>
+                                </span>
+                              ) : (
+                                <span className="px-2 py-0.5 rounded-full bg-[#e9fbf2] text-[#00452c] border border-[#00452c]/15 text-[10px] font-bold inline-flex items-center gap-1">
+                                  <span>🕌 Amalan Umum</span>
+                                </span>
+                              )}
+                            </div>
+                            <span className="text-[11px] text-[#717973] font-medium block mt-0.5">
+                              {isSharedUmumHaid
+                                ? `${item.category} • Mutabaah Haid`
+                                : item.category}
+                            </span>
+                          </div>
+                        </div>
+
+                        <div className="flex flex-col items-end gap-1 shrink-0">
+                          {isSharedUmumHaid && haidCounterpart ? (
+                            haidCounterpart.baseXp !== item.baseXp ? (
+                              <div className="flex items-center gap-1 flex-wrap justify-end">
+                                <span className="px-2 py-0.5 rounded-full bg-[#c1ecd4] text-[#002114] text-[11px] font-bold">
+                                  Umum: +{item.baseXp} XP
+                                </span>
+                                <span className="px-2 py-0.5 rounded-full bg-rose-100 text-rose-900 border border-rose-200 text-[11px] font-extrabold">
+                                  Haid: +{haidCounterpart.baseXp} XP
+                                </span>
+                              </div>
+                            ) : (
+                              <span className="px-2 py-0.5 rounded-full bg-indigo-100 text-indigo-950 border border-indigo-200 text-xs font-extrabold">
+                                Umum &amp; Haid: +{item.baseXp} XP
+                              </span>
+                            )
+                          ) : (
+                            <div className="flex items-center gap-1.5">
+                              <span
+                                className={`px-2 py-0.5 rounded-full text-xs font-bold ${
+                                  isExclusiveHaid
+                                    ? 'bg-rose-100 text-rose-900 border border-rose-200 font-extrabold'
+                                    : 'bg-[#c1ecd4] text-[#002114]'
+                                }`}
+                              >
+                                +{item.baseXp} XP
+                              </span>
+                              {item.hasJamaahOption && (
+                                <span
+                                  className="px-2 py-0.5 rounded-full bg-[#fed488] text-[#261900] text-[10px] font-bold"
+                                  title="Bonus jika berjamaah"
+                                >
+                                  Jamaah +{item.jamaahBonusXp || 5} XP
+                                </span>
+                              )}
+                            </div>
+                          )}
                         </div>
                       </div>
 
-                      <div className="flex items-center gap-1.5 shrink-0">
-                        <span className="px-2 py-0.5 rounded-full bg-[#c1ecd4] text-[#002114] text-xs font-bold">
-                          +{item.baseXp} XP
-                        </span>
-                        {item.hasJamaahOption && (
-                          <span className="px-2 py-0.5 rounded-full bg-[#fed488] text-[#261900] text-[10px] font-bold" title="Bonus jika berjamaah">
-                            Jamaah +{item.jamaahBonusXp || 5} XP
-                          </span>
+                      {/* Window info */}
+                      <div
+                        className={`p-2.5 rounded-xl border text-[11px] text-[#414844] space-y-1 ${
+                          isExclusiveHaid
+                            ? 'bg-rose-50/40 border-rose-200/60'
+                            : isSharedUmumHaid
+                            ? 'bg-indigo-50/40 border-indigo-200/60'
+                            : 'bg-[#f9f9ff] border-[#1b4332]/5'
+                        }`}
+                      >
+                        <div className="flex items-center gap-1 font-semibold text-[#012d1d]">
+                          <span className="material-symbols-outlined text-[14px]">schedule</span>
+                          <span>Batas Waktu: {item.timeWindowDescription}</span>
+                        </div>
+                        {isSharedUmumHaid && (
+                          <p className="text-[10px] text-indigo-900 font-semibold">
+                            🔄 <strong>Sinkronisasi Checklist 2 Arah:</strong> Jika karyawan sudah mencentang amalan ini di halaman Umum lalu klik Haid (atau sebaliknya dari Haid klik Selesai Haid), amalan ini otomatis tetap ter-checklist walaupun beda kondisi.
+                          </p>
+                        )}
+                        {item.penaltyLateXp ? (
+                          <p className="text-[10px] text-amber-800">
+                            ⚠️ Terlambat mengisi di luar rentang waktu mendapatkan{' '}
+                            <strong>75% dari poin asli</strong> (
+                            {Math.round(item.baseXp * 0.75 * 100) / 100} XP dari {item.baseXp} XP).
+                          </p>
+                        ) : null}
+                        {item.note && (
+                          <p className="text-[10px] text-[#717973] italic">
+                            Catatan: {item.note}
+                          </p>
                         )}
                       </div>
                     </div>
 
-                    {/* Window info */}
-                    <div className="p-2.5 rounded-xl bg-[#f9f9ff] border border-[#1b4332]/5 text-[11px] text-[#414844] space-y-1">
-                      <div className="flex items-center gap-1 font-semibold text-[#012d1d]">
-                        <span className="material-symbols-outlined text-[14px]">schedule</span>
-                        <span>Batas Waktu: {item.timeWindowDescription}</span>
-                      </div>
-                      {item.penaltyLateXp ? (
-                        <p className="text-[10px] text-amber-800">
-                          ⚠️ Terlambat mengisi di luar rentang waktu mendapatkan <strong>75% dari poin asli</strong> ({Math.round(item.baseXp * 0.75 * 100) / 100} XP dari {item.baseXp} XP).
-                        </p>
-                      ) : null}
-                      {item.note && (
-                        <p className="text-[10px] text-[#717973] italic">
-                          Catatan: {item.note}
-                        </p>
-                      )}
+                    {/* Actions Tray — Same Format & Editable for All Conditions (Umum, Umum & Haid, Khusus Haid) */}
+                    <div className="flex items-center justify-between pt-2 border-t border-[#f1f3ff] text-xs">
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleTogglePatenActive(item.id);
+                        }}
+                        className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full font-bold text-[11px] transition-colors cursor-pointer ${
+                          item.isActive
+                            ? isExclusiveHaid
+                              ? 'bg-rose-100 text-rose-900 hover:bg-rose-200'
+                              : 'bg-[#c1ecd4] text-[#002114] hover:bg-[#a6dfbe]'
+                            : 'bg-[#dce2f7] text-[#414844] hover:bg-[#c9d3f5]'
+                        }`}
+                      >
+                        <span className="material-symbols-outlined text-[13px]">
+                          {item.isActive ? 'check_circle' : 'do_not_disturb_on'}
+                        </span>
+                        <span>
+                          {item.isActive
+                            ? isExclusiveHaid
+                              ? 'Aktif (Saat Mode Haid)'
+                              : isSharedUmumHaid
+                              ? 'Aktif (Umum & Haid)'
+                              : 'Aktif (Tampil Tiap Hari)'
+                            : 'Nonaktif'}
+                        </span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleOpenEditPaten(item);
+                        }}
+                        className="inline-flex items-center gap-1 px-3 py-1 rounded-xl bg-[#f1f3ff] hover:bg-[#e4e7ff] text-[#012d1d] font-bold transition-colors cursor-pointer"
+                      >
+                        <span className="material-symbols-outlined text-[14px]">edit</span>
+                        <span>Edit Aturan</span>
+                      </button>
                     </div>
                   </div>
-
-                  {/* Actions Tray */}
-                  <div className="flex items-center justify-between pt-2 border-t border-[#f1f3ff] text-xs">
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        handleTogglePatenActive(item.id);
-                      }}
-                      className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full font-bold text-[11px] transition-colors cursor-pointer ${
-                        item.isActive
-                          ? 'bg-[#c1ecd4] text-[#002114] hover:bg-[#a6dfbe]'
-                          : 'bg-[#dce2f7] text-[#414844] hover:bg-[#c9d3f5]'
-                      }`}
-                    >
-                      <span className="material-symbols-outlined text-[13px]">
-                        {item.isActive ? 'check_circle' : 'do_not_disturb_on'}
-                      </span>
-                      <span>{item.isActive ? 'Aktif (Tampil Tiap Hari)' : 'Nonaktif'}</span>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        handleOpenEditPaten(item);
-                      }}
-                      className="inline-flex items-center gap-1 px-3 py-1 rounded-xl bg-[#f1f3ff] hover:bg-[#e4e7ff] text-[#012d1d] font-bold transition-colors cursor-pointer"
-                    >
-                      <span className="material-symbols-outlined text-[14px]">edit</span>
-                      <span>Edit Aturan</span>
-                    </button>
-                  </div>
-                </div>
-              ))}
+                );
+              })}
           </div>
         </div>
       )}
@@ -2591,12 +2905,9 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
           {/* Task Directives List */}
           {(() => {
             const list = (ibadahDirectives || []).filter((d) => {
-              const target = (d as any).targetHalaqah || 'Semua Halaqah';
               const matchFilter =
                 ustadzTaskHalaqahFilter === 'all' ||
-                target === ustadzTaskHalaqahFilter ||
-                target === 'Semua Halaqah' ||
-                target === 'Semua';
+                doesDirectiveBelongToHalaqah(d, ustadzTaskHalaqahFilter, registeredUsers);
               const matchSearch = ustadzTaskSearch.trim()
                 ? d.title.toLowerCase().includes(ustadzTaskSearch.toLowerCase()) ||
                   d.target.toLowerCase().includes(ustadzTaskSearch.toLowerCase()) ||
@@ -2622,7 +2933,8 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
             return (
               <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                 {list.map((dir, idx) => {
-                  const targetHalaqah = (dir as any).targetHalaqah || 'Semua Halaqah';
+                  const targetHalaqah =
+                    resolveDirectiveHalaqah(dir, registeredUsers) || 'Halaqah Terkait';
                   const createdBy = formatSupervisorDisplayName((dir as any).createdBy);
                   const isRecitation = (dir as any).isRecitationTest;
                   const isExceeding = dir.xp > 30;
@@ -3183,164 +3495,224 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
         </div>
       )}
 
-      {/* Modal: Edit Aturan Amalan Paten */}
-      {editingPaten && (
-        <div className="fixed inset-0 z-[60] bg-[#141b2b]/50 backdrop-blur-sm flex items-center justify-center p-2.5 sm:p-4 overflow-y-auto">
-          <div className="bg-white rounded-2xl sm:rounded-3xl max-w-md w-full p-4 sm:p-6 shadow-2xl space-y-3.5 sm:space-y-4 border border-[#1b4332]/10 my-auto max-h-[90vh] overflow-y-auto animate-in zoom-in-95 duration-200">
-            <div className="flex items-start sm:items-center justify-between gap-2 pb-3 border-b border-[#f1f3ff]">
-              <div className="min-w-0 flex-1">
-                <span className="px-2 py-0.5 rounded-full bg-[#fed488]/40 text-[#775a19] text-[10px] font-bold uppercase tracking-wider inline-block">
-                  Dept HX Editor
-                </span>
-                <h3 className="font-bold text-sm sm:text-base text-[#141b2b] mt-0.5 truncate">
-                  Edit Aturan Amalan
-                </h3>
-              </div>
-              <button
-                type="button"
-                onClick={() => setEditingPaten(null)}
-                className="w-8 h-8 rounded-full bg-[#f1f3ff] hover:bg-[#e4e7ff] text-[#414844] flex items-center justify-center cursor-pointer shrink-0"
-              >
-                <span className="material-symbols-outlined text-[18px]">close</span>
-              </button>
-            </div>
+      {/* Modal: Edit Aturan Amalan Paten & Haid */}
+      {editingPaten && (() => {
+        const editingCondType = getAmalanConditionType(editingPaten);
+        const isEditingExclusiveHaid = editingCondType === 'khusus-haid';
+        const isEditingShared = editingCondType === 'umum-dan-haid';
 
-            <div className="space-y-3 text-xs">
-              <div>
-                <label className="font-bold text-[#414844] block mb-1">Nama Amalan:</label>
-                <input
-                  type="text"
-                  value={formPatenTitle}
-                  onChange={(e) => setFormPatenTitle(e.target.value)}
-                  className="w-full px-3 py-2 rounded-xl border border-[#1b4332]/15 bg-[#f9f9ff] focus:bg-white focus:outline-none"
-                />
-              </div>
-
-              <div className="grid grid-cols-2 gap-2.5">
-                <div>
-                  <label className="font-bold text-[#414844] block mb-1">Kategori:</label>
-                  <select
-                    value={formPatenCategory}
-                    onChange={(e) => setFormPatenCategory(e.target.value)}
-                    className="w-full px-3 py-2 rounded-xl border border-[#1b4332]/15 bg-[#f9f9ff] focus:bg-white focus:outline-none cursor-pointer"
-                  >
-                    <option value="Shalat Wajib">Shalat Wajib</option>
-                    <option value="Shalat Sunnah">Shalat Sunnah</option>
-                    <option value="Dzikir & Doa">Dzikir & Doa</option>
-                    <option value="Shaum Sunnah">Shaum Sunnah</option>
-                    <option value="Kesehatan & Rihlah">Kesehatan & Rihlah</option>
-                  </select>
+        return (
+          <div className="fixed inset-0 z-[60] bg-[#141b2b]/50 backdrop-blur-sm flex items-center justify-center p-2.5 sm:p-4 overflow-y-auto">
+            <div className="bg-white rounded-2xl sm:rounded-3xl max-w-md w-full p-4 sm:p-6 shadow-2xl space-y-3.5 sm:space-y-4 border border-[#1b4332]/10 my-auto max-h-[90vh] overflow-y-auto animate-in zoom-in-95 duration-200">
+              <div className="flex items-start sm:items-center justify-between gap-2 pb-3 border-b border-[#f1f3ff]">
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <span className="px-2 py-0.5 rounded-full bg-[#fed488]/40 text-[#775a19] text-[10px] font-bold uppercase tracking-wider inline-block">
+                      Dept HX Editor
+                    </span>
+                    {isEditingExclusiveHaid ? (
+                      <span className="px-2 py-0.5 rounded-full bg-rose-100 text-rose-800 border border-rose-200 text-[10px] font-extrabold">
+                        🌸 Khusus Haid
+                      </span>
+                    ) : isEditingShared ? (
+                      <span className="px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-900 border border-indigo-200 text-[10px] font-extrabold">
+                        🔄 Umum &amp; Haid (Sinkron)
+                      </span>
+                    ) : (
+                      <span className="px-2 py-0.5 rounded-full bg-[#e9fbf2] text-[#00452c] border border-[#00452c]/15 text-[10px] font-bold">
+                        🕌 Amalan Umum
+                      </span>
+                    )}
+                  </div>
+                  <h3 className="font-bold text-sm sm:text-base text-[#141b2b] mt-1 truncate">
+                    {isEditingExclusiveHaid
+                      ? 'Edit Aturan Amalan Haid'
+                      : isEditingShared
+                      ? 'Edit Aturan Amalan (Umum & Haid)'
+                      : 'Edit Aturan Amalan Pasti'}
+                  </h3>
                 </div>
+                <button
+                  type="button"
+                  onClick={() => setEditingPaten(null)}
+                  className="w-8 h-8 rounded-full bg-[#f1f3ff] hover:bg-[#e4e7ff] text-[#414844] flex items-center justify-center cursor-pointer shrink-0"
+                >
+                  <span className="material-symbols-outlined text-[18px]">close</span>
+                </button>
+              </div>
+
+              <div className="space-y-3 text-xs">
                 <div>
-                  <label className="font-bold text-[#414844] block mb-1">Poin Dasar (XP):</label>
+                  <label className="font-bold text-[#414844] block mb-1">Nama Amalan:</label>
                   <input
-                    type="number"
-                    value={formPatenBaseXp}
-                    onChange={(e) => setFormPatenBaseXp(parseInt(e.target.value) || 0)}
-                    min={1}
-                    max={100}
+                    type="text"
+                    value={formPatenTitle}
+                    onChange={(e) => setFormPatenTitle(e.target.value)}
                     className="w-full px-3 py-2 rounded-xl border border-[#1b4332]/15 bg-[#f9f9ff] focus:bg-white focus:outline-none"
                   />
                 </div>
-              </div>
 
-              {/* Jamaah Info / Toggle (Strictly for 5 Fardhu Prayers) */}
-              {isFiveDailyFardhuPrayer(editingPaten || { title: formPatenTitle }) ? (
-                <div className="p-3 rounded-xl bg-[#f9f9ff] border border-[#1b4332]/10 space-y-2">
-                  <div className="flex items-center justify-between">
-                    <span className="font-bold text-[#012d1d] flex items-center gap-1.5">
-                      <span className="material-symbols-outlined text-[16px] text-[#00452c]">mosque</span>
-                      Opsi Shalat Berjamaah / Munfarid (Khusus Sholat 5 Waktu)
-                    </span>
-                    <span className="px-2 py-0.5 rounded-full bg-[#c1ecd4] text-[#002114] text-[10px] font-bold">
-                      Aktif
-                    </span>
+                <div className="grid grid-cols-2 gap-2.5">
+                  <div>
+                    <label className="font-bold text-[#414844] block mb-1">Kategori:</label>
+                    <select
+                      value={formPatenCategory}
+                      onChange={(e) => setFormPatenCategory(e.target.value)}
+                      className="w-full px-3 py-2 rounded-xl border border-[#1b4332]/15 bg-[#f9f9ff] focus:bg-white focus:outline-none cursor-pointer"
+                    >
+                      <option value="Shalat Wajib">Shalat Wajib</option>
+                      <option value="Shalat Sunnah">Shalat Sunnah</option>
+                      <option value="Dzikir & Doa">Dzikir & Doa</option>
+                      <option value="Shaum Sunnah">Shaum Sunnah</option>
+                      <option value="Kesehatan & Rihlah">Kesehatan & Rihlah</option>
+                      <option value="Mutabaah Haid">Mutabaah Haid</option>
+                    </select>
                   </div>
-                  <div className="flex items-center gap-2 text-[11px] pt-1">
-                    <span className="text-[#414844]">Bonus Berjamaah:</span>
+                  <div>
+                    <label className="font-bold text-[#414844] block mb-1">
+                      {isEditingShared
+                        ? 'Poin Umum (XP):'
+                        : isEditingExclusiveHaid
+                        ? 'Poin Haid (XP):'
+                        : 'Poin Dasar (XP):'}
+                    </label>
                     <input
                       type="number"
-                      value={formPatenJamaahBonus}
-                      onChange={(e) => setFormPatenJamaahBonus(parseInt(e.target.value) || 0)}
-                      className="w-16 px-2 py-1 rounded-lg border border-[#1b4332]/20 bg-white text-center font-bold"
+                      value={formPatenBaseXp}
+                      onChange={(e) => setFormPatenBaseXp(parseInt(e.target.value) || 0)}
+                      min={1}
+                      max={100}
+                      className="w-full px-3 py-2 rounded-xl border border-[#1b4332]/15 bg-[#f9f9ff] focus:bg-white focus:outline-none"
                     />
-                    <span className="font-bold text-[#00452c]">XP (Total Berjamaah: {formPatenBaseXp + formPatenJamaahBonus} XP)</span>
                   </div>
                 </div>
-              ) : (
-                <div className="p-2.5 rounded-xl bg-[#f1f3ff] border border-[#1b4332]/10 text-[11px] text-[#414844] flex items-center gap-2">
-                  <span className="material-symbols-outlined text-[16px] text-[#00452c] shrink-0">info</span>
+
+                {isEditingShared && (
+                  <div className="p-3 rounded-xl bg-indigo-50/70 border border-indigo-200 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <label className="font-bold text-indigo-950 block">
+                        🌸 Poin Saat Mode Haid (XP):
+                      </label>
+                      <input
+                        type="number"
+                        value={formPatenHaidXp}
+                        onChange={(e) => setFormPatenHaidXp(parseInt(e.target.value) || 0)}
+                        min={1}
+                        max={100}
+                        className="w-24 px-3 py-1.5 rounded-xl border border-indigo-300 bg-white text-center font-extrabold text-rose-900 focus:outline-none"
+                      />
+                    </div>
+                    <p className="text-[11px] text-indigo-900 leading-snug">
+                      Amalan ini tampil di halaman <strong>Amalan Umum</strong> (+{formPatenBaseXp} XP) maupun halaman <strong>Mutabaah Haid</strong> (+{formPatenHaidXp} XP) dengan status checklist yang tersinkronisasi 2 arah.
+                    </p>
+                  </div>
+                )}
+
+                {/* Jamaah Info / Toggle (Strictly for 5 Fardhu Prayers) */}
+                {!isEditingExclusiveHaid &&
+                isFiveDailyFardhuPrayer(editingPaten || { title: formPatenTitle }) ? (
+                  <div className="p-3 rounded-xl bg-[#f9f9ff] border border-[#1b4332]/10 space-y-2">
+                    <div className="flex items-center justify-between">
+                      <span className="font-bold text-[#012d1d] flex items-center gap-1.5">
+                        <span className="material-symbols-outlined text-[16px] text-[#00452c]">mosque</span>
+                        Opsi Shalat Berjamaah / Munfarid (Khusus Sholat 5 Waktu)
+                      </span>
+                      <span className="px-2 py-0.5 rounded-full bg-[#c1ecd4] text-[#002114] text-[10px] font-bold">
+                        Aktif
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-2 text-[11px] pt-1">
+                      <span className="text-[#414844]">Bonus Berjamaah:</span>
+                      <input
+                        type="number"
+                        value={formPatenJamaahBonus}
+                        onChange={(e) => setFormPatenJamaahBonus(parseInt(e.target.value) || 0)}
+                        className="w-16 px-2 py-1 rounded-lg border border-[#1b4332]/20 bg-white text-center font-bold"
+                      />
+                      <span className="font-bold text-[#00452c]">XP (Total Berjamaah: {formPatenBaseXp + formPatenJamaahBonus} XP)</span>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="p-2.5 rounded-xl bg-[#f1f3ff] border border-[#1b4332]/10 text-[11px] text-[#414844] flex items-center gap-2">
+                    <span className="material-symbols-outlined text-[16px] text-[#00452c] shrink-0">info</span>
+                    <span>
+                      Amalan selain Sholat 5 Waktu (Subuh, Dzuhur, Ashar, Maghrib, Isya&apos;) <strong>tidak memiliki</strong> pilihan Berjamaah / Munfarid.
+                    </span>
+                  </div>
+                )}
+
+                <div>
+                  <label className="font-bold text-[#414844] block mb-1">Keterangan Batas Waktu:</label>
+                  <input
+                    type="text"
+                    value={formPatenTimeWindow}
+                    onChange={(e) => setFormPatenTimeWindow(e.target.value)}
+                    placeholder="Misal: Waktu Dzuhur s/d sebelum Adzan Ashar, atau Sepanjang Hari"
+                    className="w-full px-3 py-2 rounded-xl border border-[#1b4332]/15 bg-[#f9f9ff] focus:bg-white focus:outline-none"
+                  />
+                </div>
+
+                <div className="p-3 rounded-xl bg-amber-50 border border-amber-200/80 space-y-1">
+                  <div className="flex items-center justify-between">
+                    <span className="font-bold text-amber-950 text-xs">Aturan Keterlambatan Pengisian:</span>
+                    <span className="px-2 py-0.5 rounded-full bg-amber-200/80 text-amber-950 font-extrabold text-[10px]">
+                      75% dari Poin Asli
+                    </span>
+                  </div>
+                  <span className="text-[11px] text-amber-900 block leading-snug">
+                    Jika diisi terlambat di luar rentang waktu, karyawan memperoleh <strong>75% dari poin asli</strong> (contoh: poin asli <strong>{formPatenBaseXp} XP</strong> menjadi <strong>{Math.round(formPatenBaseXp * 0.75 * 100) / 100} XP</strong>).
+                  </span>
+                </div>
+
+                <div>
+                  <label className="font-bold text-[#414844] block mb-1">Catatan Pedoman:</label>
+                  <textarea
+                    value={formPatenNote}
+                    onChange={(e) => setFormPatenNote(e.target.value)}
+                    rows={2}
+                    className="w-full px-3 py-2 rounded-xl border border-[#1b4332]/15 bg-[#f9f9ff] focus:bg-white focus:outline-none"
+                  />
+                </div>
+
+                <label className="flex items-center gap-2 cursor-pointer font-bold text-[#012d1d] pt-1">
+                  <input
+                    type="checkbox"
+                    checked={formPatenActive}
+                    onChange={(e) => setFormPatenActive(e.target.checked)}
+                    className="rounded text-[#00452c] focus:ring-0 w-4 h-4 cursor-pointer"
+                  />
                   <span>
-                    Amalan selain Sholat 5 Waktu (Subuh, Dzuhur, Ashar, Maghrib, Isya&apos;) <strong>tidak memiliki</strong> pilihan Berjamaah / Munfarid.
+                    {isEditingExclusiveHaid
+                      ? 'Aktif & Selalu Ditampilkan Saat Mode Haid'
+                      : isEditingShared
+                      ? 'Aktif & Selalu Ditampilkan (Umum & Haid)'
+                      : 'Aktif & Selalu Ditampilkan Setiap Hari'}
                   </span>
-                </div>
-              )}
-
-              <div>
-                <label className="font-bold text-[#414844] block mb-1">Keterangan Batas Waktu:</label>
-                <input
-                  type="text"
-                  value={formPatenTimeWindow}
-                  onChange={(e) => setFormPatenTimeWindow(e.target.value)}
-                  placeholder="Misal: Waktu Dzuhur s/d sebelum Adzan Ashar"
-                  className="w-full px-3 py-2 rounded-xl border border-[#1b4332]/15 bg-[#f9f9ff] focus:bg-white focus:outline-none"
-                />
+                </label>
               </div>
 
-              <div className="p-3 rounded-xl bg-amber-50 border border-amber-200/80 space-y-1">
-                <div className="flex items-center justify-between">
-                  <span className="font-bold text-amber-950 text-xs">Aturan Keterlambatan Pengisian:</span>
-                  <span className="px-2 py-0.5 rounded-full bg-amber-200/80 text-amber-950 font-extrabold text-[10px]">
-                    75% dari Poin Asli
-                  </span>
-                </div>
-                <span className="text-[11px] text-amber-900 block leading-snug">
-                  Jika diisi terlambat di luar rentang waktu, karyawan memperoleh <strong>75% dari poin asli</strong> (contoh: poin asli <strong>{formPatenBaseXp} XP</strong> menjadi <strong>{Math.round(formPatenBaseXp * 0.75 * 100) / 100} XP</strong>).
-                </span>
+              <div className="flex items-center gap-2 pt-2 border-t border-[#f1f3ff]">
+                <button
+                  type="button"
+                  onClick={() => setEditingPaten(null)}
+                  className="px-4 py-2.5 rounded-xl bg-[#f1f3ff] text-xs font-bold text-[#414844] hover:bg-[#e4e7ff] transition-colors cursor-pointer"
+                >
+                  Batal
+                </button>
+                <button
+                  type="button"
+                  onClick={handleSaveEditPaten}
+                  className="flex-1 py-2.5 px-4 rounded-xl bg-[#012d1d] hover:bg-[#1b4332] text-white text-xs font-bold shadow-md transition-all cursor-pointer"
+                >
+                  Simpan Perubahan
+                </button>
               </div>
-
-              <div>
-                <label className="font-bold text-[#414844] block mb-1">Catatan Pedoman:</label>
-                <textarea
-                  value={formPatenNote}
-                  onChange={(e) => setFormPatenNote(e.target.value)}
-                  rows={2}
-                  className="w-full px-3 py-2 rounded-xl border border-[#1b4332]/15 bg-[#f9f9ff] focus:bg-white focus:outline-none"
-                />
-              </div>
-
-              <label className="flex items-center gap-2 cursor-pointer font-bold text-[#012d1d] pt-1">
-                <input
-                  type="checkbox"
-                  checked={formPatenActive}
-                  onChange={(e) => setFormPatenActive(e.target.checked)}
-                  className="rounded text-[#00452c] focus:ring-0 w-4 h-4 cursor-pointer"
-                />
-                <span>Aktif &amp; Selalu Ditampilkan Setiap Hari</span>
-              </label>
-            </div>
-
-            <div className="flex items-center gap-2 pt-2 border-t border-[#f1f3ff]">
-              <button
-                type="button"
-                onClick={() => setEditingPaten(null)}
-                className="px-4 py-2.5 rounded-xl bg-[#f1f3ff] text-xs font-bold text-[#414844] hover:bg-[#e4e7ff] transition-colors cursor-pointer"
-              >
-                Batal
-              </button>
-              <button
-                type="button"
-                onClick={handleSaveEditPaten}
-                className="flex-1 py-2.5 px-4 rounded-xl bg-[#012d1d] hover:bg-[#1b4332] text-white text-xs font-bold shadow-md transition-all cursor-pointer"
-              >
-                Simpan Perubahan
-              </button>
             </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
-      {/* Modal: Tambah Amalan Paten Baru */}
+      {/* Modal: Tambah Amalan Paten / Haid Baru */}
       {showAddPatenModal && (
         <div className="fixed inset-0 z-[60] bg-[#141b2b]/50 backdrop-blur-sm flex items-center justify-center p-2.5 sm:p-4 overflow-y-auto">
           <div className="bg-white rounded-2xl sm:rounded-3xl max-w-md w-full p-4 sm:p-6 shadow-2xl space-y-3.5 sm:space-y-4 border border-[#1b4332]/10 my-auto max-h-[90vh] overflow-y-auto animate-in zoom-in-95 duration-200">
@@ -3350,7 +3722,7 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
                   Dept HX Otoritas
                 </span>
                 <h3 className="font-bold text-sm sm:text-base text-[#141b2b] mt-0.5 truncate">
-                  Tambah Amalan Baru
+                  Tambah Amalan Pasti / Haid Baru
                 </h3>
               </div>
               <button
@@ -3387,6 +3759,7 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
                     <option value="Dzikir & Doa">Dzikir & Doa</option>
                     <option value="Shaum Sunnah">Shaum Sunnah</option>
                     <option value="Kesehatan & Rihlah">Kesehatan & Rihlah</option>
+                    <option value="Mutabaah Haid">Mutabaah Haid (Khusus Haid)</option>
                     <option value="Tazkiyatun Nafs">Tazkiyatun Nafs</option>
                     <option value="Lain-lain">Lain-lain</option>
                   </select>
@@ -4357,12 +4730,38 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
                     </span>
                   </p>
                 ) : (
-                  <p className="text-xs text-[#414844] mt-0.5">
-                    {selectedStudentDetail.halaqah || selectedStudentDetail.group} • Pembimbing:{' '}
-                    <span className="font-semibold text-[#141b2b]">
-                      {formatSupervisorDisplayName(selectedStudentDetail.supervisor)}
-                    </span>
-                  </p>
+                  <div className="space-y-1.5">
+                    <p className="text-xs text-[#414844] mt-0.5">
+                      {selectedStudentDetail.halaqah || selectedStudentDetail.group} • Pembimbing:{' '}
+                      <span className="font-semibold text-[#141b2b]">
+                        {formatSupervisorDisplayName(selectedStudentDetail.supervisor)}
+                      </span>
+                    </p>
+                    {isMemberUnderUstadzah(
+                      selectedStudentDetail,
+                      registeredUsers,
+                      selectedStudentDetail.supervisor
+                    ) && (
+                      <div className="flex items-center justify-center">
+                        <span
+                          className={`px-2.5 py-0.5 rounded-full text-[10px] font-bold inline-flex items-center gap-1 border ${
+                            selectedStudentDetail.isHaidMode
+                              ? 'bg-rose-100 text-rose-900 border-rose-200'
+                              : 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                          }`}
+                        >
+                          <span className="material-symbols-outlined text-[12px]">
+                            {selectedStudentDetail.isHaidMode ? 'spa' : 'check_circle'}
+                          </span>
+                          <span>
+                            {selectedStudentDetail.isHaidMode
+                              ? 'Mode Mutabaah Haid Aktif'
+                              : 'Karyawan Perempuan (Pengampu Ustadzah)'}
+                          </span>
+                        </span>
+                      </div>
+                    )}
+                  </div>
                 )}
               </div>
             </div>
@@ -4962,11 +5361,29 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
                                   : 'Datang Tepat Waktu'}
                               </span>
                             )}
-                            {member.status === 'hadir' && (
-                              <span className="px-2 py-0.5 rounded-full bg-[#c1ecd4] text-[#002114] text-[10px] font-bold whitespace-nowrap">
-                                +15 XP
-                              </span>
-                            )}
+                            {(() => {
+                              const xpVal =
+                                member.status === 'hadir'
+                                  ? member.arrivalCategory === 'pertengahan'
+                                    ? 13
+                                    : member.arrivalCategory === 'akhir_waktu'
+                                    ? 11
+                                    : 15
+                                  : member.status === 'izin' || member.status === 'sakit'
+                                  ? 5
+                                  : 0;
+                              return (
+                                <span
+                                  className={`px-2 py-0.5 rounded-full text-[10px] font-bold whitespace-nowrap ${
+                                    xpVal > 0
+                                      ? 'bg-[#c1ecd4] text-[#002114]'
+                                      : 'bg-rose-100 text-rose-800'
+                                  }`}
+                                >
+                                  {xpVal > 0 ? `+${xpVal} XP` : '0 XP'}
+                                </span>
+                              );
+                            })()}
                             <span
                               className={`px-2 sm:px-2.5 py-0.5 rounded-full text-[10px] font-bold whitespace-nowrap ${
                                 member.status === 'hadir'

@@ -128,7 +128,11 @@ export function inferUstadzGender(
     return undefined;
   }
 
-  if (lower.startsWith('ustadzah') || lower.startsWith('ustz.') || lower.startsWith('ustz ')) {
+  if (
+    (lower.includes('ustadzah') && !lower.includes('ustadz/ah')) ||
+    lower.startsWith('ustz.') ||
+    lower.startsWith('ustz ')
+  ) {
     return 'P';
   }
 
@@ -173,6 +177,73 @@ export function getUstadzTitle(
   if (detected === 'P') return 'Ustadzah';
   if (detected === 'L') return 'Ustadz';
   return 'Ustadz/ah';
+}
+
+/**
+ * Determines whether a member/employee is female by checking if their halaqah supervisor (pengampu)
+ * is an Ustadzah (female supervisor).
+ * Rule: "Cara mengetahui yang perempuan dengan melihat pengampunya, kalau pengampunya ustadzah sudah dapat dipastikan anggotanya perempuan semua."
+ */
+export function isMemberUnderUstadzah(
+  user?: { halaqah?: string; group?: string; supervisor?: string; role?: string; name?: string; gender?: 'L' | 'P' } | null,
+  registeredUsers?: ActiveUser[] | null,
+  resolvedSupervisorName?: string | null
+): boolean {
+  if (!user) return false;
+
+  // 1. Check resolvedSupervisorName if passed directly
+  if (resolvedSupervisorName && getUstadzTitle(resolvedSupervisorName) === 'Ustadzah') {
+    return true;
+  }
+
+  // 2. Check unified halaqahs storage for the user's halaqah supervisor
+  const currentHalaqah = ((user as any).halaqah || (user as any).group || '').trim();
+  const targetLower = currentHalaqah.toLowerCase();
+  if (targetLower && targetLower !== 'tanpa halaqah' && targetLower !== 'belum ada halaqah') {
+    try {
+      const savedHalaqahs = localStorage.getItem('noorworship_unified_halaqahs_prod_v1');
+      if (savedHalaqahs) {
+        const parsed = JSON.parse(savedHalaqahs);
+        if (Array.isArray(parsed)) {
+          const matched = parsed.find(
+            (h: any) => h?.name && String(h.name).trim().toLowerCase() === targetLower
+          );
+          if (matched?.supervisor) {
+            const title = getUstadzTitle(matched.supervisor);
+            if (title === 'Ustadzah') return true;
+            if (title === 'Ustadz') return false;
+          }
+        }
+      }
+    } catch {}
+
+    // 3. Check registeredUsers for an admin of this halaqah
+    if (Array.isArray(registeredUsers)) {
+      const adminForHalaqah = registeredUsers.find(
+        (u) =>
+          u.role === 'admin' &&
+          u.halaqah &&
+          u.halaqah.trim().toLowerCase() === targetLower
+      );
+      if (adminForHalaqah) {
+        const title = getUstadzTitle(adminForHalaqah, adminForHalaqah.gender);
+        if (title === 'Ustadzah') return true;
+        if (title === 'Ustadz') return false;
+      }
+    }
+  }
+
+  // 4. Fallback to user.supervisor field
+  if (user.supervisor && getUstadzTitle(user.supervisor) === 'Ustadzah') {
+    return true;
+  }
+
+  // 5. If the logged-in user is an Ustadzah herself
+  if (user.role === 'admin' && getUstadzTitle(user.name, user.gender) === 'Ustadzah') {
+    return true;
+  }
+
+  return false;
 }
 
 /**
