@@ -662,9 +662,52 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
   const timerRef = useRef<NodeJS.Timeout | null>(null);
   const speechRecognitionRef = useRef<any>(null);
   const isRecordingActiveRef = useRef<boolean>(false);
+  const isStartingRecordingRef = useRef<boolean>(false);
+  const isStoppingRecordingRef = useRef<boolean>(false);
+  const recordingStartTimeRef = useRef<number>(0);
+  const recordedMimeTypeRef = useRef<string>('audio/webm');
+  const mediaRecorderStopPromiseRef = useRef<Promise<void> | null>(null);
   const committedSpeechSegmentsRef = useRef<string[]>([]);
   const currentSessionTranscriptRef = useRef<string>('');
   const speechEndedPromiseResolveRef = useRef<(() => void) | null>(null);
+
+  // Clean up any active mic / recorder / recognition resources safely
+  const releaseAudioCaptureResources = () => {
+    if (animationFrameRef.current) {
+      cancelAnimationFrame(animationFrameRef.current);
+      animationFrameRef.current = null;
+    }
+    if (speechRecognitionRef.current) {
+      try {
+        speechRecognitionRef.current.onresult = null;
+        speechRecognitionRef.current.onerror = null;
+        speechRecognitionRef.current.onend = null;
+        speechRecognitionRef.current.stop();
+      } catch {}
+      speechRecognitionRef.current = null;
+    }
+    if (mediaRecorderRef.current) {
+      try {
+        if (mediaRecorderRef.current.state !== 'inactive') {
+          mediaRecorderRef.current.stop();
+        }
+      } catch {}
+      mediaRecorderRef.current = null;
+    }
+    if (mediaStreamRef.current) {
+      mediaStreamRef.current.getTracks().forEach((track) => {
+        try {
+          track.stop();
+        } catch {}
+      });
+      mediaStreamRef.current = null;
+    }
+    analyserRef.current = null;
+    if (audioContextRef.current && audioContextRef.current.state !== 'closed') {
+      audioContextRef.current.close().catch(() => {});
+    }
+    audioContextRef.current = null;
+  };
 
   // Initialize Sheikh Audio Element
   useEffect(() => {
@@ -676,22 +719,11 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
     return () => {
       audio.pause();
       isRecordingActiveRef.current = false;
-      if (animationFrameRef.current) cancelAnimationFrame(animationFrameRef.current);
       if (timerRef.current) clearInterval(timerRef.current);
-      if (mediaStreamRef.current) {
-        mediaStreamRef.current.getTracks().forEach((track) => track.stop());
-      }
-      if (audioContextRef.current && audioContextRef.current.state !== 'closed') {
-        audioContextRef.current.close().catch(() => {});
-      }
       if (userAudioRef.current) {
         userAudioRef.current.pause();
       }
-      if (speechRecognitionRef.current) {
-        try {
-          speechRecognitionRef.current.stop();
-        } catch {}
-      }
+      releaseAudioCaptureResources();
     };
   }, [currentAyah.sheikhAudioUrl]);
 
@@ -817,10 +849,20 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
   };
 
   // Start Real Microphone Recording & Acoustic Spectrum Analysis
-  // Mobile-aware: On Android/iOS, calling getUserMedia concurrently locks the hardware mic
-  // and prevents webkitSpeechRecognition from capturing speech (causing 0% scores on HP).
+  // Mobile-aware: On Android/iOS, running SpeechRecognition AND getUserMedia concurrently spawns
+  // 2 hardware mic recorders ("ada 2 record"), causing the phone OS to reject or corrupt the recording.
+  // Therefore on mobile devices we use ONLY ONE recorder (getUserMedia + MediaRecorder), and let
+  // /api/tilawah/evaluate-audio transcribe & evaluate the actual audio directly!
   const startRecording = async () => {
+    if (isStartingRecordingRef.current || isRecordingActiveRef.current || isAnalyzing) {
+      return;
+    }
+    isStartingRecordingRef.current = true;
+
     try {
+      // Ensure any prior mic stream / recorder / recognition is completely released first
+      releaseAudioCaptureResources();
+
       if (sheikhAudioRef.current && isPlayingSheikh) {
         sheikhAudioRef.current.pause();
         setIsPlayingSheikh(false);
@@ -829,25 +871,55 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
         userAudioRef.current.pause();
         setIsPlayingUserAudio(false);
       }
+      if (recordedAudioUrl) {
+        try {
+          URL.revokeObjectURL(recordedAudioUrl);
+        } catch {}
+      }
 
       setRecordSeconds(0);
+      setRecordedAudioUrl(null);
+      setRecordedAudioBlob(null);
       setSpeechTranscript('');
       speechTranscriptRef.current = '';
       committedSpeechSegmentsRef.current = [];
       currentSessionTranscriptRef.current = '';
+      audioChunksRef.current = [];
+      mediaRecorderStopPromiseRef.current = null;
       setEvaluationJson(null);
       setDrillSuccessMessage(null);
       setIsSilenceDetected(false);
       maxVolumeRef.current = 0;
       voicedFramesCountRef.current = 0;
+      recordingStartTimeRef.current = Date.now();
       isRecordingActiveRef.current = true;
 
       const SpeechRecognition =
         (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
-      const isMobileDevice = /Android|iPhone|iPad|iPod|Mobile/i.test(
-        typeof navigator !== 'undefined' ? navigator.userAgent : ''
-      );
+      const ua = typeof navigator !== 'undefined' ? navigator.userAgent : '';
+      const isMobileDevice =
+        /Android|iPhone|iPad|iPod|Mobile|Tablet/i.test(ua) ||
+        (typeof navigator !== 'undefined' && navigator.maxTouchPoints > 1 && /Mac/i.test(navigator.platform || ''));
       const hasSpeechRecognition = Boolean(SpeechRecognition);
+      const hasGetUserMedia = Boolean(
+        typeof navigator !== 'undefined' && navigator.mediaDevices && navigator.mediaDevices.getUserMedia
+      );
+
+      // Synchronously create & resume AudioContext inside user-gesture before awaiting getUserMedia
+      // (prevents iOS Safari / Android Chrome from leaving AudioContext suspended with 0-volume readings)
+      const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
+      let audioCtx: AudioContext | null = null;
+      if (AudioCtx && hasGetUserMedia) {
+        try {
+          audioCtx = new AudioCtx();
+          if (audioCtx.state === 'suspended') {
+            audioCtx.resume().catch(() => {});
+          }
+          audioContextRef.current = audioCtx;
+        } catch (ctxErr) {
+          console.warn('AudioContext init warning:', ctxErr);
+        }
+      }
 
       // Always use the primary ASR transcript without biasing towards the target ayah
       // so mispronunciations or wrong harakat are never auto-corrected to the target word.
@@ -855,7 +927,6 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
         return (resultItem[0]?.transcript || '').trim();
       };
 
-      // Deduplicate cumulative results produced by Android Chrome's webkitSpeechRecognition within a session
       const deduplicateSegments = (segments: string[], mergeAcrossSessions: boolean = false): string => {
         const deduped: string[] = [];
         for (const rawSeg of segments) {
@@ -867,13 +938,10 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
           if (deduped.length > 0) {
             const prev = deduped[deduped.length - 1];
             const normPrev = normalizeArabic(prev);
-            // If new segment is a cumulative expansion of previous segment, replace previous
             if (normSeg.startsWith(normPrev)) {
               deduped[deduped.length - 1] = seg;
               continue;
             }
-            // Inside the same session, skip truncated duplicates of the previous item;
-            // across separate sessions (after pauses), keep repeated Quranic ayahs unless identical
             if (mergeAcrossSessions ? normPrev === normSeg : (normPrev === normSeg || normPrev.endsWith(normSeg))) {
               continue;
             }
@@ -883,19 +951,10 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
         return deduped.join(' ').trim();
       };
 
-      // Set up fresh SpeechRecognition session (works reliably on both mobile HP and desktop)
-      if (hasSpeechRecognition) {
+      const startSingleSpeechRecognition = () => {
+        if (!hasSpeechRecognition) return false;
         try {
-          if (speechRecognitionRef.current) {
-            try {
-              speechRecognitionRef.current.onend = null;
-              speechRecognitionRef.current.stop();
-            } catch {}
-          }
-
           const recognition = new SpeechRecognition();
-          // On mobile (Android Chrome/Safari), continuous=false + instant auto-restart onend
-          // avoids the Android cumulative duplication bug and prevents mic timeouts
           recognition.continuous = !isMobileDevice;
           recognition.interimResults = true;
           recognition.maxAlternatives = 1;
@@ -923,10 +982,10 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
             const sessionClean = deduplicateSegments(rawSessionParts, false);
             currentSessionTranscriptRef.current = sessionClean;
 
-            const combined = deduplicateSegments([
-              ...committedSpeechSegmentsRef.current,
-              sessionClean,
-            ], true);
+            const combined = deduplicateSegments(
+              [...committedSpeechSegmentsRef.current, sessionClean],
+              true
+            );
             if (combined) {
               speechTranscriptRef.current = combined;
               setSpeechTranscript(combined);
@@ -934,7 +993,6 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
           };
 
           recognition.onerror = (event: any) => {
-            // Ignore benign 'no-speech' on pauses; onend will auto-restart while recording is active
             if (event?.error && event.error !== 'no-speech' && event.error !== 'aborted') {
               console.warn('SpeechRecognition warning:', event.error);
             }
@@ -955,7 +1013,6 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
             }
 
             if (isRecordingActiveRef.current) {
-              // Automatically restart recognition on mobile/desktop if user paused between ayahs
               setTimeout(() => {
                 if (!isRecordingActiveRef.current) return;
                 try {
@@ -971,98 +1028,186 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
 
           speechRecognitionRef.current = recognition;
           recognition.start();
+          return true;
         } catch (e) {
           console.warn('SpeechRecognition start error:', e);
+          return false;
+        }
+      };
+
+      // Step 1: Acquire hardware microphone via getUserMedia (single primary audio stream)
+      let stream: MediaStream | null = null;
+      if (hasGetUserMedia) {
+        try {
+          stream = await navigator.mediaDevices.getUserMedia({
+            audio: {
+              echoCancellation: true,
+              noiseSuppression: true,
+              autoGainControl: true,
+            },
+          });
+        } catch (micErr) {
+          console.warn('Microphone permission request:', micErr);
         }
       }
 
-      // Open getUserMedia to capture the raw audio waveform so server-side phonetic analysis
-      // can verify every harakat (Fathah, Kasrah, Dhammah, Tanwin, Sukun, Tasydid) directly from voice audio.
-      let stream: MediaStream | null = null;
-      try {
-        stream = await navigator.mediaDevices.getUserMedia({
-          audio: {
-            echoCancellation: true,
-            noiseSuppression: true,
-            autoGainControl: true,
-          },
-        });
-      } catch (micErr) {
-        console.warn('Microphone permission request:', micErr);
+      if (!isRecordingActiveRef.current) {
+        // User tapped stop before mic permission resolved
+        if (stream) stream.getTracks().forEach((t) => t.stop());
+        if (audioCtx && audioCtx.state !== 'closed') audioCtx.close().catch(() => {});
+        return;
       }
+
+      let mediaRecorderStarted = false;
 
       if (stream) {
-        const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
-        const audioCtx = new AudioCtx();
-        audioContextRef.current = audioCtx;
-
-        const analyser = audioCtx.createAnalyser();
-        analyser.fftSize = 64;
-        analyserRef.current = analyser;
-
         mediaStreamRef.current = stream;
-        const source = audioCtx.createMediaStreamSource(stream);
-        source.connect(analyser);
 
-        try {
-          audioChunksRef.current = [];
-          const recorder = new MediaRecorder(stream);
-          recorder.ondataavailable = (e) => {
-            if (e.data.size > 0) {
-              audioChunksRef.current.push(e.data);
+        if (audioCtx) {
+          try {
+            if (audioCtx.state === 'suspended') {
+              await audioCtx.resume();
             }
-          };
-          recorder.onstop = () => {
-            const audioBlob = new Blob(audioChunksRef.current, { type: recorder.mimeType || 'audio/webm' });
-            setRecordedAudioBlob(audioBlob);
-            const url = URL.createObjectURL(audioBlob);
-            setRecordedAudioUrl(url);
-          };
-          recorder.start(100);
-          mediaRecorderRef.current = recorder;
-        } catch (recErr) {
-          console.warn('MediaRecorder init error', recErr);
+            const analyser = audioCtx.createAnalyser();
+            analyser.fftSize = 64;
+            analyserRef.current = analyser;
+            const source = audioCtx.createMediaStreamSource(stream);
+            source.connect(analyser);
+
+            const bufferLength = analyser.frequencyBinCount;
+            const dataArray = new Uint8Array(bufferLength);
+
+            const updateSpectrum = () => {
+              if (!analyserRef.current || !isRecordingActiveRef.current) return;
+              analyserRef.current.getByteFrequencyData(dataArray);
+
+              let sum = 0;
+              const bars: number[] = [];
+              const step = Math.max(1, Math.floor(bufferLength / 24));
+              for (let i = 0; i < 24; i++) {
+                const val = dataArray[i * step] || 0;
+                sum += val;
+                const barHeight = Math.max(6, Math.min(60, Math.round((val / 255) * 60 + 6)));
+                bars.push(barHeight);
+              }
+
+              const avgVolume = sum / 24;
+              if (avgVolume > maxVolumeRef.current) {
+                maxVolumeRef.current = avgVolume;
+              }
+              if (avgVolume > 10) {
+                voicedFramesCountRef.current += 1;
+              }
+
+              setVisualizerBars(bars);
+              animationFrameRef.current = requestAnimationFrame(updateSpectrum);
+            };
+
+            updateSpectrum();
+          } catch (visErr) {
+            console.warn('Audio visualizer init warning:', visErr);
+          }
         }
 
-        // Spectrum analyzer visualizer loop
-        const bufferLength = analyser.frequencyBinCount;
-        const dataArray = new Uint8Array(bufferLength);
+        if (typeof MediaRecorder !== 'undefined') {
+          try {
+            const preferredMimeTypes = [
+              'audio/webm;codecs=opus',
+              'audio/webm',
+              'audio/mp4;codecs=mp4a.40.2',
+              'audio/mp4',
+              'audio/ogg;codecs=opus',
+              'audio/ogg',
+            ];
+            const supportedMimeType =
+              typeof MediaRecorder.isTypeSupported === 'function'
+                ? preferredMimeTypes.find((t) => MediaRecorder.isTypeSupported(t)) || ''
+                : '';
 
-        const updateSpectrum = () => {
-          if (!analyserRef.current) return;
-          analyserRef.current.getByteFrequencyData(dataArray);
+            const recorder = supportedMimeType
+              ? new MediaRecorder(stream, { mimeType: supportedMimeType })
+              : new MediaRecorder(stream);
 
-          let sum = 0;
-          const bars: number[] = [];
-          const step = Math.max(1, Math.floor(bufferLength / 24));
-          for (let i = 0; i < 24; i++) {
-            const val = dataArray[i * step] || 0;
-            sum += val;
-            const barHeight = Math.max(6, Math.min(60, Math.round((val / 255) * 60 + 6)));
-            bars.push(barHeight);
+            const resolvedMime = (recorder.mimeType || supportedMimeType || 'audio/webm').split(';')[0];
+            recordedMimeTypeRef.current = resolvedMime;
+            audioChunksRef.current = [];
+
+            let resolveStopPromise: (() => void) | null = null;
+            mediaRecorderStopPromiseRef.current = new Promise<void>((resolve) => {
+              resolveStopPromise = resolve;
+            });
+
+            recorder.ondataavailable = (e) => {
+              if (e.data && e.data.size > 0) {
+                audioChunksRef.current.push(e.data);
+                maxVolumeRef.current = Math.max(maxVolumeRef.current, 18);
+                voicedFramesCountRef.current += 1;
+              }
+            };
+
+            recorder.onstop = () => {
+              if (audioChunksRef.current.length > 0) {
+                const rawMime = recorder.mimeType || recordedMimeTypeRef.current || 'audio/webm';
+                const cleanMime = rawMime.split(';')[0].trim() || 'audio/webm';
+                recordedMimeTypeRef.current = cleanMime;
+                const audioBlob = new Blob(audioChunksRef.current, { type: cleanMime });
+                setRecordedAudioBlob(audioBlob);
+                const url = URL.createObjectURL(audioBlob);
+                setRecordedAudioUrl(url);
+              }
+              if (resolveStopPromise) {
+                resolveStopPromise();
+                resolveStopPromise = null;
+              }
+            };
+
+            recorder.onerror = () => {
+              if (resolveStopPromise) {
+                resolveStopPromise();
+                resolveStopPromise = null;
+              }
+            };
+
+            try {
+              recorder.start(250);
+            } catch {
+              recorder.start();
+            }
+            mediaRecorderRef.current = recorder;
+            mediaRecorderStarted = true;
+          } catch (recErr) {
+            console.warn('MediaRecorder init error:', recErr);
           }
-
-          const avgVolume = sum / 24;
-          if (avgVolume > maxVolumeRef.current) {
-            maxVolumeRef.current = avgVolume;
-          }
-          if (avgVolume > 13) {
-            voicedFramesCountRef.current += 1;
-          }
-
-          setVisualizerBars(bars);
-          animationFrameRef.current = requestAnimationFrame(updateSpectrum);
-        };
-
-        updateSpectrum();
+        }
       }
 
+      // Step 2: NEVER start SpeechRecognition concurrently on mobile if MediaRecorder is active
+      // (prevents OS "2 record" mic lock on Android/iOS).
+      // Only start SpeechRecognition if:
+      // - On desktop (!isMobileDevice) for optional live preview, OR
+      // - As single-recorder fallback if MediaRecorder/getUserMedia failed or is unavailable.
+      let speechStarted = false;
+      if (!isMobileDevice || !mediaRecorderStarted) {
+        speechStarted = startSingleSpeechRecognition();
+      }
+
+      if (!mediaRecorderStarted && !speechStarted) {
+        isRecordingActiveRef.current = false;
+        releaseAudioCaptureResources();
+        onShowToast('⚠️ Izin mikrofon tidak aktif atau tidak didukung browser ini. Pastikan izin mikrofon diaktifkan.');
+        return;
+      }
+
+      recordingStartTimeRef.current = Date.now();
       setIsRecording(true);
       onShowToast(`Mikrofon aktif! Bacalah ${currentAyah.surahName} secara berurutan dengan harakat & tartil yang tepat...`);
     } catch (err: any) {
       console.error('Audio capture error', err);
-      setIsRecording(true);
-      onShowToast('Merekam suara tilawah Anda...');
+      isRecordingActiveRef.current = false;
+      releaseAudioCaptureResources();
+      onShowToast('⚠️ Gagal membuka mikrofon. Pastikan tidak ada aplikasi lain yang memakai mikrofon.');
+    } finally {
+      isStartingRecordingRef.current = false;
     }
   };
 
@@ -1122,157 +1267,196 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
 
   // Stop Recording and Run Word-by-Word + Harakat Recitation Analyzer
   const stopRecordingAndAnalyze = async () => {
+    if (isStoppingRecordingRef.current) return;
+    isStoppingRecordingRef.current = true;
     isRecordingActiveRef.current = false;
     setIsRecording(false);
 
+    const elapsedSeconds = recordingStartTimeRef.current
+      ? Math.max(1, Math.round((Date.now() - recordingStartTimeRef.current) / 1000))
+      : Math.max(1, recordSeconds);
+
     if (animationFrameRef.current) {
       cancelAnimationFrame(animationFrameRef.current);
+      animationFrameRef.current = null;
     }
-
-    if (mediaRecorderRef.current && mediaRecorderRef.current.state === 'recording') {
-      try {
-        mediaRecorderRef.current.stop();
-      } catch (e) {
-        console.warn(e);
-      }
-    }
-
-    if (mediaStreamRef.current) {
-      mediaStreamRef.current.getTracks().forEach((track) => track.stop());
-    }
-
-    // Wait for SpeechRecognition to flush its final mobile/desktop onresult & onend event (up to 700ms)
-    if (speechRecognitionRef.current) {
-      const waitForSpeechEnd = new Promise<void>((resolve) => {
-        speechEndedPromiseResolveRef.current = resolve;
-        setTimeout(() => {
-          if (speechEndedPromiseResolveRef.current === resolve) {
-            speechEndedPromiseResolveRef.current = null;
-            resolve();
-          }
-        }, 700);
-      });
-      try {
-        speechRecognitionRef.current.stop();
-      } catch {}
-      await waitForSpeechEnd;
-    } else {
-      await new Promise((r) => setTimeout(r, 300));
-    }
-
-    const duration = Math.max(1, recordSeconds);
-    const peakVolume = maxVolumeRef.current;
-    const voicedFrames = voicedFramesCountRef.current;
-    const capturedTranscript = (
-      speechTranscriptRef.current ||
-      [...committedSpeechSegmentsRef.current, currentSessionTranscriptRef.current].join(' ') ||
-      speechTranscript ||
-      ''
-    ).trim();
-    const hasAudioBlob = audioChunksRef.current.length > 0;
-    const hasVoice =
-      Boolean(capturedTranscript.length > 0) ||
-      peakVolume >= 12 ||
-      voicedFrames >= 5 ||
-      (hasAudioBlob && duration >= 2);
-
-    // If completely silent, immediately flag silence and score 0
-    if (!hasVoice || (duration < 1.5 && !capturedTranscript && !hasAudioBlob)) {
-      setIsAnalyzing(false);
-      const silentData = runLocalTarteelModel(currentAyah, 0, '', false, 0);
-      setIsSilenceDetected(true);
-      setOverallScore(0);
-      setMakhrajScore(0);
-      setTajweedScore(0);
-      setFluencyScore(0);
-      setRingOffset(125.6);
-      setEvaluationJson(silentData.evaluationJson || null);
-      setUstadzFeedback(silentData.ustadzFeedback);
-      setEvaluatedWords(silentData.words);
-      setSelectedWord(null);
-      setIsEvaluated(true);
-      onShowToast('⚠️ Suara tidak terdeteksi: Rekaman hening. Silakan melafalkan ayat saat merekam.');
-      return;
-    }
-
-    setIsAnalyzing(true);
-    setIsSilenceDetected(false);
-    setAnalysisStep('Memeriksa ketepatan harakat (Fathah, Kasrah, Dhammah, Sukun, Tasydid), makhraj & tajwid dari suara Anda...');
 
     try {
-      let base64Audio: string | null = null;
-      let audioMimeType = 'audio/webm';
-
-      if (audioChunksRef.current.length > 0) {
-        audioMimeType = mediaRecorderRef.current?.mimeType || 'audio/webm';
-        const audioBlob = new Blob(audioChunksRef.current, { type: audioMimeType });
-        setRecordedAudioBlob(audioBlob);
-        const url = URL.createObjectURL(audioBlob);
-        setRecordedAudioUrl(url);
+      // 1. Stop MediaRecorder FIRST and wait for onstop so the final audio chunk & header flush cleanly
+      //    BEFORE stopping the MediaStream hardware tracks (critical on Android/iOS!)
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+        const stopPromise = mediaRecorderStopPromiseRef.current;
         try {
-          base64Audio = await blobToBase64(audioBlob);
-        } catch (e) {
-          console.warn('Base64 conversion failed', e);
-        }
-      }
-
-      let transcriptForEval = capturedTranscript;
-      let audioEndpointUnavailable = false;
-
-      // First try deep acoustic phonetic + harakat verification via /api/tilawah/evaluate-audio
-      if (base64Audio) {
-        try {
-          const response = await fetch('/api/tilawah/evaluate-audio', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              audioBase64: base64Audio,
-              mimeType: audioMimeType,
-              surahName: `${currentAyah.surahName} (${activeAyahRangeLabel})`,
-              targetWords: currentAyah.words.map((w) => w.arabic),
-              browserTranscript: capturedTranscript,
-            }),
-          });
-
-          if (response.ok) {
-            const acousticPayload = await response.json();
-            if (Array.isArray(acousticPayload?.detail_kata) && acousticPayload.detail_kata.length > 0) {
-              const mergedResult = buildAcousticEvaluationResult(
-                currentAyah,
-                acousticPayload,
-                capturedTranscript
-              );
-              applyEvaluationDataToState(mergedResult);
-              return;
-            }
-            if (acousticPayload?.useLocalAlignmentWithTranscript && typeof acousticPayload.transcribedText === 'string') {
-              transcriptForEval = acousticPayload.transcribedText.trim() || capturedTranscript;
-            }
-          } else {
-            audioEndpointUnavailable = true;
+          if (mediaRecorderRef.current.state === 'recording') {
+            try {
+              mediaRecorderRef.current.requestData();
+            } catch {}
           }
-        } catch (apiErr) {
-          audioEndpointUnavailable = true;
-          console.warn('Acoustic harakat API fallback to local evaluator:', apiErr);
+          mediaRecorderRef.current.stop();
+        } catch (e) {
+          console.warn('MediaRecorder stop error:', e);
+        }
+        if (stopPromise) {
+          await Promise.race([
+            stopPromise,
+            new Promise<void>((resolve) => setTimeout(resolve, 1500)),
+          ]);
         }
       }
+      mediaRecorderRef.current = null;
+      mediaRecorderStopPromiseRef.current = null;
 
-      setAnalysisStep('Mengevaluasi kata demi kata dan ketepatan harakat secara berurutan...');
-      await new Promise((r) => setTimeout(r, 250));
+      // 2. Now safely stop hardware tracks & close AudioContext
+      if (mediaStreamRef.current) {
+        mediaStreamRef.current.getTracks().forEach((track) => {
+          try {
+            track.stop();
+          } catch {}
+        });
+        mediaStreamRef.current = null;
+      }
+      analyserRef.current = null;
+      if (audioContextRef.current && audioContextRef.current.state !== 'closed') {
+        audioContextRef.current.close().catch(() => {});
+      }
+      audioContextRef.current = null;
 
-      applyTranscriptEvaluation(transcriptForEval, duration);
-      if (!transcriptForEval && audioEndpointUnavailable) {
-        onShowToast(
-          'Suara terekam, namun transkripsi Arab browser kosong & analisis audio server belum aktif. Gunakan Chrome/Edge dan baca lebih dekat ke mikrofon.'
-        );
+      // 3. Wait for SpeechRecognition (if running on desktop or fallback) to flush its final event
+      if (speechRecognitionRef.current) {
+        const waitForSpeechEnd = new Promise<void>((resolve) => {
+          speechEndedPromiseResolveRef.current = resolve;
+          setTimeout(() => {
+            if (speechEndedPromiseResolveRef.current === resolve) {
+              speechEndedPromiseResolveRef.current = null;
+              resolve();
+            }
+          }, 700);
+        });
+        try {
+          speechRecognitionRef.current.stop();
+        } catch {}
+        await waitForSpeechEnd;
+        speechRecognitionRef.current = null;
+      }
+
+      const duration = Math.max(1, recordSeconds, elapsedSeconds);
+      const peakVolume = maxVolumeRef.current;
+      const voicedFrames = voicedFramesCountRef.current;
+      const capturedTranscript = (
+        speechTranscriptRef.current ||
+        [...committedSpeechSegmentsRef.current, currentSessionTranscriptRef.current].join(' ') ||
+        speechTranscript ||
+        ''
+      ).trim();
+
+      const totalAudioBytes = audioChunksRef.current.reduce((sum, c) => sum + (c?.size || 0), 0);
+      const hasAudioBlob = totalAudioBytes > 0;
+      const hasVoice =
+        Boolean(capturedTranscript.length > 0) ||
+        peakVolume >= 12 ||
+        voicedFrames >= 5 ||
+        (hasAudioBlob && duration >= 1);
+
+      // If completely silent or empty, flag silence and score 0
+      if (!hasVoice || (duration < 1 && !capturedTranscript && !hasAudioBlob)) {
+        setIsAnalyzing(false);
+        const silentData = runLocalTarteelModel(currentAyah, 0, '', false, 0);
+        setIsSilenceDetected(true);
+        setOverallScore(0);
+        setMakhrajScore(0);
+        setTajweedScore(0);
+        setFluencyScore(0);
+        setRingOffset(125.6);
+        setEvaluationJson(silentData.evaluationJson || null);
+        setUstadzFeedback(silentData.ustadzFeedback);
+        setEvaluatedWords(silentData.words);
+        setSelectedWord(null);
+        setIsEvaluated(true);
+        onShowToast('⚠️ Suara tidak terdeteksi: Rekaman hening. Silakan melafalkan ayat saat merekam.');
+        return;
+      }
+
+      setIsAnalyzing(true);
+      setIsSilenceDetected(false);
+      setAnalysisStep('Memeriksa ketepatan harakat (Fathah, Kasrah, Dhammah, Sukun, Tasydid), makhraj & tajwid dari suara Anda...');
+
+      try {
+        let base64Audio: string | null = null;
+        const audioMimeType = recordedMimeTypeRef.current || 'audio/webm';
+
+        if (hasAudioBlob) {
+          const audioBlob = new Blob(audioChunksRef.current, { type: audioMimeType });
+          setRecordedAudioBlob(audioBlob);
+          try {
+            base64Audio = await blobToBase64(audioBlob);
+          } catch (e) {
+            console.warn('Base64 conversion failed', e);
+          }
+        }
+
+        let transcriptForEval = capturedTranscript;
+        let audioEndpointUnavailable = false;
+
+        // Evaluate recorded audio via /api/tilawah/evaluate-audio
+        if (base64Audio) {
+          try {
+            const response = await fetch('/api/tilawah/evaluate-audio', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                audioBase64: base64Audio,
+                mimeType: audioMimeType,
+                surahName: `${currentAyah.surahName} (${activeAyahRangeLabel})`,
+                targetWords: currentAyah.words.map((w) => w.arabic),
+                browserTranscript: capturedTranscript,
+              }),
+            });
+
+            if (response.ok) {
+              const acousticPayload = await response.json();
+              if (Array.isArray(acousticPayload?.detail_kata) && acousticPayload.detail_kata.length > 0) {
+                const mergedResult = buildAcousticEvaluationResult(
+                  currentAyah,
+                  acousticPayload,
+                  capturedTranscript
+                );
+                applyEvaluationDataToState(mergedResult);
+                return;
+              }
+              if (acousticPayload?.useLocalAlignmentWithTranscript && typeof acousticPayload.transcribedText === 'string') {
+                transcriptForEval = acousticPayload.transcribedText.trim() || capturedTranscript;
+              }
+            } else {
+              audioEndpointUnavailable = true;
+            }
+          } catch (apiErr) {
+            audioEndpointUnavailable = true;
+            console.warn('Acoustic harakat API fallback to local evaluator:', apiErr);
+          }
+        }
+
+        setAnalysisStep('Mengevaluasi kata demi kata dan ketepatan harakat secara berurutan...');
+        await new Promise((r) => setTimeout(r, 250));
+
+        applyTranscriptEvaluation(transcriptForEval, duration);
+        if (!transcriptForEval && audioEndpointUnavailable) {
+          onShowToast(
+            '⚠️ Rekaman audio belum dapat terbaca server analisis suara. Periksa koneksi internet lalu coba rekam ulang.'
+          );
+        }
+      } finally {
+        setIsAnalyzing(false);
       }
     } finally {
-      setIsAnalyzing(false);
+      isStoppingRecordingRef.current = false;
     }
   };
 
   // Toggle Recording
   const toggleRecording = () => {
+    if (isStartingRecordingRef.current || isStoppingRecordingRef.current || isAnalyzing) {
+      return;
+    }
     if (isRecording) {
       stopRecordingAndAnalyze();
     } else {
@@ -1280,18 +1464,22 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
     }
   };
 
-  // Retest entire ayah
+  // Retest entire ayah (call startRecording synchronously to preserve mobile user-gesture token)
   const handleRetest = () => {
+    if (recordedAudioUrl) {
+      try {
+        URL.revokeObjectURL(recordedAudioUrl);
+      } catch {}
+    }
     setIsEvaluated(false);
     setIsSilenceDetected(false);
     setSelectedWord(null);
     setRecordedAudioUrl(null);
+    setRecordedAudioBlob(null);
     setRecordSeconds(0);
     setRingOffset(125.6);
     onShowToast(`Menyiapkan pengujian ulang untuk ${currentAyah.surahName}...`);
-    setTimeout(() => {
-      startRecording();
-    }, 400);
+    startRecording();
   };
 
   // Practice Single Word Drill Mode ("Latih Kata Ini")
@@ -2919,7 +3107,8 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
               <button
                 type="button"
                 onClick={toggleRecording}
-                className={`inline-flex items-center gap-2 px-4 py-2 rounded-full text-xs font-bold shadow-sm transition-all cursor-pointer ${
+                disabled={isAnalyzing}
+                className={`inline-flex items-center gap-2 px-4 py-2 rounded-full text-xs font-bold shadow-sm transition-all cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed ${
                   isRecording
                     ? 'bg-[#ba1a1a] text-white animate-pulse ring-4 ring-[#ffdad6]'
                     : 'bg-[#ba1a1a] text-white hover:bg-[#93000a]'

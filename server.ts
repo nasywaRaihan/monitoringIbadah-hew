@@ -62,10 +62,28 @@ async function startServer() {
       }
 
       // Strip data URL prefix if present (e.g. "data:audio/webm;base64,...")
-      const cleanBase64 = String(audioBase64).includes(',')
+      const cleanBase64 = (String(audioBase64).includes(',')
         ? String(audioBase64).split(',')[1]
-        : String(audioBase64);
-      const cleanMimeType = String(mimeType).split(';')[0] || 'audio/webm';
+        : String(audioBase64)
+      ).trim();
+
+      if (!cleanBase64 || cleanBase64.length < 32) {
+        res.status(400).json({
+          error: 'File rekaman audio kosong atau terpotong. Silakan rekam ulang.',
+          fallbackToLocal: true,
+        });
+        return;
+      }
+
+      const rawMime = String(mimeType).split(';')[0].trim().toLowerCase();
+      let cleanMimeType = rawMime || 'audio/webm';
+      if (cleanMimeType === 'video/mp4' || cleanMimeType === 'audio/x-m4a' || cleanMimeType === 'audio/m4a') {
+        cleanMimeType = 'audio/mp4';
+      } else if (cleanMimeType === 'audio/x-wav' || cleanMimeType === 'audio/wave') {
+        cleanMimeType = 'audio/wav';
+      } else if (!cleanMimeType.startsWith('audio/')) {
+        cleanMimeType = 'audio/webm';
+      }
 
       // Helper for pre-recorded Arabic recitation transcription using gemini-3.5-transcribe
       const transcribeWithGeminiAudio = async (): Promise<string> => {
