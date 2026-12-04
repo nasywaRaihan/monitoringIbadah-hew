@@ -938,7 +938,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                     info
                   </span>
                   <span>
-                    Password karyawan <strong>sama dengan password HEW APP</strong>.
+                    Password karyawan menggunakan <strong>NIK perusahaan</strong>.
                   </span>
                 </p>
               </div>
