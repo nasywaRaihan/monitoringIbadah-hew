@@ -7,7 +7,8 @@ import {
   HalaqahAttendanceSession,
   MemberAttendance,
   AttendanceStatus,
-  UstadzAttendanceStatus
+  UstadzAttendanceStatus,
+  TilawahTierConfig
 } from '../types';
 
 import { downloadPerColumnCSV } from '../services/csvExport';
@@ -15,6 +16,7 @@ import {
   StandardAmalanHX,
   DEFAULT_STANDARD_AMALAN_HX,
   DEFAULT_HAID_AMALAN_HX,
+  DEFAULT_TILAWAH_TIERS,
   AmalanConditionType,
   getAmalanConditionType,
   getHaidCounterpartForStandardAmalan,
@@ -22,7 +24,11 @@ import {
   saveStoredStandardAmalan,
   getStoredHaidAmalan,
   saveStoredHaidAmalan,
-  isFiveDailyFardhuPrayer
+  isFiveDailyFardhuPrayer,
+  isTilawahAmalan,
+  sanitizeTilawahTiers,
+  getTilawahXpSummary,
+  formatXpValue
 } from '../services/amalanPaten';
 import {
   setDoc,
@@ -1047,6 +1053,7 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
       syncPatenList();
       syncHaidList();
     };
+    syncAllAmalan();
     window.addEventListener('noorworship_standard_amalan_updated', syncPatenList);
     window.addEventListener('noorworship_haid_amalan_updated', syncHaidList);
     window.addEventListener('storage', syncAllAmalan);
@@ -1068,6 +1075,9 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
   const [formPatenNote, setFormPatenNote] = useState('');
   const [formPatenPenalty, setFormPatenPenalty] = useState(25);
   const [formPatenActive, setFormPatenActive] = useState(true);
+  const [formPatenTilawahTiers, setFormPatenTilawahTiers] = useState<TilawahTierConfig[]>(
+    DEFAULT_TILAWAH_TIERS
+  );
 
   // Open Edit Modal for Paten or Haid Amalan
   const handleOpenEditPaten = (item: StandardAmalanHX) => {
@@ -1089,6 +1099,9 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
     setFormPatenNote(item.note || '');
     setFormPatenPenalty(item.penaltyLateXp || 25);
     setFormPatenActive(item.isActive);
+    if (isTilawahAmalan(item)) {
+      setFormPatenTilawahTiers(sanitizeTilawahTiers(item.tilawahTiers));
+    }
   };
 
   const handleSaveEditPaten = () => {
@@ -1097,8 +1110,12 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
     const condType = getAmalanConditionType(editingPaten);
     const isExclusiveHaid = condType === 'khusus-haid';
     const isSharedUmumHaid = condType === 'umum-dan-haid';
+    const isTilawah = !isExclusiveHaid && isTilawahAmalan(editingPaten);
     const isFardhu5 = !isExclusiveHaid && isFiveDailyFardhuPrayer({ ...editingPaten, title: titleTrim });
-    const safeBaseXp = Math.max(1, Number(formPatenBaseXp) || 1);
+    const sanitizedTilawahTiers = isTilawah ? sanitizeTilawahTiers(formPatenTilawahTiers) : undefined;
+    const safeBaseXp = isTilawah && sanitizedTilawahTiers
+      ? sanitizedTilawahTiers.find((t) => t.id === '1-lembar')?.xp ?? sanitizedTilawahTiers[0]?.xp ?? 10
+      : Math.max(1, Number(formPatenBaseXp) || 1);
     const safeHaidXp = Math.max(1, Number(formPatenHaidXp) || safeBaseXp);
     const safeJamaahBonus = isFardhu5 ? Math.max(0, Number(formPatenJamaahBonus) || 0) : undefined;
 
@@ -1136,9 +1153,11 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
           baseXp: safeBaseXp,
           hasJamaahOption: isFardhu5,
           jamaahBonusXp: safeJamaahBonus,
+          isTilawahTask: isTilawah,
+          ...(isTilawah && sanitizedTilawahTiers ? { tilawahTiers: sanitizedTilawahTiers } : {}),
           timeWindowDescription: formPatenTimeWindow,
           note: formPatenNote,
-          penaltyLateXp: formPatenPenalty,
+          penaltyLateXp: isTilawah ? undefined : formPatenPenalty,
           isActive: formPatenActive
         };
       }
@@ -1170,7 +1189,9 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
 
     setEditingPaten(null);
     onShowToast(
-      isSharedUmumHaid
+      isTilawah && sanitizedTilawahTiers
+        ? `Amalan Pasti "${titleTrim}" (${getTilawahXpSummary(sanitizedTilawahTiers).rangeText}) berhasil diperbarui & disinkronkan ke seluruh karyawan!`
+        : isSharedUmumHaid
         ? `Amalan "${titleTrim}" (Umum: +${safeBaseXp} XP • Haid: +${safeHaidXp} XP) berhasil diperbarui & disinkronkan!`
         : `Amalan Pasti "${titleTrim}" (+${safeBaseXp} XP) berhasil diperbarui & disinkronkan ke seluruh karyawan!`
     );
@@ -1263,6 +1284,7 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
     }
 
     const isFardhu5 = isFiveDailyFardhuPrayer({ title: titleTrim });
+    const isTilawah = isTilawahAmalan({ title: titleTrim });
     const newItem: StandardAmalanHX = {
       id: `paten-custom-${Date.now()}`,
       title: titleTrim,
@@ -1270,9 +1292,11 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
       baseXp: formPatenBaseXp,
       hasJamaahOption: isFardhu5,
       jamaahBonusXp: isFardhu5 ? formPatenJamaahBonus : undefined,
+      isTilawahTask: isTilawah,
+      ...(isTilawah ? { tilawahTiers: DEFAULT_TILAWAH_TIERS } : {}),
       timeWindowDescription: formPatenTimeWindow || 'Sepanjang Hari',
       note: formPatenNote || 'Amalan pasti resmi dari Dept HX',
-      penaltyLateXp: formPatenPenalty,
+      penaltyLateXp: isTilawah ? undefined : formPatenPenalty,
       isActive: true,
       recurrence: 'daily',
       order: standardAmalanList.length + 1
@@ -2567,10 +2591,10 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
                   <button
                     onClick={handleResetPatenToDefault}
                     className="px-3 py-1.5 rounded-full bg-white/10 hover:bg-white/20 text-white text-xs font-semibold transition-all flex items-center gap-1 cursor-pointer"
-                    title="Kembalikan ke susunan 11 amalan standar"
+                    title={`Kembalikan ke susunan ${DEFAULT_STANDARD_AMALAN_HX.length} amalan standar`}
                   >
                     <span className="material-symbols-outlined text-[15px]">restart_alt</span>
-                    <span>Reset 11 Amalan</span>
+                    <span>Reset {DEFAULT_STANDARD_AMALAN_HX.length} Amalan</span>
                   </button>
                 </div>
               </div>
@@ -2613,7 +2637,7 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
                 type="text"
                 value={patenSearch}
                 onChange={(e) => setPatenSearch(e.target.value)}
-                placeholder="Cari amalan pasti atau haid (contoh: Dzuhur, Dzikir Pagi, Istighfar, Murajaah, Olahraga)..."
+                placeholder="Cari amalan pasti atau haid (contoh: Dzuhur, Dzikir Pagi, Tilawah, Istighfar, Murajaah, Olahraga)..."
                 className="w-full pl-9 pr-3 py-2.5 rounded-2xl bg-white text-xs font-medium text-[#141b2b] placeholder-[#717973] border border-[#1b4332]/10 focus:border-[#012d1d] focus:outline-none shadow-xs transition-all"
               />
             </div>
@@ -2741,7 +2765,11 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
                         </div>
 
                         <div className="flex flex-col items-end gap-1 shrink-0">
-                          {isSharedUmumHaid && haidCounterpart ? (
+                          {isTilawahAmalan(item) ? (
+                            <span className="px-2 py-0.5 rounded-full bg-[#c1ecd4] text-[#002114] text-xs font-extrabold whitespace-nowrap tabular-nums">
+                              {getTilawahXpSummary(item.tilawahTiers).rangeText}
+                            </span>
+                          ) : isSharedUmumHaid && haidCounterpart ? (
                             haidCounterpart.baseXp !== item.baseXp ? (
                               <div className="flex flex-col items-end gap-1">
                                 <span className="px-2 py-0.5 rounded-full bg-[#c1ecd4] text-[#002114] text-[11px] font-bold whitespace-nowrap">
@@ -2782,7 +2810,7 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
 
                       {/* Window info */}
                       <div
-                        className={`p-2.5 rounded-xl border text-[11px] text-[#414844] space-y-1 ${
+                        className={`p-2.5 rounded-xl border text-[11px] text-[#414844] space-y-1.5 ${
                           isExclusiveHaid
                             ? 'bg-rose-50/40 border-rose-200/60'
                             : isSharedUmumHaid
@@ -2794,6 +2822,21 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
                           <span className="material-symbols-outlined text-[14px]">schedule</span>
                           <span>Batas Waktu: {item.timeWindowDescription}</span>
                         </div>
+                        {isTilawahAmalan(item) && (
+                          <div className="grid grid-cols-2 sm:grid-cols-3 gap-1 pt-0.5">
+                            {sanitizeTilawahTiers(item.tilawahTiers).map((tier) => (
+                              <div
+                                key={tier.id}
+                                className="px-2 py-1 rounded-lg bg-white border border-[#1b4332]/10 flex items-center justify-between gap-1 text-[10px]"
+                              >
+                                <span className="text-[#414844] truncate">{tier.label.replace('Kurang dari ', '< ')}</span>
+                                <span className="font-bold text-[#00452c] tabular-nums shrink-0">
+                                  +{formatXpValue(tier.xp)}
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        )}
                         {isSharedUmumHaid && (
                           <p className="text-[10px] text-indigo-900 font-semibold">
                             🔄 <strong>Sinkronisasi Checklist 2 Arah:</strong> Jika karyawan sudah mencentang amalan ini di halaman Umum lalu klik Haid (atau sebaliknya dari Haid klik Selesai Haid), amalan ini otomatis tetap ter-checklist walaupun beda kondisi.
@@ -2941,7 +2984,7 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
                   </div>
                   <h4 className="font-bold text-sm text-[#141b2b]">Belum Ada Tugas Tambahan</h4>
                   <p className="text-xs text-[#717973] max-w-sm mx-auto">
-                    Para ustadz/ah belum menerbitkan tugas khusus untuk kriteria pencarian ini. Tugas harian karyawan saat ini mengacu pada 11 Amalan Pasti Dept HX.
+                    Para ustadz/ah belum menerbitkan tugas khusus untuk kriteria pencarian ini. Tugas harian karyawan saat ini mengacu pada {standardAmalanList.length} Amalan Pasti Dept HX.
                   </p>
                 </div>
               );
@@ -3532,6 +3575,7 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
         const editingCondType = getAmalanConditionType(editingPaten);
         const isEditingExclusiveHaid = editingCondType === 'khusus-haid';
         const isEditingShared = editingCondType === 'umum-dan-haid';
+        const isEditingTilawah = !isEditingExclusiveHaid && isTilawahAmalan(editingPaten);
 
         return (
           <div className="fixed inset-0 z-[60] bg-[#141b2b]/50 backdrop-blur-sm flex items-center justify-center p-2.5 sm:p-4 overflow-y-auto">
@@ -3584,7 +3628,7 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
                   />
                 </div>
 
-                <div className="grid grid-cols-2 gap-2.5">
+                <div className={`grid gap-2.5 ${isEditingTilawah ? 'grid-cols-1' : 'grid-cols-2'}`}>
                   <div>
                     <label className="font-bold text-[#414844] block mb-1">Kategori:</label>
                     <select
@@ -3596,28 +3640,80 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
                       <option value="Shalat Sunnah">Shalat Sunnah</option>
                       <option value="Dzikir & Doa">Dzikir & Doa</option>
                       <option value="Shaum Sunnah">Shaum Sunnah</option>
+                      <option value="Al-Qur'an & Tilawah">Al-Qur&apos;an &amp; Tilawah</option>
                       <option value="Kesehatan & Rihlah">Kesehatan & Rihlah</option>
                       <option value="Mutabaah Haid">Mutabaah Haid</option>
                     </select>
                   </div>
-                  <div>
-                    <label className="font-bold text-[#414844] block mb-1">
-                      {isEditingShared
-                        ? 'Poin Umum (XP):'
-                        : isEditingExclusiveHaid
-                        ? 'Poin Haid (XP):'
-                        : 'Poin Dasar (XP):'}
-                    </label>
-                    <input
-                      type="number"
-                      value={formPatenBaseXp}
-                      onChange={(e) => setFormPatenBaseXp(parseInt(e.target.value) || 0)}
-                      min={1}
-                      max={100}
-                      className="w-full px-3 py-2 rounded-xl border border-[#1b4332]/15 bg-[#f9f9ff] focus:bg-white focus:outline-none"
-                    />
-                  </div>
+                  {!isEditingTilawah && (
+                    <div>
+                      <label className="font-bold text-[#414844] block mb-1">
+                        {isEditingShared
+                          ? 'Poin Umum (XP):'
+                          : isEditingExclusiveHaid
+                          ? 'Poin Haid (XP):'
+                          : 'Poin Dasar (XP):'}
+                      </label>
+                      <input
+                        type="number"
+                        value={formPatenBaseXp}
+                        onChange={(e) => setFormPatenBaseXp(parseInt(e.target.value) || 0)}
+                        min={1}
+                        max={100}
+                        className="w-full px-3 py-2 rounded-xl border border-[#1b4332]/15 bg-[#f9f9ff] focus:bg-white focus:outline-none"
+                      />
+                    </div>
+                  )}
                 </div>
+
+                {isEditingTilawah && (
+                  <div className="p-3.5 rounded-2xl bg-[#f9f9ff] border border-[#00452c]/15 space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-bold text-[#012d1d] flex items-center gap-1.5">
+                        <span className="material-symbols-outlined text-[16px] text-[#00452c]">
+                          menu_book
+                        </span>
+                        Poin XP per Jumlah Lembar Tilawah
+                      </span>
+                      <span className="text-[10px] font-bold text-[#00452c] tabular-nums">
+                        {getTilawahXpSummary(formPatenTilawahTiers).rangeText}
+                      </span>
+                    </div>
+                    <div className="space-y-1.5">
+                      {formPatenTilawahTiers.map((tier) => (
+                        <div
+                          key={tier.id}
+                          className="flex items-center justify-between gap-2 p-2 rounded-xl bg-white border border-[#1b4332]/10"
+                        >
+                          <div className="min-w-0">
+                            <span className="font-bold text-[#141b2b] block truncate">
+                              {tier.label}
+                            </span>
+                            <span className="text-[10px] text-[#717973] block truncate">
+                              {tier.sublabel}
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <input
+                              type="number"
+                              min={1}
+                              max={200}
+                              value={tier.xp}
+                              onChange={(e) => {
+                                const val = Math.max(1, parseInt(e.target.value, 10) || 1);
+                                setFormPatenTilawahTiers((prev) =>
+                                  prev.map((t) => (t.id === tier.id ? { ...t, xp: val } : t))
+                                );
+                              }}
+                              className="w-20 px-2.5 py-1.5 rounded-lg border border-[#1b4332]/20 bg-[#f9f9ff] focus:bg-white text-center font-extrabold text-[#00452c] tabular-nums focus:outline-none"
+                            />
+                            <span className="text-[11px] font-bold text-[#717973]">XP</span>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
 
                 {isEditingShared && (
                   <div className="p-3 rounded-xl bg-indigo-50/70 border border-indigo-200 space-y-2">
@@ -3664,14 +3760,14 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
                       <span className="font-bold text-[#00452c]">XP (Total Berjamaah: {formPatenBaseXp + formPatenJamaahBonus} XP)</span>
                     </div>
                   </div>
-                ) : (
+                ) : !isEditingTilawah ? (
                   <div className="p-2.5 rounded-xl bg-[#f1f3ff] border border-[#1b4332]/10 text-[11px] text-[#414844] flex items-center gap-2">
                     <span className="material-symbols-outlined text-[16px] text-[#00452c] shrink-0">info</span>
                     <span>
                       Amalan selain Sholat 5 Waktu (Subuh, Dzuhur, Ashar, Maghrib, Isya&apos;) <strong>tidak memiliki</strong> pilihan Berjamaah / Munfarid.
                     </span>
                   </div>
-                )}
+                ) : null}
 
                 <div>
                   <label className="font-bold text-[#414844] block mb-1">Keterangan Batas Waktu:</label>
@@ -3684,17 +3780,19 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
                   />
                 </div>
 
-                <div className="p-3 rounded-xl bg-amber-50 border border-amber-200/80 space-y-1">
-                  <div className="flex items-center justify-between">
-                    <span className="font-bold text-amber-950 text-xs">Aturan Keterlambatan Pengisian:</span>
-                    <span className="px-2 py-0.5 rounded-full bg-amber-200/80 text-amber-950 font-extrabold text-[10px]">
-                      75% dari Poin Asli
+                {!isEditingTilawah && (
+                  <div className="p-3 rounded-xl bg-amber-50 border border-amber-200/80 space-y-1">
+                    <div className="flex items-center justify-between">
+                      <span className="font-bold text-amber-950 text-xs">Aturan Keterlambatan Pengisian:</span>
+                      <span className="px-2 py-0.5 rounded-full bg-amber-200/80 text-amber-950 font-extrabold text-[10px]">
+                        75% dari Poin Asli
+                      </span>
+                    </div>
+                    <span className="text-[11px] text-amber-900 block leading-snug">
+                      Jika diisi terlambat di luar rentang waktu, karyawan memperoleh <strong>75% dari poin asli</strong> (contoh: poin asli <strong>{formPatenBaseXp} XP</strong> menjadi <strong>{Math.round(formPatenBaseXp * 0.75 * 100) / 100} XP</strong>).
                     </span>
                   </div>
-                  <span className="text-[11px] text-amber-900 block leading-snug">
-                    Jika diisi terlambat di luar rentang waktu, karyawan memperoleh <strong>75% dari poin asli</strong> (contoh: poin asli <strong>{formPatenBaseXp} XP</strong> menjadi <strong>{Math.round(formPatenBaseXp * 0.75 * 100) / 100} XP</strong>).
-                  </span>
-                </div>
+                )}
 
                 <div>
                   <label className="font-bold text-[#414844] block mb-1">Catatan Pedoman:</label>
@@ -3790,6 +3888,7 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
                     <option value="Shalat Sunnah">Shalat Sunnah</option>
                     <option value="Dzikir & Doa">Dzikir & Doa</option>
                     <option value="Shaum Sunnah">Shaum Sunnah</option>
+                    <option value="Al-Qur'an & Tilawah">Al-Qur&apos;an &amp; Tilawah</option>
                     <option value="Kesehatan & Rihlah">Kesehatan & Rihlah</option>
                     <option value="Mutabaah Haid">Mutabaah Haid (Khusus Haid)</option>
                     <option value="Tazkiyatun Nafs">Tazkiyatun Nafs</option>

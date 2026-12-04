@@ -63,7 +63,8 @@ import {
   ActiveUser,
   IbadahDirective,
   StudentTaskSubmission,
-  HalaqahAttendanceSession
+  HalaqahAttendanceSession,
+  TilawahTierId
 } from './types';
 import { SplashScreen } from './components/SplashScreen';
 import { AuthScreen } from './components/AuthScreen';
@@ -90,6 +91,8 @@ import {
   serializeHaidAmalanForFirestore,
   findConflictingStandardAmalan,
   isFiveDailyFardhuPrayer,
+  isTilawahAmalan,
+  sanitizeTilawahTiers,
   DEFAULT_HAID_AMALAN_HX,
   evaluateHaidTaskTimeLock,
   evaluatePostHaidTaskLock,
@@ -1070,8 +1073,23 @@ export default function App() {
         if (snap.exists()) {
           const data = snap.data();
           if (Array.isArray(data?.items) && data.items.length > 0) {
+            const rawHasTilawah = data.items.some((item: any) => isTilawahAmalan(item));
             const synced = applyCloudStandardAmalan(data.items as StandardAmalanHX[]);
             updateIfDifferent(synced);
+            if (!rawHasTilawah) {
+              safeFirestoreWrite(
+                () =>
+                  setDoc(
+                    doc(db, 'systemSettings', 'standardAmalanHX'),
+                    {
+                      items: serializeStandardAmalanForFirestore(synced),
+                      updatedAt: new Date().toISOString()
+                    },
+                    { merge: true }
+                  ),
+                { force: true }
+              );
+            }
           }
         } else {
           const currentLocal = getStoredStandardAmalan();
@@ -1188,7 +1206,7 @@ export default function App() {
     const endedHaidToday =
       isFemaleUnderUstadzah && activeUser.haidEndedAfterDzuhurDate === todayStr;
 
-    // 1. Amalan Paten Dept HX (11 Baku)
+    // 1. Amalan Paten Dept HX (Baku)
     const patenItems = standardAmalanItems.filter((p) => p.isActive);
     const patenTasks: DailyTask[] = patenItems.map((p) => {
       const taskId = `paten-${p.id}`;
@@ -1197,13 +1215,19 @@ export default function App() {
         userCompletions
       );
       const isFardhu5 = isFiveDailyFardhuPrayer(p);
+      const isTilawah = isTilawahAmalan(p);
+      const tilawahTiers = isTilawah ? sanitizeTilawahTiers(p.tilawahTiers) : undefined;
       const currentFullXp =
         isFardhu5 && comp?.isJamaah
           ? Number(p.baseXp) + Number(p.jamaahBonusXp ?? 5)
           : Number(p.baseXp);
       const currentLateXp = Math.round(currentFullXp * 0.75 * 100) / 100;
       const displayXp = isCompleted
-        ? completedInOtherMode && comp?.xp !== undefined
+        ? isTilawah
+          ? comp?.xp !== undefined
+            ? Number(comp.xp)
+            : Number(p.baseXp)
+          : completedInOtherMode && comp?.xp !== undefined
           ? Number(comp.xp)
           : comp?.xp !== undefined &&
             (Math.abs(Number(comp.xp) - currentFullXp) < 0.05 ||
@@ -1236,6 +1260,10 @@ export default function App() {
         prayerId: p.prayerId,
         hasJamaahOption: p.hasJamaahOption,
         isFastingTask: p.isFastingTask,
+        isTilawahTask: isTilawah,
+        tilawahTiers,
+        ...(isCompleted && comp?.tilawahTierId ? { tilawahTierId: comp.tilawahTierId } : {}),
+        ...(isCompleted && comp?.tilawahTierLabel ? { tilawahTierLabel: comp.tilawahTierLabel } : {}),
         timeWindowInfo: p.timeWindowDescription,
         note: syncedNote,
         ...(postHaidLock.isLocked
@@ -2151,7 +2179,14 @@ export default function App() {
 
   const handleToggleTask = async (
     taskId: string,
-    extraDetails?: { earnedXp?: number; fastingNote?: string; isJamaah?: boolean }
+    extraDetails?: {
+      earnedXp?: number;
+      fastingNote?: string;
+      isJamaah?: boolean;
+      tilawahTierId?: TilawahTierId;
+      tilawahTierLabel?: string;
+      tilawahNote?: string;
+    }
   ) => {
     const task = tasks.find((t) => t.id === taskId);
     if (!task) return;
@@ -2176,12 +2211,19 @@ export default function App() {
 
     const finalXp = extraDetails?.earnedXp !== undefined ? extraDetails.earnedXp : task.xp;
     const fastingNoteStr = extraDetails?.fastingNote ? ` (Niat: ${extraDetails.fastingNote})` : '';
+    const resolvedNote = extraDetails?.tilawahTierLabel
+      ? `Dibaca hari ini: ${extraDetails.tilawahTierLabel}${
+          extraDetails.tilawahNote ? ` (${extraDetails.tilawahNote})` : ''
+        }`
+      : (task.note || '') + fastingNoteStr;
 
     userCompletions[taskId] = {
       completed: true,
       xp: finalXp,
-      note: (task.note || '') + fastingNoteStr,
+      note: resolvedNote,
       isJamaah: extraDetails?.isJamaah,
+      ...(extraDetails?.tilawahTierId ? { tilawahTierId: extraDetails.tilawahTierId } : {}),
+      ...(extraDetails?.tilawahTierLabel ? { tilawahTierLabel: extraDetails.tilawahTierLabel } : {}),
       completedAt: new Date().toISOString()
     };
 
@@ -2200,7 +2242,9 @@ export default function App() {
               ...t,
               completed: true,
               xp: finalXp,
-              note: (t.note || '') + fastingNoteStr
+              note: resolvedNote,
+              ...(extraDetails?.tilawahTierId ? { tilawahTierId: extraDetails.tilawahTierId } : {}),
+              ...(extraDetails?.tilawahTierLabel ? { tilawahTierLabel: extraDetails.tilawahTierLabel } : {})
             }
           : t
       )

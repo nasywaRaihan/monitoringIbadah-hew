@@ -1799,7 +1799,7 @@ export default function AdminScreen({
                 <div className="p-2.5 rounded-xl bg-[#f1f3ff] border border-[#1b4332]/10 text-[11px] text-[#414844] flex items-start gap-2 leading-snug">
                   <span className="material-symbols-outlined text-[15px] text-[#00452c] shrink-0 mt-0.5">info</span>
                   <span>
-                    Tambahkan amalan khusus di luar <strong>Amalan Pasti Dept HX</strong> (Sholat 5 Waktu, Dzikir Pagi/Petang, Dhuha, Qiyamullail, Puasa Sunnah, &amp; Olahraga).
+                    Tambahkan amalan khusus di luar <strong>Amalan Pasti Dept HX</strong> (Sholat 5 Waktu, Dzikir Pagi/Petang, Dhuha, Qiyamullail, Puasa Sunnah, Tilawah Al-Qur&apos;an, &amp; Olahraga).
                   </span>
                 </div>
 
@@ -1826,14 +1826,14 @@ export default function AdminScreen({
                         <button
                           type="button"
                           onClick={() => {
-                            setNewIbadahTitle('Tilawah Al-Qur’an (One Day One Juz)');
-                            setNewIbadahCategory('Al-Qur’an');
-                            setNewIbadahTarget('Target tuntas 1 Juz per hari');
-                            setNewIbadahXp(20);
+                            setNewIbadahTitle('Dzikir Ba’da Shalat Fardhu');
+                            setNewIbadahCategory('Dzikir & Doa');
+                            setNewIbadahTarget('Dzikir & wirid rutin setelah shalat wajib');
+                            setNewIbadahXp(15);
                           }}
                           className="px-2.5 py-1 rounded-full text-[11px] font-medium bg-[#f1f3ff] hover:bg-[#c1ecd4] text-[#141b2b] transition-colors cursor-pointer"
                         >
-                          📖 Tilawah 1 Juz
+                          🤲 Dzikir Ba&apos;da Shalat
                         </button>
                         <button
                           type="button"

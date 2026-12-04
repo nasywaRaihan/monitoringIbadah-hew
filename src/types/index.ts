@@ -1,5 +1,20 @@
 export type TabType = 'worship' | 'recitation' | 'leaderboard' | 'admin' | 'dept-hx' | 'hq-admin' | 'students';
 
+export type TilawahTierId =
+  | 'kurang-1-lembar'
+  | '1-lembar'
+  | '2-lembar'
+  | '3-lembar'
+  | '4-lembar'
+  | '5-lembar-lebih';
+
+export interface TilawahTierConfig {
+  id: TilawahTierId;
+  label: string;
+  sublabel: string;
+  xp: number;
+}
+
 export interface DailyTask {
   id: string;
   title: string;
@@ -32,6 +47,10 @@ export interface DailyTask {
   isJamaah?: boolean;
   isFastingTask?: boolean;
   fastingType?: string;
+  isTilawahTask?: boolean;
+  tilawahTiers?: TilawahTierConfig[];
+  tilawahTierId?: TilawahTierId;
+  tilawahTierLabel?: string;
   isLateSubmission?: boolean;
   penaltyApplied?: number;
   completedAtDate?: string;
@@ -133,6 +152,8 @@ export interface DailyTaskCompletionRecord {
   xp?: number;
   note?: string;
   isJamaah?: boolean;
+  tilawahTierId?: TilawahTierId;
+  tilawahTierLabel?: string;
   completedAt?: string;
 }
 

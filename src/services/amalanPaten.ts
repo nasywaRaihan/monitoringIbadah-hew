@@ -1,6 +1,7 @@
 import { doc, setDoc } from 'firebase/firestore';
 import { db, safeFirestoreWrite } from './firebase';
 import { calculatePrayerTimes, DEFAULT_INDONESIAN_REGIONS, RegionLocation } from './prayerTimes';
+import { TilawahTierConfig, TilawahTierId } from '../types';
 
 export interface StandardAmalanHX {
   id: string;
@@ -12,11 +13,94 @@ export interface StandardAmalanHX {
   prayerId?: 'subuh' | 'zhuhur' | 'ashar' | 'maghrib' | 'isya' | 'dzikir-pagi' | 'sholat-dhuha' | 'dzikir-petang';
   timeWindowDescription: string;
   isFastingTask?: boolean;
+  isTilawahTask?: boolean;
+  tilawahTiers?: TilawahTierConfig[];
   isActive: boolean;
   recurrence: 'daily' | 'specific_days';
   penaltyLateXp?: number;
   note?: string;
   order: number;
+}
+
+export const DEFAULT_TILAWAH_TIERS: TilawahTierConfig[] = [
+  {
+    id: 'kurang-1-lembar',
+    label: 'Kurang dari 1 Lembar',
+    sublabel: '< 1 lembar (beberapa ayat / 1 halaman)',
+    xp: 5
+  },
+  {
+    id: '1-lembar',
+    label: '1 Lembar',
+    sublabel: '1 lembar (2 halaman mushaf)',
+    xp: 10
+  },
+  {
+    id: '2-lembar',
+    label: '2 Lembar',
+    sublabel: '2 lembar (4 halaman mushaf)',
+    xp: 15
+  },
+  {
+    id: '3-lembar',
+    label: '3 Lembar',
+    sublabel: '3 lembar (6 halaman mushaf)',
+    xp: 20
+  },
+  {
+    id: '4-lembar',
+    label: '4 Lembar',
+    sublabel: '4 lembar (8 halaman mushaf)',
+    xp: 25
+  },
+  {
+    id: '5-lembar-lebih',
+    label: '5 Lembar / Lebih',
+    sublabel: '≥ 5 lembar (10+ halaman mushaf)',
+    xp: 30
+  }
+];
+
+export function isTilawahAmalan(item?: {
+  id?: string;
+  title?: string;
+  isTilawahTask?: boolean;
+} | null): boolean {
+  if (!item) return false;
+  if (item.isTilawahTask) return true;
+  const idLower = (item.id || '').toLowerCase();
+  if (idLower.includes('paten-tilawah') || idLower === 'tilawah') return true;
+  const titleLower = (item.title || '').toLowerCase().trim();
+  return /^tilawah(\s+al[-\s']*qur['’]?an)?$/i.test(titleLower);
+}
+
+export function sanitizeTilawahTiers(rawTiers?: Partial<TilawahTierConfig>[] | null): TilawahTierConfig[] {
+  const rawList = Array.isArray(rawTiers) ? rawTiers : [];
+  return DEFAULT_TILAWAH_TIERS.map((defTier) => {
+    const found = rawList.find((t) => t && t.id === defTier.id);
+    const parsedXp = found && found.xp !== undefined ? Number(found.xp) : defTier.xp;
+    const safeXp = Number.isFinite(parsedXp) && parsedXp >= 1 ? Math.round(parsedXp * 100) / 100 : defTier.xp;
+    return {
+      id: defTier.id as TilawahTierId,
+      label: typeof found?.label === 'string' && found.label.trim() ? found.label.trim() : defTier.label,
+      sublabel: typeof found?.sublabel === 'string' && found.sublabel.trim() ? found.sublabel.trim() : defTier.sublabel,
+      xp: safeXp
+    };
+  });
+}
+
+export function getTilawahXpSummary(tiers?: TilawahTierConfig[]): {
+  minXp: number;
+  maxXp: number;
+  rangeText: string;
+} {
+  const safeTiers = sanitizeTilawahTiers(tiers);
+  const xps = safeTiers.map((t) => t.xp);
+  const minXp = Math.min(...xps);
+  const maxXp = Math.max(...xps);
+  const rangeText =
+    minXp === maxXp ? `+${formatXpValue(minXp)} XP` : `+${formatXpValue(minXp)}–${formatXpValue(maxXp)} XP`;
+  return { minXp, maxXp, rangeText };
 }
 
 export const FIVE_FARDHU_PRAYER_IDS = new Set(['subuh', 'zhuhur', 'ashar', 'maghrib', 'isya']);
@@ -237,6 +321,19 @@ export const DEFAULT_STANDARD_AMALAN_HX: StandardAmalanHX[] = [
     recurrence: 'daily',
     note: 'Aktivitas fisik menjaga kebugaran jasmani untuk kelancaran ibadah & bekerja. Bebas diisi dari pagi sampai malam tanpa batas waktu.',
     order: 11
+  },
+  {
+    id: 'paten-tilawah',
+    title: "Tilawah Al-Qur'an",
+    category: "Al-Qur'an & Tilawah",
+    baseXp: 10,
+    isTilawahTask: true,
+    tilawahTiers: DEFAULT_TILAWAH_TIERS,
+    timeWindowDescription: 'Sepanjang hari (pagi sampai malam, minimal 1x sehari)',
+    isActive: true,
+    recurrence: 'daily',
+    note: 'Membaca Al-Qur\'an harian. Poin XP berbeda sesuai jumlah lembar yang dibaca hari ini (< 1 lembar hingga ≥ 5 lembar).',
+    order: 12
   }
 ];
 
@@ -736,8 +833,11 @@ export function isTaskBeforePrayerPeriod(
 
   const idAndTitle = `${task.id || ''} ${task.title || ''}`.toLowerCase();
 
-  // Olahraga is all-day and never locked by prior prayer period
-  if (/\bolahraga\b|\bkebugaran\s+jasmani\b|paten-olahraga/i.test(idAndTitle)) {
+  // Olahraga & Tilawah are all-day and never locked by prior prayer period
+  if (
+    /\bolahraga\b|\bkebugaran\s+jasmani\b|paten-olahraga/i.test(idAndTitle) ||
+    isTilawahAmalan(task)
+  ) {
     return false;
   }
 
@@ -902,11 +1002,12 @@ export function resolveTaskPrayerId(
     input.timeWindowDescription || ''
   }`.toLowerCase();
 
-  // Olahraga & Kebugaran Jasmani, Puasa Sunnah, dan Qiyamullail tidak dibatasi jam shalat tertentu (bebas diisi pagi s/d malam)
+  // Olahraga & Kebugaran Jasmani, Puasa Sunnah, Qiyamullail, dan Tilawah tidak dibatasi jam shalat tertentu (bebas diisi pagi s/d malam)
   if (
     /\bolahraga\b|\bkebugaran\s+jasmani\b|paten-olahraga|\bpuasa\b|paten-puasa-sunnah|\bqiyamullail\b|\btahajjud\b|paten-qiyamullail/i.test(
       `${input.id || ''} ${input.title || ''}`
-    )
+    ) ||
+    isTilawahAmalan(input)
   ) {
     return undefined;
   }
@@ -1338,13 +1439,24 @@ export function checkFastingMatch(
 const STORAGE_KEY_PATEN = 'noorworship_standard_amalan_hx_v1';
 
 function sanitizeStandardAmalanItems(items: StandardAmalanHX[]): StandardAmalanHX[] {
-  return items.map((item, idx) => {
+  const sourceItems = [...items];
+  const defaultTilawah = DEFAULT_STANDARD_AMALAN_HX.find((d) => d.id === 'paten-tilawah');
+  if (defaultTilawah && !sourceItems.some((item) => isTilawahAmalan(item))) {
+    sourceItems.push({ ...defaultTilawah, tilawahTiers: sanitizeTilawahTiers(defaultTilawah.tilawahTiers) });
+  }
+
+  return sourceItems.map((item, idx) => {
     const isFardhu5 = isFiveDailyFardhuPrayer(item);
     const isOlahraga =
       item.id === 'paten-olahraga' ||
       /\bolahraga\b|\bkebugaran\s+jasmani\b/i.test(item.title || '');
-    const resolvedPrayerId = isOlahraga ? undefined : resolveTaskPrayerId(item);
-    const baseXpNum = Math.max(1, Number(item.baseXp) || 0);
+    const isTilawah = isTilawahAmalan(item);
+    const sanitizedTiers = isTilawah ? sanitizeTilawahTiers(item.tilawahTiers) : undefined;
+    const resolvedPrayerId = isOlahraga || isTilawah ? undefined : resolveTaskPrayerId(item);
+    const defaultTilawahBase = sanitizedTiers
+      ? sanitizedTiers.find((t) => t.id === '1-lembar')?.xp ?? sanitizedTiers[0]?.xp ?? 10
+      : 10;
+    const baseXpNum = isTilawah ? defaultTilawahBase : Math.max(1, Number(item.baseXp) || 0);
     const lateXpVal = Math.round(baseXpNum * 0.75 * 100) / 100;
     const updatedNote = item.note
       ? item.note
@@ -1360,7 +1472,7 @@ function sanitizeStandardAmalanItems(items: StandardAmalanHX[]): StandardAmalanH
         ? Number(item.jamaahBonusXp)
         : 5
       : undefined;
-    const penaltyVal = isOlahraga ? undefined : item.penaltyLateXp ? 25 : undefined;
+    const penaltyVal = isOlahraga || isTilawah ? undefined : item.penaltyLateXp ? 25 : undefined;
 
     return {
       id: String(item.id || `paten-${idx + 1}`),
@@ -1372,6 +1484,8 @@ function sanitizeStandardAmalanItems(items: StandardAmalanHX[]): StandardAmalanH
       prayerId: resolvedPrayerId,
       timeWindowDescription: updatedWindowDesc,
       isFastingTask: Boolean(item.isFastingTask),
+      isTilawahTask: isTilawah,
+      tilawahTiers: sanitizedTiers,
       isActive: item.isActive !== false,
       recurrence: item.recurrence === 'specific_days' ? 'specific_days' : 'daily',
       penaltyLateXp: penaltyVal,
@@ -1387,7 +1501,11 @@ export function getStoredStandardAmalan(): StandardAmalanHX[] {
     if (raw) {
       const parsed = JSON.parse(raw);
       if (Array.isArray(parsed) && parsed.length > 0) {
-        return sanitizeStandardAmalanItems(parsed);
+        const sanitized = sanitizeStandardAmalanItems(parsed);
+        if (!parsed.some((item) => isTilawahAmalan(item))) {
+          localStorage.setItem(STORAGE_KEY_PATEN, JSON.stringify(sanitized));
+        }
+        return sanitized;
       }
     }
   } catch (e) {
@@ -1411,10 +1529,9 @@ export function serializeStandardAmalanForFirestore(
 export function applyCloudStandardAmalan(items: StandardAmalanHX[]): StandardAmalanHX[] {
   const sanitized = sanitizeStandardAmalanItems(items);
   try {
-    const currentSanitized = getStoredStandardAmalan();
-    const currentJson = JSON.stringify(currentSanitized);
+    const rawStored = localStorage.getItem(STORAGE_KEY_PATEN);
     const nextJson = JSON.stringify(sanitized);
-    if (currentJson !== nextJson) {
+    if (rawStored !== nextJson) {
       localStorage.setItem(STORAGE_KEY_PATEN, nextJson);
       window.dispatchEvent(new Event('noorworship_standard_amalan_updated'));
     }
@@ -1563,7 +1680,8 @@ const KNOWN_PATEN_PHRASE_ALIASES: Record<string, string[]> = {
   'paten-sholat-dhuha': ['shalat dhuha'],
   'paten-qiyamullail': ['qiyamullail', 'shalat tahajjud', 'tahajjud', 'shalat malam', 'shalat witir'],
   'paten-puasa-sunnah': ['puasa sunnah', 'puasa senin', 'puasa kamis', 'puasa daud', 'ayyamul bidh', 'puasa arafah', 'puasa syawal'],
-  'paten-olahraga': ['olahraga', 'kebugaran jasmani', 'senam', 'jogging', 'lari pagi']
+  'paten-olahraga': ['olahraga', 'kebugaran jasmani', 'senam', 'jogging', 'lari pagi'],
+  'paten-tilawah': ['tilawah', 'tilawah al quran', 'tilawah quran', 'tadarus al quran']
 };
 
 const STOP_WORDS = new Set([

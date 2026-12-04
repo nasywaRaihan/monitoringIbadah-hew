@@ -1,5 +1,12 @@
 import React, { useState, useEffect, useMemo } from 'react';
-import { DailyTask, CommunityChallenge, ActiveUser, HalaqahAttendanceSession } from '../types';
+import {
+  DailyTask,
+  CommunityChallenge,
+  ActiveUser,
+  HalaqahAttendanceSession,
+  TilawahTierConfig,
+  TilawahTierId
+} from '../types';
 import { BRAND_ASSETS } from '../data/mockData';
 import {
   calculatePrayerTimes,
@@ -13,6 +20,8 @@ import {
   findConflictingStandardAmalan,
   FastingOption,
   isFiveDailyFardhuPrayer,
+  isTilawahAmalan,
+  getTilawahXpSummary,
   calculateTaskXpWithLatePolicy,
   formatXpValue,
   formatHijriDateIndonesian,
@@ -23,6 +32,7 @@ import {
 } from '../services/amalanPaten';
 import { MuraqabahConfirmModal } from './MuraqabahConfirmModal';
 import { FastingSelectionModal } from './FastingSelectionModal';
+import { TilawahSelectionModal } from './TilawahSelectionModal';
 import { StreakModal } from './StreakModal';
 import { PremiumInitialAvatar } from './PremiumInitialAvatar';
 import { hasUserCompletedIbadahToday } from '../services/streakService';
@@ -32,7 +42,14 @@ interface WorshipScreenProps {
   tasks: DailyTask[];
   onToggleTask: (
     taskId: string,
-    extraDetails?: { earnedXp?: number; fastingNote?: string; isJamaah?: boolean }
+    extraDetails?: {
+      earnedXp?: number;
+      fastingNote?: string;
+      isJamaah?: boolean;
+      tilawahTierId?: TilawahTierId;
+      tilawahTierLabel?: string;
+      tilawahNote?: string;
+    }
   ) => void;
   onAddTask?: (newTask: DailyTask) => void;
   onDeleteTask?: (taskId: string) => void;
@@ -439,15 +456,23 @@ export const WorshipScreen: React.FC<WorshipScreenProps> = ({
   const [newAmalanHalaqah, setNewAmalanHalaqah] = useState(activeUser.halaqah || 'Halaqah Al-Fajr');
   const [newAmalanXp, setNewAmalanXp] = useState<number>(15);
 
-  // --- MURAQABAH & FASTING SELECTION STATES ---
+  // --- MURAQABAH, FASTING & TILAWAH SELECTION STATES ---
   const [selectedTaskForConfirm, setSelectedTaskForConfirm] = useState<DailyTask | null>(null);
   const [showFastingModal, setShowFastingModal] = useState<boolean>(false);
+  const [showTilawahModal, setShowTilawahModal] = useState<boolean>(false);
   const [showMuraqabahModal, setShowMuraqabahModal] = useState<boolean>(false);
   const [selectedPrayerMode, setSelectedPrayerMode] = useState<'jamaah' | 'munfarid'>('jamaah');
   const [fastingNote, setFastingNote] = useState<string>('');
+  const [selectedTilawahTier, setSelectedTilawahTier] = useState<TilawahTierConfig | null>(null);
+  const [tilawahNote, setTilawahNote] = useState<string>('');
 
   const handleTaskClick = (task: DailyTask) => {
     if (task.completed) {
+      if (isTilawahAmalan(task)) {
+        setSelectedTaskForConfirm(task);
+        setShowTilawahModal(true);
+        return;
+      }
       onShowToast('Amalan yang telah dicentang tidak dapat dibatalkan (un-checklist) demi menjaga kejujuran mutaba\'ah.');
       return;
     }
@@ -477,6 +502,13 @@ export const WorshipScreen: React.FC<WorshipScreenProps> = ({
     setSelectedTaskForConfirm(task);
     setSelectedPrayerMode('jamaah');
     setFastingNote('');
+    setSelectedTilawahTier(null);
+    setTilawahNote('');
+
+    if (isTilawahAmalan(task)) {
+      setShowTilawahModal(true);
+      return;
+    }
 
     if (task.isFastingTask || task.title.toLowerCase().includes('puasa')) {
       setShowFastingModal(true);
@@ -498,14 +530,24 @@ export const WorshipScreen: React.FC<WorshipScreenProps> = ({
     setShowMuraqabahModal(true);
   };
 
+  const handleSelectTilawahTier = (tier: TilawahTierConfig, note?: string) => {
+    setShowTilawahModal(false);
+    setSelectedTilawahTier(tier);
+    setTilawahNote(note || '');
+    setShowMuraqabahModal(true);
+  };
+
   const handleConfirmMuraqabah = () => {
     if (!selectedTaskForConfirm) return;
     const task = selectedTaskForConfirm;
     const prayerStatus = evaluatePrayerWindow(task, new Date(), currentRegion);
     const isLate = prayerStatus.isLate;
 
+    const isTilawah = isTilawahAmalan(task) && Boolean(selectedTilawahTier);
     const isFardhuPrayer = isFiveDailyFardhuPrayer(task);
-    const baseTaskXp = Number(task.xp) || 15;
+    const baseTaskXp = isTilawah && selectedTilawahTier
+      ? Number(selectedTilawahTier.xp)
+      : Number(task.xp) || 15;
     const jamaahBonusXp = task.jamaahBonusXp !== undefined ? Number(task.jamaahBonusXp) : 5;
     const originalXp = isFardhuPrayer
       ? baseTaskXp + (selectedPrayerMode === 'jamaah' ? jamaahBonusXp : 0)
@@ -516,11 +558,20 @@ export const WorshipScreen: React.FC<WorshipScreenProps> = ({
     onToggleTask(task.id, {
       earnedXp,
       fastingNote: fastingNote || undefined,
-      isJamaah: isFardhuPrayer ? selectedPrayerMode === 'jamaah' : undefined
+      isJamaah: isFardhuPrayer ? selectedPrayerMode === 'jamaah' : undefined,
+      ...(isTilawah && selectedTilawahTier
+        ? {
+            tilawahTierId: selectedTilawahTier.id,
+            tilawahTierLabel: selectedTilawahTier.label,
+            tilawahNote: tilawahNote || undefined
+          }
+        : {})
     });
 
     setShowMuraqabahModal(false);
     setSelectedTaskForConfirm(null);
+    setSelectedTilawahTier(null);
+    setTilawahNote('');
   };
   const [newAmalanVerification, setNewAmalanVerification] = useState<'checklist' | 'setoran'>('checklist');
   const [newAmalanNote, setNewAmalanNote] = useState('');
@@ -1360,7 +1411,12 @@ export const WorshipScreen: React.FC<WorshipScreenProps> = ({
                       ) : (
                         <span className="text-xs text-[#414844]">{task.category}</span>
                       )}
-                      <span className="text-xs text-[#414844]">• +{formatXpValue(task.xp)} XP</span>
+                      <span className="text-xs text-[#414844]">
+                        •{' '}
+                        {!task.completed && isTilawahAmalan(task)
+                          ? getTilawahXpSummary(task.tilawahTiers).rangeText
+                          : `+${formatXpValue(task.xp)} XP`}
+                      </span>
                     </div>
                     {task.note && (
                       <p className="text-[11px] text-[#717973] mt-0.5 italic truncate">
@@ -1568,11 +1624,19 @@ export const WorshipScreen: React.FC<WorshipScreenProps> = ({
                     (t.title || '').toLowerCase().includes('istighfar') ||
                     (t.title || '').toLowerCase().includes('sholawat'))
               );
+              const tilawahTasks = baseTasks.filter(
+                (t) =>
+                  !isFiveDailyFardhuPrayer(t) &&
+                  !sunnahPrayerTasks.includes(t) &&
+                  !dzikirTasks.includes(t) &&
+                  isTilawahAmalan(t)
+              );
               const otherDailyTasks = baseTasks.filter(
                 (t) =>
                   !fardhuTasks.includes(t) &&
                   !sunnahPrayerTasks.includes(t) &&
-                  !dzikirTasks.includes(t)
+                  !dzikirTasks.includes(t) &&
+                  !tilawahTasks.includes(t)
               );
 
               const sumCompletedXp = (list: DailyTask[]) =>
@@ -1586,6 +1650,9 @@ export const WorshipScreen: React.FC<WorshipScreenProps> = ({
 
               const dzikirDone = dzikirTasks.filter((t) => t.completed);
               const dzikirXp = sumCompletedXp(dzikirTasks);
+
+              const tilawahDone = tilawahTasks.filter((t) => t.completed);
+              const tilawahXp = sumCompletedXp(tilawahTasks);
 
               const otherDailyDone = otherDailyTasks.filter((t) => t.completed);
               const otherDailyXp = sumCompletedXp(otherDailyTasks);
@@ -1676,6 +1743,21 @@ export const WorshipScreen: React.FC<WorshipScreenProps> = ({
                         (t) => `${t.title} (+${formatXpValue(t.xp)} XP)`
                       ),
                       emptyText: 'Belum ada dzikir pagi/petang yang diisi hari ini'
+                    },
+                    {
+                      key: 'tilawah-daily',
+                      icon: 'menu_book',
+                      iconColor: 'text-[#00452c]',
+                      title: "Tilawah Al-Qur'an (Hari Ini)",
+                      doneCount: tilawahDone.length,
+                      totalCount: tilawahTasks.length,
+                      earnedXp: tilawahXp,
+                      completedItems: tilawahDone.map((t) =>
+                        t.tilawahTierLabel
+                          ? `${t.tilawahTierLabel} (+${formatXpValue(t.xp)} XP)`
+                          : `${t.title} (+${formatXpValue(t.xp)} XP)`
+                      ),
+                      emptyText: 'Belum ada catatan tilawah Al-Qur\'an hari ini'
                     },
                     {
                       key: 'other-daily',
@@ -2334,6 +2416,19 @@ export const WorshipScreen: React.FC<WorshipScreenProps> = ({
         taskXp={selectedTaskForConfirm?.xp}
       />
 
+      {/* Modal Selection / Summary Tilawah Lembar */}
+      <TilawahSelectionModal
+        isOpen={showTilawahModal}
+        onClose={() => {
+          setShowTilawahModal(false);
+          if (selectedTaskForConfirm?.completed) {
+            setSelectedTaskForConfirm(null);
+          }
+        }}
+        task={selectedTaskForConfirm}
+        onSelectTilawahTier={handleSelectTilawahTier}
+      />
+
       {/* Modal Muraqabah Confirmation & Oath */}
       <MuraqabahConfirmModal
         isOpen={showMuraqabahModal}
@@ -2347,6 +2442,8 @@ export const WorshipScreen: React.FC<WorshipScreenProps> = ({
         selectedPrayerMode={selectedPrayerMode}
         onChangePrayerMode={setSelectedPrayerMode}
         fastingNote={fastingNote}
+        tilawahTier={selectedTilawahTier}
+        tilawahNote={tilawahNote}
         onConfirm={handleConfirmMuraqabah}
       />
 

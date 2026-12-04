@@ -1,5 +1,5 @@
 import React from 'react';
-import { DailyTask } from '../types';
+import { DailyTask, TilawahTierConfig } from '../types';
 import {
   PrayerWindowStatus,
   isFiveDailyFardhuPrayer,
@@ -15,6 +15,8 @@ interface MuraqabahConfirmModalProps {
   selectedPrayerMode: 'jamaah' | 'munfarid';
   onChangePrayerMode: (mode: 'jamaah' | 'munfarid') => void;
   fastingNote?: string;
+  tilawahTier?: TilawahTierConfig | null;
+  tilawahNote?: string;
   onConfirm: () => void;
 }
 
@@ -26,6 +28,8 @@ export const MuraqabahConfirmModal: React.FC<MuraqabahConfirmModalProps> = ({
   selectedPrayerMode,
   onChangePrayerMode,
   fastingNote,
+  tilawahTier,
+  tilawahNote,
   onConfirm
 }) => {
   if (!isOpen || !task) return null;
@@ -34,7 +38,10 @@ export const MuraqabahConfirmModal: React.FC<MuraqabahConfirmModalProps> = ({
   const isFardhuPrayer = isFiveDailyFardhuPrayer(task);
   const isLate = Boolean(prayerStatus?.isLate);
 
-  const baseTaskXp = Number(task.xp) || 15;
+  const baseTaskXp =
+    tilawahTier && Number.isFinite(tilawahTier.xp)
+      ? Number(tilawahTier.xp)
+      : Number(task.xp) || 15;
   const jamaahBonusXp = task.jamaahBonusXp !== undefined ? Number(task.jamaahBonusXp) : 5;
 
   // Calculate original & final XP (75% of original points when late)
@@ -205,6 +212,27 @@ export const MuraqabahConfirmModal: React.FC<MuraqabahConfirmModalProps> = ({
               <span className="font-bold block">Niat Shaum Sunnah:</span>
               <span className="text-[11px] text-[#414844] truncate block">{fastingNote}</span>
             </div>
+          </div>
+        )}
+
+        {/* Tilawah Tier Summary Display */}
+        {tilawahTier && (
+          <div className="p-3 rounded-2xl bg-[#e9fbf2] border border-[#00452c]/20 text-xs flex items-center justify-between gap-2.5 text-[#002114]">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <span className="material-symbols-outlined text-[20px] text-[#00452c] shrink-0">
+                menu_book
+              </span>
+              <div className="min-w-0">
+                <span className="font-bold block">Tilawah Hari Ini: {tilawahTier.label}</span>
+                <span className="text-[11px] text-[#414844] truncate block">
+                  {tilawahNote ? `${tilawahNote} · ` : ''}
+                  {tilawahTier.sublabel}
+                </span>
+              </div>
+            </div>
+            <span className="text-xs font-extrabold text-[#00452c] tabular-nums shrink-0">
+              +{formatXpValue(tilawahTier.xp)} XP
+            </span>
           </div>
         )}
 
