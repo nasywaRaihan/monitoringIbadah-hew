@@ -151,6 +151,7 @@ export interface ActiveUser {
   totalXp: number;
   streakDays: number;
   lastActiveDate?: string;
+  streakResetDate?: string;
   longestStreak?: number;
   activeDates?: string[];
   dailyCompletions?: Record<string, Record<string, DailyTaskCompletionRecord>>;

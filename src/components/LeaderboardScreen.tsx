@@ -5,6 +5,7 @@ import { LeaderboardUser, ActiveUser, HalaqahAttendanceSession } from '../types'
 import { DEFAULT_BASE_HALAQAHS, HalaqahDetail } from './HQAdminScreen';
 import { PremiumInitialAvatar } from './PremiumInitialAvatar';
 import { getUstadzTitle, formatSupervisorDisplayName } from '../services/ustadzTitle';
+import { evaluateStreakOnLoad } from '../services/streakService';
 
 interface LeaderboardScreenProps {
   userXp: number;
@@ -113,7 +114,11 @@ export const LeaderboardScreen: React.FC<LeaderboardScreenProps> = ({
       registeredUsers.forEach((u) => {
         if (u.role === 'member' && !LEGACY_DEMO_IDS.has(u.id) && !deletedIds.has(u.id)) {
           const effectiveHalaqah = overrides[u.id] !== undefined ? overrides[u.id] : u.halaqah;
-          map.set(u.id, { ...(map.get(u.id) || {}), ...u, halaqah: effectiveHalaqah });
+          const merged = { ...(map.get(u.id) || {}), ...u, halaqah: effectiveHalaqah };
+          map.set(u.id, {
+            ...merged,
+            streakDays: evaluateStreakOnLoad(merged).currentStreak
+          });
         }
       });
     }
@@ -122,7 +127,11 @@ export const LeaderboardScreen: React.FC<LeaderboardScreenProps> = ({
     liveUsers.forEach((u) => {
       if (u.role === 'member' && !LEGACY_DEMO_IDS.has(u.id) && !deletedIds.has(u.id)) {
         const effectiveHalaqah = overrides[u.id] !== undefined ? overrides[u.id] : u.halaqah;
-        map.set(u.id, { ...(map.get(u.id) || {}), ...u, halaqah: effectiveHalaqah });
+        const merged = { ...(map.get(u.id) || {}), ...u, halaqah: effectiveHalaqah };
+        map.set(u.id, {
+          ...merged,
+          streakDays: evaluateStreakOnLoad(merged).currentStreak
+        });
       }
     });
 

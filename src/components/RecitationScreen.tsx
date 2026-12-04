@@ -804,6 +804,9 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
     const audio = userAudioRef.current || new Audio(recordedAudioUrl);
     userAudioRef.current = audio;
     audio.src = recordedAudioUrl;
+    try {
+      audio.load();
+    } catch {}
 
     audio.ontimeupdate = () => {
       setUserAudioCurrentTime(audio.currentTime);
@@ -1047,7 +1050,12 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
             },
           });
         } catch (micErr) {
-          console.warn('Microphone permission request:', micErr);
+          console.warn('Microphone constraint request fallback:', micErr);
+          try {
+            stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+          } catch (basicMicErr) {
+            console.warn('Microphone basic permission request:', basicMicErr);
+          }
         }
       }
 
@@ -1287,11 +1295,6 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
       if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
         const stopPromise = mediaRecorderStopPromiseRef.current;
         try {
-          if (mediaRecorderRef.current.state === 'recording') {
-            try {
-              mediaRecorderRef.current.requestData();
-            } catch {}
-          }
           mediaRecorderRef.current.stop();
         } catch (e) {
           console.warn('MediaRecorder stop error:', e);
@@ -1299,7 +1302,7 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
         if (stopPromise) {
           await Promise.race([
             stopPromise,
-            new Promise<void>((resolve) => setTimeout(resolve, 1500)),
+            new Promise<void>((resolve) => setTimeout(resolve, 1800)),
           ]);
         }
       }
@@ -1396,13 +1399,17 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
 
         let transcriptForEval = capturedTranscript;
         let audioEndpointUnavailable = false;
+        let serverErrorMessage = '';
 
         // Evaluate recorded audio via /api/tilawah/evaluate-audio
         if (base64Audio) {
+          const controller = new AbortController();
+          const fetchTimeout = window.setTimeout(() => controller.abort(), 45000);
           try {
             const response = await fetch('/api/tilawah/evaluate-audio', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
+              signal: controller.signal,
               body: JSON.stringify({
                 audioBase64: base64Audio,
                 mimeType: audioMimeType,
@@ -1428,10 +1435,18 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
               }
             } else {
               audioEndpointUnavailable = true;
+              try {
+                const errPayload = await response.json();
+                if (typeof errPayload?.error === 'string') {
+                  serverErrorMessage = errPayload.error;
+                }
+              } catch {}
             }
           } catch (apiErr) {
             audioEndpointUnavailable = true;
             console.warn('Acoustic harakat API fallback to local evaluator:', apiErr);
+          } finally {
+            window.clearTimeout(fetchTimeout);
           }
         }
 
@@ -1441,7 +1456,9 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
         applyTranscriptEvaluation(transcriptForEval, duration);
         if (!transcriptForEval && audioEndpointUnavailable) {
           onShowToast(
-            '⚠️ Rekaman audio belum dapat terbaca server analisis suara. Periksa koneksi internet lalu coba rekam ulang.'
+            serverErrorMessage
+              ? `⚠️ Evaluasi audio belum terbaca: ${serverErrorMessage}`
+              : '⚠️ Rekaman audio belum dapat terbaca server analisis suara. Periksa koneksi internet lalu coba rekam ulang.'
           );
         }
       } finally {

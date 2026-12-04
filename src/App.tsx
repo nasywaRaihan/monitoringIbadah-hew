@@ -227,28 +227,52 @@ export default function App() {
         ? primary.totalXp
         : secondary.totalXp || 0
       : Math.max(primary.totalXp || 0, secondary.totalXp || 0);
+    const primaryReset = primary.streakResetDate || '';
+    const secondaryReset = secondary.streakResetDate || '';
+    const resolvedResetDate =
+      primaryReset >= secondaryReset
+        ? primary.streakResetDate || secondary.streakResetDate
+        : secondary.streakResetDate || primary.streakResetDate;
+    const primaryLast = primary.lastActiveDate || '';
+    const secondaryLast = secondary.lastActiveDate || '';
+
+    let resolvedInitialStreak: number;
+    if (primaryReset !== secondaryReset) {
+      resolvedInitialStreak =
+        primaryReset > secondaryReset ? (primary.streakDays || 0) : (secondary.streakDays || 0);
+    } else if (primaryLast !== secondaryLast) {
+      resolvedInitialStreak =
+        primaryLast > secondaryLast ? (primary.streakDays || 0) : (secondary.streakDays || 0);
+    } else {
+      resolvedInitialStreak = preferPrimaryXp
+        ? typeof primary.streakDays === 'number'
+          ? primary.streakDays
+          : secondary.streakDays || 0
+        : Math.max(primary.streakDays || 0, secondary.streakDays || 0);
+    }
+
     const candidateMerged: ActiveUser = {
       ...secondary,
       ...primary,
       totalXp: resolvedTotalXp,
-      streakDays: preferPrimaryXp
-        ? typeof primary.streakDays === 'number'
-          ? primary.streakDays
-          : secondary.streakDays || 0
-        : Math.max(primary.streakDays || 0, secondary.streakDays || 0),
+      streakDays: resolvedInitialStreak,
       longestStreak: Math.max(primary.longestStreak || 0, secondary.longestStreak || 0),
+      ...(resolvedResetDate ? { streakResetDate: resolvedResetDate } : {}),
       lastActiveDate:
-        (primary.lastActiveDate || '') >= (secondary.lastActiveDate || '')
+        primaryLast >= secondaryLast
           ? primary.lastActiveDate || secondary.lastActiveDate
           : secondary.lastActiveDate || primary.lastActiveDate,
       ...(mergedActiveDates.length > 0 ? { activeDates: mergedActiveDates } : {}),
       ...(mergedCompletions ? { dailyCompletions: mergedCompletions } : {})
     };
     const isHxRole = candidateMerged.role === 'dept-hx' || candidateMerged.role === 'hq-admin';
-    const evaluatedStreak = isHxRole ? 0 : evaluateStreakOnLoad(candidateMerged).currentStreak;
+    const evaluated = isHxRole ? null : evaluateStreakOnLoad(candidateMerged);
+    const evaluatedStreak = evaluated ? evaluated.currentStreak : 0;
+    const effectiveResetDate = evaluated?.streakResetDate || candidateMerged.streakResetDate;
     return {
       ...candidateMerged,
       streakDays: evaluatedStreak,
+      ...(effectiveResetDate ? { streakResetDate: effectiveResetDate } : {}),
       longestStreak: isHxRole
         ? 0
         : Math.max(candidateMerged.longestStreak || 0, evaluatedStreak)
@@ -936,13 +960,15 @@ export default function App() {
       hasEffectiveCompletions ? { [localTodayStr]: effectiveCompletions } : undefined
     );
 
-    // Sync to Firestore if cloud record either lacks today's valid completions OR has stale/contaminated entries for today
+    // Sync to Firestore if cloud record either lacks today's valid completions OR has stale/contaminated entries or outdated streak
     if (matched.role === 'member') {
       const cloudTodayRaw = matched.dailyCompletions?.[localTodayStr] || {};
       const cleanTodayMap = nextDailyCompletions?.[localTodayStr] || {};
       const cloudNeedsSync =
-        JSON.stringify(cloudTodayRaw) !== JSON.stringify(cleanTodayMap);
-      const sig = `${matched.id}:${localTodayStr}:${JSON.stringify(cleanTodayMap)}`;
+        JSON.stringify(cloudTodayRaw) !== JSON.stringify(cleanTodayMap) ||
+        mergedUser.streakDays !== matched.streakDays ||
+        (mergedUser.streakResetDate || '') !== (matched.streakResetDate || '');
+      const sig = `${matched.id}:${localTodayStr}:${mergedUser.streakDays}:${mergedUser.streakResetDate || ''}:${JSON.stringify(cleanTodayMap)}`;
       if (cloudNeedsSync && backfilledCloudCompletionSignatureRef.current !== sig) {
         backfilledCloudCompletionSignatureRef.current = sig;
         safeFirestoreWrite(
@@ -954,6 +980,7 @@ export default function App() {
                 totalXp: mergedUser.totalXp,
                 streakDays: mergedUser.streakDays,
                 longestStreak: mergedUser.longestStreak,
+                ...(mergedUser.streakResetDate ? { streakResetDate: mergedUser.streakResetDate } : {}),
                 lastActiveDate: mergedUser.lastActiveDate,
                 activeDates: mergedUser.activeDates
               })
@@ -965,6 +992,7 @@ export default function App() {
                   totalXp: mergedUser.totalXp,
                   streakDays: mergedUser.streakDays,
                   longestStreak: mergedUser.longestStreak,
+                  ...(mergedUser.streakResetDate ? { streakResetDate: mergedUser.streakResetDate } : {}),
                   lastActiveDate: mergedUser.lastActiveDate,
                   activeDates: mergedUser.activeDates
                 }),
@@ -982,6 +1010,7 @@ export default function App() {
       mergedUser.id !== activeUser.id ||
       mergedUser.totalXp !== activeUser.totalXp ||
       mergedUser.streakDays !== activeUser.streakDays ||
+      (mergedUser.streakResetDate || '') !== (activeUser.streakResetDate || '') ||
       mergedUser.halaqah !== activeUser.halaqah ||
       prevCompJson !== nextCompJson
     ) {
@@ -1336,13 +1365,29 @@ export default function App() {
     if (evaluated.currentStreak !== streakDays) {
       setStreakDays(evaluated.currentStreak);
     }
-    if (evaluated.currentStreak !== activeUser.streakDays) {
+    const nextResetDate = evaluated.streakResetDate || activeUser.streakResetDate || '';
+    if (
+      evaluated.currentStreak !== activeUser.streakDays ||
+      nextResetDate !== (activeUser.streakResetDate || '')
+    ) {
+      const streakPatch: Partial<ActiveUser> = {
+        streakDays: evaluated.currentStreak,
+        ...(nextResetDate ? { streakResetDate: nextResetDate } : {})
+      };
       setActiveUser((prev) => ({
         ...prev,
-        streakDays: evaluated.currentStreak
+        ...streakPatch
       }));
+      setRegisteredUsers((prev) =>
+        prev.map((u) => (u.id === activeUser.id ? { ...u, ...streakPatch } : u))
+      );
+      if (activeUser.role === 'member') {
+        safeFirestoreWrite(() =>
+          setDoc(doc(db, 'users', activeUser.id), sanitizeFirestoreData(streakPatch), { merge: true })
+        );
+      }
     }
-  }, [activeUser?.id, activeUser?.lastActiveDate, currentLocalTodayStr]);
+  }, [activeUser?.id, activeUser?.lastActiveDate, activeUser?.streakDays, activeUser?.streakResetDate, currentLocalTodayStr]);
 
   // Guard: Role-based strict tab enforcement
   useEffect(() => {
@@ -2179,6 +2224,7 @@ export default function App() {
       streakDays: isMonitoringHx ? 0 : streakResult.streakDays,
       longestStreak: isMonitoringHx ? 0 : streakResult.longestStreak,
       lastActiveDate: streakResult.lastActiveDate,
+      ...(streakResult.streakResetDate ? { streakResetDate: streakResult.streakResetDate } : {}),
       activeDates: streakResult.activeDates,
       dailyCompletions: updatedDailyCompletions,
       ...(isCheckingHaidTask
@@ -2211,6 +2257,7 @@ export default function App() {
             streakDays: streakResult.streakDays,
             longestStreak: streakResult.longestStreak,
             lastActiveDate: streakResult.lastActiveDate,
+            ...(streakResult.streakResetDate ? { streakResetDate: streakResult.streakResetDate } : {}),
             activeDates: streakResult.activeDates,
             dailyCompletions: updatedDailyCompletions,
             ...(isCheckingHaidTask
@@ -2378,6 +2425,7 @@ export default function App() {
               streakDays: studentStreak.streakDays,
               longestStreak: studentStreak.longestStreak,
               lastActiveDate: studentStreak.lastActiveDate,
+              ...(studentStreak.streakResetDate ? { streakResetDate: studentStreak.streakResetDate } : {}),
               activeDates: studentStreak.activeDates
             };
             setDoc(doc(db, 'users', targetStudentId), updatedStudent, { merge: true }).catch((e) => {
@@ -2402,6 +2450,7 @@ export default function App() {
         streakDays: streakResult.streakDays,
         longestStreak: streakResult.longestStreak,
         lastActiveDate: streakResult.lastActiveDate,
+        ...(streakResult.streakResetDate ? { streakResetDate: streakResult.streakResetDate } : {}),
         activeDates: streakResult.activeDates
       };
       setActiveUser(updatedUser);

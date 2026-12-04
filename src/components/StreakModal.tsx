@@ -20,7 +20,7 @@ export const StreakModal: React.FC<StreakModalProps> = ({
   if (!isOpen) return null;
 
   const weeklyDays = getWeeklyStreakDays(activeUser);
-  const isDoneToday = hasUserCompletedIbadahToday(activeUser.id) || activeUser.lastActiveDate === weeklyDays[weeklyDays.length - 1]?.dateStr;
+  const isDoneToday = hasUserCompletedIbadahToday(activeUser.id, activeUser) || activeUser.lastActiveDate === weeklyDays[weeklyDays.length - 1]?.dateStr;
   const longestStreak = Math.max(activeUser.longestStreak || streakDays, streakDays);
   const totalActiveDays = Math.max((activeUser.activeDates || []).length, streakDays > 0 ? 1 : 0);
 

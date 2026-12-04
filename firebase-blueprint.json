@@ -13,6 +13,7 @@
         "totalXp": { "type": "integer" },
         "streakDays": { "type": "integer" },
         "lastActiveDate": { "type": "string" },
+        "streakResetDate": { "type": "string" },
         "longestStreak": { "type": "integer" },
         "activeDates": { "type": "array" },
         "dailyCompletions": { "type": "object" },

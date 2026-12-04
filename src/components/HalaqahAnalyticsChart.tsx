@@ -11,7 +11,7 @@ import {
   Tooltip
 } from 'recharts';
 import { ActiveUser, HalaqahAttendanceSession } from '../types';
-import { getLocalDateString } from '../services/streakService';
+import { getLocalDateString, evaluateStreakOnLoad } from '../services/streakService';
 
 export interface HalaqahAnalyticsChartProps {
   users: ActiveUser[];
@@ -182,8 +182,8 @@ function computeUserDailyMaps(
     }
   });
 
-  // 5. Backfill contiguous streak days ending at lastActiveDate (or today) if streakDays > activeDates tail
-  const declaredStreak = Math.max(0, user.streakDays || 0);
+  // 5. Backfill contiguous streak days ending at lastActiveDate (or today) if evaluated streak > activeDates tail
+  const declaredStreak = Math.max(0, evaluateStreakOnLoad(user).currentStreak || 0);
   if (declaredStreak > 0) {
     const anchorDate = user.lastActiveDate || todayKey;
     for (let i = 0; i < declaredStreak; i++) {
