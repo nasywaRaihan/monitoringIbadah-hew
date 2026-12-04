@@ -2588,14 +2588,6 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
                     <span className="material-symbols-outlined text-[16px]">add_circle</span>
                     <span>Tambah Amalan</span>
                   </button>
-                  <button
-                    onClick={handleResetPatenToDefault}
-                    className="px-3 py-1.5 rounded-full bg-white/10 hover:bg-white/20 text-white text-xs font-semibold transition-all flex items-center gap-1 cursor-pointer"
-                    title={`Kembalikan ke susunan ${DEFAULT_STANDARD_AMALAN_HX.length} amalan standar`}
-                  >
-                    <span className="material-symbols-outlined text-[15px]">restart_alt</span>
-                    <span>Reset {DEFAULT_STANDARD_AMALAN_HX.length} Amalan</span>
-                  </button>
                 </div>
               </div>
 
@@ -2612,11 +2604,6 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
                 <span className="flex items-center gap-1">
                   <span className="material-symbols-outlined text-[16px]">alarm</span>
                   Kalkulasi Waktu Sholat Otomatis
-                </span>
-                <span>•</span>
-                <span className="flex items-center gap-1">
-                  <span className="material-symbols-outlined text-[16px]">sync</span>
-                  Sinkronisasi Checklist 2 Arah (Dzikir Pagi, Petang &amp; Olahraga)
                 </span>
                 <span>•</span>
                 <span className="flex items-center gap-1">
