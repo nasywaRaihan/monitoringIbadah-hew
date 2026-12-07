@@ -3663,78 +3663,6 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
                   </div>
                 </div>
 
-                {/* Selected Word Correction Detail Card */}
-                {selectedWord && (() => {
-                  const selIdx = currentAyah.words.findIndex((w) => w.id === selectedWord.id);
-                  const selEval = selIdx >= 0 ? evaluationJson.detail_kata[selIdx] : null;
-                  if (!selEval) return null;
-                  const selTajwid = selEval.daftar_tajwid || surahTajweedByWord[selIdx] || [];
-                  return (
-                    <div className="p-3.5 rounded-xl bg-[#f8f9ff] border border-[#00452c]/20 space-y-2">
-                      <div className="flex items-start justify-between gap-2 flex-wrap">
-                        <div className="flex items-center gap-2.5 flex-wrap">
-                          <span className="font-amiri text-2xl text-[#012d1d] leading-none" dir="rtl">
-                            {selEval.kata_target}
-                          </span>
-                          <span className="text-xs text-[#414844]">
-                            Terbaca:{' '}
-                            <span className="font-amiri text-base font-bold text-[#141b2b]" dir="rtl">
-                              {selEval.kata_terbaca}
-                            </span>
-                          </span>
-                          <span
-                            className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase ${
-                              selEval.status === 'benar'
-                                ? 'bg-[#c1ecd4] text-[#00452c]'
-                                : selEval.status === 'terlewat'
-                                ? 'bg-[#fed488] text-[#785a1a]'
-                                : 'bg-[#ffdad6] text-[#ba1a1a]'
-                            }`}
-                          >
-                            {selEval.status}
-                          </span>
-                        </div>
-                        <div className="flex items-center gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() => handlePlayIsolatedPhonetic(selectedWord)}
-                            disabled={isPlayingPhonetic}
-                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#012d1d] hover:bg-[#1b4332] text-white text-[11px] font-bold cursor-pointer"
-                          >
-                            <span className="material-symbols-outlined text-[14px]">volume_up</span>
-                            <span>Dengar Lafaz</span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setSelectedWord(null)}
-                            className="w-6 h-6 rounded-lg bg-white border border-[#1b4332]/15 text-[#414844] flex items-center justify-center cursor-pointer"
-                            aria-label="Tutup detail kata"
-                          >
-                            <span className="material-symbols-outlined text-[14px]">close</span>
-                          </button>
-                        </div>
-                      </div>
-                      <p className="text-xs text-[#141b2b] leading-relaxed">
-                        {selEval.catatan_kesalahan ||
-                          `Lafaz dan kaidah tajwid (${selEval.hukum_tajwid || 'Makhraj & Tartil'}) sudah terbaca dengan tepat.`}
-                      </p>
-                      {selTajwid.length > 0 && (
-                        <div className="flex flex-wrap gap-1">
-                          {selTajwid.map((rule, rIdx) => (
-                            <span
-                              key={`sel-${rule.name}-${rIdx}`}
-                              className={`inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold border ${rule.colorClass}`}
-                              title={rule.description}
-                            >
-                              {rule.name}
-                            </span>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-                  );
-                })()}
-
                 {/* Filter Bar for Word Evaluation Table */}
                 <div className="flex items-center justify-between gap-2 flex-wrap">
                   <div className="flex items-center gap-1.5">
@@ -3768,94 +3696,282 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
                   </span>
                 </div>
 
-                {/* Word-by-Word Evaluation & Tajwid Table (detail_kata) */}
+                {/* Word-by-Word Evaluation & Tajwid (Mobile Cards + Desktop Table) */}
                 <div className="rounded-xl border border-[#1b4332]/15 overflow-hidden">
-                  <div className="overflow-x-auto max-h-[420px] overflow-y-auto">
-                    <table className="w-full text-left border-collapse text-xs">
-                      <thead className="sticky top-0 z-10">
-                        <tr className="bg-[#f8f9ff] text-[#414844] border-b border-[#1b4332]/10 text-[11px]">
-                          <th className="py-2 px-3 font-bold w-10">#</th>
-                          <th className="py-2 px-3 font-bold text-right">Kata Target</th>
-                          <th className="py-2 px-3 font-bold text-right">Kata Terbaca</th>
-                          <th className="py-2 px-3 font-bold">Deteksi Hukum Tajwid</th>
-                          <th className="py-2 px-3 font-bold">Status</th>
-                          <th className="py-2 px-3 font-bold">Evaluasi Tajwid &amp; Makhraj</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-[#1b4332]/10">
-                        {evaluationJson.detail_kata.map((item, idx) => {
-                          if (filterMode === 'needs-correction' && item.status === 'benar') return null;
-                          if (filterMode === 'fluent' && item.status !== 'benar') return null;
-                          const tajwidRules = item.daftar_tajwid || surahTajweedByWord[idx] || [];
-                          const targetWordObj = evaluatedWords[idx] || currentAyah.words[idx];
-                          const isRowSelected = selectedWord && targetWordObj && selectedWord.id === targetWordObj.id;
-                          return (
-                            <tr
-                              key={`${item.kata_target}-${idx}`}
-                              onClick={() => {
-                                if (targetWordObj) {
-                                  setSelectedWord((prev) =>
-                                    prev?.id === targetWordObj.id ? null : targetWordObj
-                                  );
-                                }
-                              }}
-                              className={`cursor-pointer transition-colors ${
-                                isRowSelected
-                                  ? 'ring-2 ring-inset ring-[#00452c] bg-[#c1ecd4]/25'
-                                  : item.status === 'benar'
-                                  ? 'bg-white hover:bg-[#f8f9ff]'
+                  <div className="max-h-[540px] md:max-h-[420px] overflow-y-auto md:overflow-x-auto">
+                    {(() => {
+                      const visibleRows = evaluationJson.detail_kata
+                        .map((item, idx) => ({ item, idx }))
+                        .filter(({ item }) => {
+                          if (filterMode === 'needs-correction' && item.status === 'benar') return false;
+                          if (filterMode === 'fluent' && item.status !== 'benar') return false;
+                          return true;
+                        });
+
+                      if (visibleRows.length === 0) {
+                        return (
+                          <div className="py-8 px-4 text-center bg-[#f8f9ff]/60 space-y-1">
+                            <span className="material-symbols-outlined text-[24px] text-[#00452c]">
+                              task_alt
+                            </span>
+                            <p className="text-xs font-semibold text-[#141b2b]">
+                              Tidak ada kata pada kategori filter ini
+                            </p>
+                            <p className="text-[11px] text-[#414844]">
+                              Pilih filter &quot;Semua Kata&quot; untuk melihat seluruh rincian ayat.
+                            </p>
+                          </div>
+                        );
+                      }
+
+                      return (
+                        <>
+                          {/* Mobile View: Per-Row Card Layout */}
+                          <div className="md:hidden p-2.5 space-y-2.5 bg-[#f8f9ff]/70">
+                            {visibleRows.map(({ item, idx }) => {
+                              const tajwidRules = item.daftar_tajwid || surahTajweedByWord[idx] || [];
+                              const targetWordObj = evaluatedWords[idx] || currentAyah.words[idx];
+                              const isRowSelected =
+                                selectedWord && targetWordObj && selectedWord.id === targetWordObj.id;
+                              const statusMeta =
+                                item.status === 'benar'
+                                  ? {
+                                      label: 'Benar',
+                                      icon: 'check_circle',
+                                      badgeClass: 'bg-[#c1ecd4]/75 text-[#00452c]',
+                                      cardClass: 'bg-white border-[#1b4332]/12 hover:bg-[#f8f9ff]',
+                                      readBoxClass: 'bg-[#f8f9ff] border-[#1b4332]/10 text-[#141b2b]'
+                                    }
                                   : item.status === 'terlewat'
-                                  ? 'bg-[#fff8ec] hover:bg-[#fef1d8]'
-                                  : 'bg-[#fff5f4] hover:bg-[#ffe9e6]'
-                              }`}
-                            >
-                              <td className="py-2 px-3 font-semibold text-[#414844]">{idx + 1}</td>
-                              <td className="py-2 px-3 font-amiri text-lg text-[#012d1d] text-right" dir="rtl">
-                                {item.kata_target}
-                              </td>
-                              <td className="py-2 px-3 font-amiri text-lg text-[#141b2b] text-right" dir="rtl">
-                                {item.kata_terbaca}
-                              </td>
-                              <td className="py-2 px-3">
-                                <div className="flex flex-wrap gap-1">
-                                  {tajwidRules.map((rule, rIdx) => (
-                                    <span
-                                      key={`${rule.name}-${rIdx}`}
-                                      className={`inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold border ${rule.colorClass}`}
-                                      title={rule.description}
-                                    >
-                                      {rule.name}
-                                    </span>
-                                  ))}
-                                </div>
-                              </td>
-                              <td className="py-2 px-3">
-                                <span
-                                  className={`inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold uppercase ${
-                                    item.status === 'benar'
-                                      ? 'bg-[#c1ecd4] text-[#00452c]'
-                                      : item.status === 'terlewat'
-                                      ? 'bg-[#fed488] text-[#785a1a]'
-                                      : 'bg-[#ffdad6] text-[#ba1a1a]'
+                                  ? {
+                                      label: 'Terlewat',
+                                      icon: 'warning',
+                                      badgeClass: 'bg-[#fed488]/65 text-[#785a1a]',
+                                      cardClass: 'bg-[#fff8ec]/75 border-[#fed488] hover:bg-[#fef1d8]/80',
+                                      readBoxClass: 'bg-[#fed488]/25 border-[#785a1a]/20 text-[#785a1a]'
+                                    }
+                                  : {
+                                      label: 'Salah',
+                                      icon: 'error',
+                                      badgeClass: 'bg-[#ffdad6]/85 text-[#ba1a1a]',
+                                      cardClass: 'bg-[#fff5f4]/80 border-[#ba1a1a]/25 hover:bg-[#ffe9e6]/80',
+                                      readBoxClass: 'bg-[#ffdad6]/40 border-[#ba1a1a]/25 text-[#ba1a1a]'
+                                    };
+
+                              return (
+                                <button
+                                  key={`mobile-${item.kata_target}-${idx}`}
+                                  type="button"
+                                  onClick={() => {
+                                    if (targetWordObj) {
+                                      setSelectedWord((prev) =>
+                                        prev?.id === targetWordObj.id ? null : targetWordObj
+                                      );
+                                    }
+                                  }}
+                                  className={`w-full text-left rounded-xl border p-3.5 space-y-3 transition-colors cursor-pointer ${
+                                    isRowSelected
+                                      ? 'ring-2 ring-[#00452c] bg-[#eff7f3]/75 border-[#00452c]/30'
+                                      : statusMeta.cardClass
                                   }`}
                                 >
-                                  {item.status}
-                                </span>
-                              </td>
-                              <td className="py-2 px-3 text-xs text-[#414844]">
-                                {item.catatan_kesalahan ? (
-                                  <span>{item.catatan_kesalahan}</span>
-                                ) : (
-                                  <span className="text-[#00452c] font-medium">
-                                    Lafaz &amp; kaidah {item.hukum_tajwid || 'tajwid'} sudah tepat
-                                  </span>
-                                )}
-                              </td>
-                            </tr>
-                          );
-                        })}
-                      </tbody>
-                    </table>
+                                  {/* Card Header: Number + Status + Tap Action Hint */}
+                                  <div className="flex items-center justify-between gap-2 pb-2 border-b border-[#1b4332]/10">
+                                    <div className="flex items-center gap-2">
+                                      <span className="text-xs font-bold text-[#414844] tabular-nums">
+                                        #{idx + 1}
+                                      </span>
+                                      <span
+                                        className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-bold ${statusMeta.badgeClass}`}
+                                      >
+                                        <span className="material-symbols-outlined text-[13px]">
+                                          {statusMeta.icon}
+                                        </span>
+                                        <span>{statusMeta.label}</span>
+                                      </span>
+                                    </div>
+                                    <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#00452c]">
+                                      <span className="material-symbols-outlined text-[15px]">
+                                        volume_up
+                                      </span>
+                                      <span>{isRowSelected ? 'Terpilih' : 'Dengar'}</span>
+                                    </span>
+                                  </div>
+
+                                  {/* Kata Target vs Kata Terbaca */}
+                                  <div className="grid grid-cols-2 gap-2">
+                                    <div className="rounded-lg bg-[#f8f9ff] border border-[#1b4332]/10 px-2.5 py-2">
+                                      <span className="block text-[10px] font-semibold uppercase tracking-wide text-[#414844]">
+                                        Kata Target
+                                      </span>
+                                      <p
+                                        className="font-amiri text-xl leading-relaxed text-[#012d1d] text-right mt-0.5"
+                                        dir="rtl"
+                                      >
+                                        {item.kata_target}
+                                      </p>
+                                    </div>
+                                    <div className={`rounded-lg border px-2.5 py-2 ${statusMeta.readBoxClass}`}>
+                                      <span className="block text-[10px] font-semibold uppercase tracking-wide text-[#414844]">
+                                        Kata Terbaca
+                                      </span>
+                                      {item.kata_terbaca === '-' ? (
+                                        <p className="text-xs font-semibold text-[#785a1a] mt-2 text-right">
+                                          Tidak terbaca (-)
+                                        </p>
+                                      ) : (
+                                        <p
+                                          className="font-amiri text-xl leading-relaxed text-right mt-0.5"
+                                          dir="rtl"
+                                        >
+                                          {item.kata_terbaca}
+                                        </p>
+                                      )}
+                                    </div>
+                                  </div>
+
+                                  {/* Deteksi Hukum Tajwid */}
+                                  <div className="space-y-1">
+                                    <span className="block text-[10px] font-bold uppercase tracking-wide text-[#414844]">
+                                      Deteksi Hukum Tajwid
+                                    </span>
+                                    {tajwidRules.length > 0 ? (
+                                      <div className="flex flex-wrap gap-1.5">
+                                        {tajwidRules.map((rule, rIdx) => (
+                                          <span
+                                            key={`m-${rule.name}-${rIdx}`}
+                                            className={`inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-bold border ${rule.colorClass}`}
+                                            title={rule.description}
+                                          >
+                                            {rule.name}
+                                          </span>
+                                        ))}
+                                      </div>
+                                    ) : (
+                                      <p className="text-xs text-[#414844]">
+                                        {item.hukum_tajwid || 'Makhraj & Tartil Dasar'}
+                                      </p>
+                                    )}
+                                  </div>
+
+                                  {/* Evaluasi Tajwid & Makhraj */}
+                                  <div className="pt-2 border-t border-[#1b4332]/10 space-y-0.5">
+                                    <span className="block text-[10px] font-bold uppercase tracking-wide text-[#414844]">
+                                      Evaluasi Tajwid &amp; Makhraj
+                                    </span>
+                                    {item.catatan_kesalahan ? (
+                                      <p className="text-xs text-[#141b2b] leading-relaxed">
+                                        {item.catatan_kesalahan}
+                                      </p>
+                                    ) : (
+                                      <p className="text-xs text-[#00452c] font-medium leading-relaxed">
+                                        Lafaz &amp; kaidah {item.hukum_tajwid || 'tajwid'} sudah tepat
+                                      </p>
+                                    )}
+                                  </div>
+                                </button>
+                              );
+                            })}
+                          </div>
+
+                          {/* Desktop View: Full Table */}
+                          <div className="hidden md:block">
+                            <table className="w-full text-left border-collapse text-xs">
+                              <thead className="sticky top-0 z-10">
+                                <tr className="bg-[#f8f9ff] text-[#414844] border-b border-[#1b4332]/10 text-[11px]">
+                                  <th className="py-2.5 px-3 font-bold w-10">#</th>
+                                  <th className="py-2.5 px-3 font-bold text-right">Kata Target</th>
+                                  <th className="py-2.5 px-3 font-bold text-right">Kata Terbaca</th>
+                                  <th className="py-2.5 px-3 font-bold">Deteksi Hukum Tajwid</th>
+                                  <th className="py-2.5 px-3 font-bold">Status</th>
+                                  <th className="py-2.5 px-3 font-bold">Evaluasi Tajwid &amp; Makhraj</th>
+                                </tr>
+                              </thead>
+                              <tbody className="divide-y divide-[#1b4332]/10">
+                                {visibleRows.map(({ item, idx }) => {
+                                  const tajwidRules = item.daftar_tajwid || surahTajweedByWord[idx] || [];
+                                  const targetWordObj = evaluatedWords[idx] || currentAyah.words[idx];
+                                  const isRowSelected =
+                                    selectedWord && targetWordObj && selectedWord.id === targetWordObj.id;
+                                  return (
+                                    <tr
+                                      key={`${item.kata_target}-${idx}`}
+                                      onClick={() => {
+                                        if (targetWordObj) {
+                                          setSelectedWord((prev) =>
+                                            prev?.id === targetWordObj.id ? null : targetWordObj
+                                          );
+                                        }
+                                      }}
+                                      className={`cursor-pointer transition-colors ${
+                                        isRowSelected
+                                          ? 'ring-2 ring-inset ring-[#00452c] bg-[#c1ecd4]/25'
+                                          : item.status === 'benar'
+                                          ? 'bg-white hover:bg-[#f8f9ff]'
+                                          : item.status === 'terlewat'
+                                          ? 'bg-[#fff8ec] hover:bg-[#fef1d8]'
+                                          : 'bg-[#fff5f4] hover:bg-[#ffe9e6]'
+                                      }`}
+                                    >
+                                      <td className="py-2.5 px-3 font-semibold text-[#414844] tabular-nums">
+                                        {idx + 1}
+                                      </td>
+                                      <td className="py-2.5 px-3 font-amiri text-lg text-[#012d1d] text-right" dir="rtl">
+                                        {item.kata_target}
+                                      </td>
+                                      <td className="py-2.5 px-3 font-amiri text-lg text-[#141b2b] text-right" dir="rtl">
+                                        {item.kata_terbaca}
+                                      </td>
+                                      <td className="py-2.5 px-3">
+                                        {tajwidRules.length > 0 ? (
+                                          <div className="flex flex-wrap gap-1">
+                                            {tajwidRules.map((rule, rIdx) => (
+                                              <span
+                                                key={`${rule.name}-${rIdx}`}
+                                                className={`inline-flex items-center px-2 py-0.5 rounded-md text-[10px] font-bold border ${rule.colorClass}`}
+                                                title={rule.description}
+                                              >
+                                                {rule.name}
+                                              </span>
+                                            ))}
+                                          </div>
+                                        ) : (
+                                          <span className="text-[11px] text-[#414844]">
+                                            {item.hukum_tajwid || 'Makhraj & Tartil Dasar'}
+                                          </span>
+                                        )}
+                                      </td>
+                                      <td className="py-2.5 px-3">
+                                        <span
+                                          className={`inline-flex items-center px-2 py-0.5 rounded-md text-[10px] font-bold uppercase ${
+                                            item.status === 'benar'
+                                              ? 'bg-[#c1ecd4] text-[#00452c]'
+                                              : item.status === 'terlewat'
+                                              ? 'bg-[#fed488] text-[#785a1a]'
+                                              : 'bg-[#ffdad6] text-[#ba1a1a]'
+                                          }`}
+                                        >
+                                          {item.status}
+                                        </span>
+                                      </td>
+                                      <td className="py-2.5 px-3 text-xs text-[#414844]">
+                                        {item.catatan_kesalahan ? (
+                                          <span>{item.catatan_kesalahan}</span>
+                                        ) : (
+                                          <span className="text-[#00452c] font-medium">
+                                            Lafaz &amp; kaidah {item.hukum_tajwid || 'tajwid'} sudah tepat
+                                          </span>
+                                        )}
+                                      </td>
+                                    </tr>
+                                  );
+                                })}
+                              </tbody>
+                            </table>
+                          </div>
+                        </>
+                      );
+                    })()}
                   </div>
                 </div>
 
