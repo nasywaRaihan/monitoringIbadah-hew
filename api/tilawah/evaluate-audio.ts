@@ -33,6 +33,7 @@ async function withTimeout<T>(promise: Promise<T>, ms: number, label: string): P
 interface ServerlessReq {
   method?: string;
   body?: unknown;
+  [Symbol.asyncIterator]?: () => AsyncIterator<Uint8Array | string>;
 }
 
 interface ServerlessRes {
@@ -42,13 +43,48 @@ interface ServerlessRes {
   end: (chunk?: string) => void;
 }
 
+async function readParsedJsonBody(req: ServerlessReq): Promise<Record<string, unknown>> {
+  if (req.body && typeof req.body === 'object') {
+    return req.body as Record<string, unknown>;
+  }
+  if (typeof req.body === 'string') {
+    try {
+      return JSON.parse(req.body);
+    } catch {
+      return {};
+    }
+  }
+  if (typeof req[Symbol.asyncIterator] === 'function') {
+    try {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req as AsyncIterable<Uint8Array | string>) {
+        chunks.push(typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : Buffer.from(chunk));
+      }
+      const raw = Buffer.concat(chunks).toString('utf8').trim();
+      if (raw) {
+        return JSON.parse(raw);
+      }
+    } catch {
+      return {};
+    }
+  }
+  return {};
+}
+
 export default async function handler(req: ServerlessReq, res: ServerlessRes) {
   res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
 
   if (req.method === 'OPTIONS') {
     res.status(204).end();
+    return;
+  }
+
+  if (req.method === 'GET') {
+    const proc = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process;
+    const hasKey = Boolean(proc?.env?.GEMINI_API_KEY);
+    res.status(200).json({ ok: true, endpoint: 'tilawah-evaluate-audio', hasKey });
     return;
   }
 
@@ -58,16 +94,7 @@ export default async function handler(req: ServerlessReq, res: ServerlessRes) {
   }
 
   try {
-    let parsedBody: Record<string, unknown> = {};
-    if (typeof req.body === 'string') {
-      try {
-        parsedBody = JSON.parse(req.body);
-      } catch {
-        parsedBody = {};
-      }
-    } else if (req.body && typeof req.body === 'object') {
-      parsedBody = req.body as Record<string, unknown>;
-    }
+    const parsedBody = await readParsedJsonBody(req);
 
     const {
       audioBase64,
@@ -147,7 +174,7 @@ export default async function handler(req: ServerlessReq, res: ServerlessRes) {
             ],
           },
         }),
-        10000,
+        7000,
         'v1beta:transcribe'
       );
       sttText = (blindSttResp.text ?? '').trim();
