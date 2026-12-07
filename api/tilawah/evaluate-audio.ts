@@ -1,7 +1,8 @@
 import { GoogleGenAI, Type, ThinkingLevel } from '@google/genai';
 
 function getAiClient(apiVersion?: string): GoogleGenAI | null {
-  const apiKey = process.env.GEMINI_API_KEY;
+  const proc = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process;
+  const apiKey = proc?.env?.GEMINI_API_KEY;
   if (!apiKey) return null;
   return new GoogleGenAI({
     apiKey,
