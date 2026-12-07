@@ -56,6 +56,15 @@ import { SecuritySettingsModal } from './SecuritySettingsModal';
 import { getUstadzPinsMap, addSecurityAuditLog } from '../services/securityService';
 import { getUstadzTitle, formatSupervisorDisplayName, isMemberUnderUstadzah } from '../services/ustadzTitle';
 import { HalaqahAnalyticsChart } from './HalaqahAnalyticsChart';
+import {
+  ensureUserYearlyScoreCycle,
+  getUserCurrentYearXp,
+  getUserLifetimeXp,
+  getUserXpForPeriod,
+  getAvailableHistoryMonths,
+  formatMonthKeyIndonesian,
+  getCurrentCalendarYear
+} from '../services/scorePeriodService';
 
 export interface HalaqahDetail {
   id: string;
@@ -451,6 +460,58 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
 
   // Global Broadcast State (HQ)
   const [globalBroadcastText, setGlobalBroadcastText] = useState('');
+  const [selectedGlobalTemplate, setSelectedGlobalTemplate] = useState<string | null>(null);
+  const [globalBroadcastTarget, setGlobalBroadcastTarget] = useState<'all' | 'admin' | 'member'>('all');
+
+  const getHxMaklumatTemplates = (target: 'all' | 'admin' | 'member') => {
+    const addressee =
+      target === 'admin'
+        ? 'seluruh Ustadz/ah Pembimbing'
+        : target === 'member'
+        ? 'seluruh karyawan'
+        : 'seluruh Ustadz/ah Pembimbing dan karyawan';
+
+    return [
+      {
+        id: 'kebijakan-hx',
+        label: 'Kebijakan & Edaran HX',
+        icon: 'policy',
+        text: `Assalamu'alaikum warahmatullahi wabarakatuh. Departemen Human Experience (HX) menginformasikan pemberlakuan kebijakan/edaran [Judul Kebijakan] mulai [Tanggal Berlaku] untuk ${addressee}. Mohon menjadi perhatian bersama. Jazakumullahu khairan.`
+      },
+      {
+        id: 'evaluasi-hx',
+        label: 'Batas Rekap & Evaluasi',
+        icon: 'analytics',
+        text: `Assalamu'alaikum warahmatullahi wabarakatuh. Diinformasikan kepada ${addressee} bahwa batas akhir pengisian serta rekap evaluasi mutaba'ah & presensi periode [Bulan/Pekan] adalah pada [Hari/Tanggal], pukul [Jam] WIB. Mohon memastikan seluruh data telah lengkap.`
+      },
+      {
+        id: 'amalan-hx',
+        label: 'Pembaruan Amalan & XP',
+        icon: 'tune',
+        text: `Assalamu'alaikum warahmatullahi wabarakatuh. Departemen Human Experience (HX) menyampaikan informasi bagi ${addressee} mengenai pembaruan ketentuan Amalan Pasti / bobot poin XP berupa [Detail Pembaruan] yang berlaku efektif mulai [Tanggal]. Semoga semakin memotivasi istiqamah ibadah kita.`
+      },
+      {
+        id: 'agenda-pusat',
+        label: 'Agenda Resmi Pusat',
+        icon: 'corporate_fare',
+        text: `Assalamu'alaikum warahmatullahi wabarakatuh. Departemen Human Experience (HX) mengundang ${addressee} untuk menghadiri agenda pusat [Nama Kegiatan] pada [Hari/Tanggal], pukul [Jam] WIB di [Lokasi/Link]. Kehadiran Bapak/Ibu sangat diharapkan.`
+      },
+      {
+        id: 'akun-nik',
+        label: target === 'admin' ? 'Koordinasi Pembimbing' : 'Info Akun & NIK',
+        icon: target === 'admin' ? 'shield_person' : 'badge',
+        text:
+          target === 'admin'
+            ? `Assalamu'alaikum warahmatullahi wabarakatuh. Departemen Human Experience (HX) mengajak ${addressee} untuk berkoordinasi terkait [Topik Pendampingan Halaqah / Verifikasi Presensi] sebelum [Hari/Tanggal]. Apabila ada kendala di halaqah ampuan, silakan hubungi tim Dept HX.`
+            : `Assalamu'alaikum warahmatullahi wabarakatuh. Departemen Human Experience (HX) mengingatkan ${addressee} terkait pengelolaan akun [Detail Informasi, misal: login menggunakan NIK perusahaan / pembaruan data halaqah]. Apabila terdapat kendala akses, silakan hubungi tim Dept HX.`
+      }
+    ];
+  };
+
+  const deptHxMaklumatTemplates = useMemo(
+    () => getHxMaklumatTemplates(globalBroadcastTarget),
+    [globalBroadcastTarget]
+  );
 
   const handleGlobalBroadcast = async () => {
     const text = globalBroadcastText.trim();
@@ -460,21 +521,40 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
     }
 
     const batchId = `global-broadcast-${Date.now()}`;
+    const notifTitle =
+      globalBroadcastTarget === 'admin'
+        ? 'Maklumat Dept HX (Khusus Ustadz/ah)'
+        : globalBroadcastTarget === 'member'
+        ? 'Maklumat Dept HX (Khusus Karyawan)'
+        : 'Maklumat Pusat Dept HX';
 
-    // Push a single global notification document so every user sees it without wasting N writes
+    // Push a single notification document filtered cleanly by targetRole
     await pushNotification({
-      isGlobal: true,
+      isGlobal: globalBroadcastTarget === 'all',
+      targetRole: globalBroadcastTarget,
       senderName: 'Dept HX Pusat',
-      title: 'Maklumat Pusat Dept HX',
+      title: notifTitle,
       message: text,
       type: 'broadcast',
       batchId,
     });
 
-    onShowToast(
-      `📢 Maklumat berhasil disiarkan ke seluruh ${halaqahGroups.length} lingkaran halaqah (${allRecitersList.length} karyawan & ${allUstadzList.length} ustadz/ah)!`
-    );
+    if (globalBroadcastTarget === 'admin') {
+      onShowToast(
+        `📢 Maklumat khusus berhasil disiarkan kepada seluruh Ustadz/ah Pembimbing (${allUstadzList.length} pembimbing)!`
+      );
+    } else if (globalBroadcastTarget === 'member') {
+      onShowToast(
+        `📢 Maklumat khusus berhasil disiarkan kepada seluruh Karyawan (${allRecitersList.length} karyawan)!`
+      );
+    } else {
+      onShowToast(
+        `📢 Maklumat berhasil disiarkan ke seluruh ${halaqahGroups.length} lingkaran halaqah (${allRecitersList.length} karyawan & ${allUstadzList.length} ustadz/ah)!`
+      );
+    }
     setGlobalBroadcastText('');
+    setSelectedGlobalTemplate(null);
+    setGlobalBroadcastTarget('all');
     setShowBroadcastModal(false);
   };
 
@@ -1322,12 +1402,17 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
               ? userHalaqahOverrides[u.id]
               : u.halaqah || 'Tanpa Halaqah';
           const assignedHalaqah = isHalaqahDeleted(rawHalaqah) ? 'Tanpa Halaqah' : rawHalaqah;
+          const normalizedUser = ensureUserYearlyScoreCycle(u).user;
           const candidate = {
             id: u.id,
             name: u.name,
             avatar: u.avatar,
             halaqah: assignedHalaqah,
-            totalXp: u.totalXp || 0,
+            totalXp: normalizedUser.totalXp,
+            scoreYear: normalizedUser.scoreYear,
+            lifetimeXp: getUserLifetimeXp(normalizedUser, activeAttendanceSessions),
+            yearlyXpHistory: normalizedUser.yearlyXpHistory,
+            monthlyXpHistory: normalizedUser.monthlyXpHistory,
             streakDays: u.streakDays || 0,
             tajweedAcc: 0,
             role: u.role,
@@ -1413,6 +1498,13 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
     });
   }, [allStudentsList, allHalaqahPresets, deletedHalaqahNames]);
 
+  const availableHistoryMonths = useMemo(
+    () => getAvailableHistoryMonths(allStudentsList as ActiveUser[], activeAttendanceSessions),
+    [allStudentsList, activeAttendanceSessions]
+  );
+
+  const currentCalendarYear = getCurrentCalendarYear();
+
   const allRecitersList = useMemo(() => {
     // Build directly from allStudentsList (strictly role === 'member') so "List Karyawan" only contains Karyawan
     const memberStudents = allStudentsList.filter((st: any) => st.role === 'member');
@@ -1428,16 +1520,23 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
         (p) => p.name.trim().toLowerCase() === assignedHalaqah.trim().toLowerCase()
       );
       const code = matchedPreset?.code || 'HX-001';
+      const currentYearXp = getUserCurrentYearXp(st);
+      const lifetimeXp = getUserLifetimeXp(st, activeAttendanceSessions);
       return {
         id: st.id,
         name: st.name,
         group: assignedHalaqah,
         supervisor: formatSupervisorDisplayName(matchedPreset?.supervisor || st.supervisor),
         avatar: st.avatar,
-        status: ((st.totalXp || 0) >= 500 ? 'Mumtaz' : 'Jayyid Jiddan') as any,
+        status: (currentYearXp >= 500 ? 'Mumtaz' : 'Jayyid Jiddan') as any,
         tajweedAcc: st.tajweedAcc || 0,
         streakDays: st.streakDays || 0,
-        totalXp: (st.totalXp || 0).toLocaleString(),
+        totalXp: currentYearXp.toLocaleString('id-ID'),
+        numericTotalXp: currentYearXp,
+        lifetimeXp,
+        scoreYear: st.scoreYear || currentCalendarYear,
+        yearlyXpHistory: st.yearlyXpHistory,
+        monthlyXpHistory: st.monthlyXpHistory,
         currentActivity: `Anggota ${assignedHalaqah} (Kode: ${code})`,
         lastActive: 'Terdaftar'
       };
@@ -1467,7 +1566,17 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
       });
 
     return [...fromStudents, ...extraFromReciters];
-  }, [allStudentsList, allHalaqahPresets, reciters, deletedStudentIds, userHalaqahOverrides, deletedHalaqahNames, halaqahList]);
+  }, [
+    allStudentsList,
+    allHalaqahPresets,
+    reciters,
+    deletedStudentIds,
+    userHalaqahOverrides,
+    deletedHalaqahNames,
+    halaqahList,
+    activeAttendanceSessions,
+    currentCalendarYear
+  ]);
 
   const allUstadzList = useMemo(() => {
     const byNameKey = new Map<string, any>();
@@ -1639,24 +1748,39 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
       'Nama Karyawan',
       'Kelompok Halaqah',
       'Ustadz/ah Pembimbing',
-      'Akurasi Tajwid',
       'Streak Hari',
-      'Total XP',
+      `Skor Tahun ${currentCalendarYear}`,
+      'Total Keseluruhan (All-Time)',
       'Status'
     ];
-    const rows = filteredReciters.map((r, idx) => [
-      idx + 1,
-      r.name,
-      r.group,
-      r.supervisor,
-      `${r.tajweedAcc}%`,
-      `${r.streakDays} hari`,
-      r.totalXp,
-      r.status
-    ]);
-    const filename = `JejakTaqwa_Rekap_Karyawan_${new Date().toISOString().slice(0, 10)}`;
+    const rows = filteredReciters.map((r, idx) => {
+      const matchedStudent = allStudentsList.find((st: any) => st.id === r.id);
+      const currentYrXp =
+        r.numericTotalXp !== undefined
+          ? r.numericTotalXp
+          : matchedStudent
+          ? getUserCurrentYearXp(matchedStudent as ActiveUser)
+          : 0;
+      const allTimeXp =
+        typeof r.lifetimeXp === 'number'
+          ? r.lifetimeXp
+          : matchedStudent
+          ? getUserLifetimeXp(matchedStudent as ActiveUser, activeAttendanceSessions)
+          : 0;
+      return [
+        idx + 1,
+        r.name,
+        r.group,
+        r.supervisor,
+        `${r.streakDays} hari`,
+        currentYrXp,
+        allTimeXp,
+        r.status
+      ];
+    });
+    const filename = `JejakTaqwa_Data_Karyawan_${new Date().toISOString().slice(0, 10)}`;
     downloadPerColumnCSV(filename, headers, rows);
-    onShowToast('File Excel Sheet (.xlsx) berhasil diunduh (terformat rapi per kolom A, B, C...)');
+    onShowToast('File Excel Sheet Data Karyawan berhasil diunduh (terformat rapi per kolom)!');
   };
 
   const handleAddReciter = () => {
@@ -2281,8 +2405,12 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
                           </div>
                         </div>
                         <div className="text-right shrink-0">
-                          <span className="text-sm font-bold text-[#012d1d]">{item.totalXp} XP</span>
-                          <span className="text-[10px] text-[#717973] block">{item.lastActive}</span>
+                          <span className="text-sm font-bold text-[#012d1d] tabular-nums block">
+                            {item.totalXp} XP
+                          </span>
+                          <span className="text-[10px] text-[#717973] block">
+                            Skor {currentCalendarYear}
+                          </span>
                         </div>
                       </div>
 
@@ -4145,47 +4273,195 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
 
       {/* Broadcast Alert Modal */}
       {showBroadcastModal && (
-        <div className="fixed inset-0 z-[60] bg-[#141b2b]/50 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl max-w-sm w-full p-5 shadow-2xl space-y-3">
+        <div className="fixed inset-0 z-[60] bg-[#141b2b]/50 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto">
+          <div className="bg-white rounded-2xl max-w-md w-full p-5 shadow-2xl space-y-3.5 my-auto max-h-[88vh] overflow-y-auto animate-in zoom-in-95 duration-200">
             <div className="flex items-center justify-between pb-2 border-b border-[#f1f3ff]">
               <div>
-                <h3 className="font-bold text-base text-[#141b2b]">Maklumat Pengumuman</h3>
+                <h3 className="font-bold text-base text-[#141b2b]">Maklumat Pusat Dept HX</h3>
                 <p className="text-xs text-[#414844]">
-                  Kirim notifikasi ke seluruh {halaqahGroups.length} lingkaran halaqah ({allRecitersList.length} karyawan &amp; {allUstadzList.length} ustadz/ah)
+                  {globalBroadcastTarget === 'admin'
+                    ? `Kirim notifikasi khusus ke ${allUstadzList.length} Ustadz/ah Pembimbing di semua halaqah`
+                    : globalBroadcastTarget === 'member'
+                    ? `Kirim notifikasi khusus ke ${allRecitersList.length} Karyawan di semua halaqah`
+                    : `Kirim notifikasi ke seluruh ${halaqahGroups.length} lingkaran halaqah (${allRecitersList.length} karyawan & ${allUstadzList.length} ustadz/ah)`}
                 </p>
               </div>
               <button
+                type="button"
                 onClick={() => setShowBroadcastModal(false)}
-                className="w-8 h-8 rounded-full bg-[#f1f3ff] flex items-center justify-center text-[#414844] cursor-pointer"
+                className="w-8 h-8 rounded-full bg-[#f1f3ff] flex items-center justify-center text-[#414844] cursor-pointer shrink-0"
               >
                 <span className="material-symbols-outlined text-[18px]">close</span>
               </button>
             </div>
 
+            {/* Target Penerima Siaran Dept HX */}
+            <div className="space-y-1.5">
+              <span className="text-xs font-bold text-[#141b2b] block">
+                Tujuan Penerima Siaran
+              </span>
+              <div className="grid grid-cols-3 gap-1.5">
+                {[
+                  {
+                    id: 'all' as const,
+                    label: 'Semua',
+                    sublabel: `${allRecitersList.length + allUstadzList.length} Orang`,
+                    icon: 'groups'
+                  },
+                  {
+                    id: 'admin' as const,
+                    label: 'Ustadz/ah Saja',
+                    sublabel: `${allUstadzList.length} Pembimbing`,
+                    icon: 'shield_person'
+                  },
+                  {
+                    id: 'member' as const,
+                    label: 'Karyawan Saja',
+                    sublabel: `${allRecitersList.length} Karyawan`,
+                    icon: 'badge'
+                  }
+                ].map((opt) => {
+                  const isActive = globalBroadcastTarget === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => {
+                        setGlobalBroadcastTarget(opt.id);
+                        if (selectedGlobalTemplate) {
+                          const refreshed = getHxMaklumatTemplates(opt.id).find(
+                            (t) => t.id === selectedGlobalTemplate
+                          );
+                          if (refreshed) {
+                            setGlobalBroadcastText(refreshed.text);
+                          }
+                        }
+                      }}
+                      className={`p-2 rounded-xl border text-left transition-all cursor-pointer flex flex-col justify-between gap-0.5 ${
+                        isActive
+                          ? 'bg-[#012d1d] text-white border-[#012d1d] shadow-xs'
+                          : 'bg-[#f9f9ff] hover:bg-[#f1f3ff] text-[#141b2b] border-[#1b4332]/10'
+                      }`}
+                    >
+                      <div className="flex items-center gap-1">
+                        <span
+                          className={`material-symbols-outlined text-[15px] ${
+                            isActive ? 'text-[#fed488]' : 'text-[#00452c]'
+                          }`}
+                        >
+                          {opt.icon}
+                        </span>
+                        <span className="text-[11px] font-bold leading-tight truncate">
+                          {opt.label}
+                        </span>
+                      </div>
+                      <span
+                        className={`text-[10px] tabular-nums ${
+                          isActive ? 'text-[#c1ecd4]' : 'text-[#717973]'
+                        }`}
+                      >
+                        {opt.sublabel}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Template Cepat Maklumat Dept HX */}
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-bold text-[#141b2b] flex items-center gap-1">
+                  <span className="material-symbols-outlined text-[15px] text-[#00452c]">auto_awesome</span>
+                  <span>Template Cepat Maklumat Dept HX</span>
+                </span>
+                <span className="text-[10px] text-[#717973]">Klik untuk pakai</span>
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {deptHxMaklumatTemplates.map((tpl) => {
+                  const isActive = selectedGlobalTemplate === tpl.id;
+                  return (
+                    <button
+                      key={tpl.id}
+                      type="button"
+                      onClick={() => {
+                        setSelectedGlobalTemplate(tpl.id);
+                        setGlobalBroadcastText(tpl.text);
+                      }}
+                      className={`px-2.5 py-1.5 rounded-xl text-[11px] font-semibold inline-flex items-center gap-1 transition-all cursor-pointer border ${
+                        isActive
+                          ? 'bg-[#012d1d] text-white border-[#012d1d] shadow-xs'
+                          : 'bg-[#f1f3ff] hover:bg-[#e4e7fa] text-[#141b2b] border-[#1b4332]/10'
+                      }`}
+                    >
+                      <span
+                        className={`material-symbols-outlined text-[14px] ${
+                          isActive ? 'text-[#92f7c3]' : 'text-[#00452c]'
+                        }`}
+                      >
+                        {tpl.icon}
+                      </span>
+                      <span>{tpl.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
             <div>
-              <label className="text-xs font-bold text-[#141b2b] mb-1 block">Isi Pesan Maklumat</label>
+              <div className="flex items-center justify-between mb-1">
+                <label className="text-xs font-bold text-[#141b2b]">Isi Pesan Maklumat</label>
+                {globalBroadcastText && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setGlobalBroadcastText('');
+                      setSelectedGlobalTemplate(null);
+                    }}
+                    className="text-[10px] font-semibold text-[#717973] hover:text-[#141b2b] cursor-pointer"
+                  >
+                    Kosongkan
+                  </button>
+                )}
+              </div>
               <textarea
-                rows={3}
+                rows={4}
                 value={globalBroadcastText}
-                onChange={(e) => setGlobalBroadcastText(e.target.value)}
-                placeholder="Contoh: Assalamu'alaikum. Diingatkan seluruh ustadz/ah & karyawan besok pagi ada agenda tabligh akbar pusat."
-                className="w-full p-3 rounded-xl bg-[#f1f3ff] text-xs text-[#141b2b] border border-transparent focus:bg-white focus:border-[#012d1d] focus:outline-none transition-all"
+                onChange={(e) => {
+                  setGlobalBroadcastText(e.target.value);
+                  if (selectedGlobalTemplate) setSelectedGlobalTemplate(null);
+                }}
+                placeholder="Pilih template Dept HX di atas atau tulis maklumat resmi perusahaan secara langsung..."
+                className="w-full p-3 rounded-xl bg-[#f1f3ff] text-xs text-[#141b2b] border border-transparent focus:bg-white focus:border-[#012d1d] focus:outline-none transition-all leading-relaxed"
               />
+              {selectedGlobalTemplate && (
+                <p className="text-[10px] text-[#775a19] mt-1">
+                  Silakan sesuaikan bagian di dalam tanda kurung siku [ ... ] sebelum disiarkan.
+                </p>
+              )}
             </div>
 
             <div className="flex gap-2 pt-2">
               <button
+                type="button"
                 onClick={() => setShowBroadcastModal(false)}
                 className="flex-1 py-2.5 rounded-xl bg-[#f1f3ff] text-xs font-bold text-[#414844] cursor-pointer transition-colors"
               >
                 Batal
               </button>
               <button
+                type="button"
                 onClick={handleGlobalBroadcast}
                 className="flex-1 py-2.5 rounded-xl bg-[#012d1d] hover:bg-[#1b4332] text-white text-xs font-bold shadow-md cursor-pointer transition-all flex items-center justify-center gap-1.5"
               >
                 <span className="material-symbols-outlined text-[16px]">campaign</span>
-                <span>Siarkan ke Semua</span>
+                <span>
+                  {globalBroadcastTarget === 'admin'
+                    ? 'Siarkan ke Ustadz/ah'
+                    : globalBroadcastTarget === 'member'
+                    ? 'Siarkan ke Karyawan'
+                    : 'Siarkan ke Semua'}
+                </span>
               </button>
             </div>
           </div>
@@ -4800,9 +5076,43 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
       })()}
 
       {/* Student / Ustadz Detail Modal */}
-      {selectedStudentDetail && (
-        <div className="fixed inset-0 z-[60] bg-[#141b2b]/55 backdrop-blur-sm flex items-center justify-center p-4 animate-in fade-in duration-150">
-          <div className="w-full max-w-md bg-white rounded-3xl p-5 sm:p-6 shadow-2xl flex flex-col space-y-4 border border-[#1b4332]/10">
+      {selectedStudentDetail && (() => {
+        const matchedSource =
+          allStudentsList.find((st: any) => st.id === selectedStudentDetail.id) ||
+          selectedStudentDetail;
+        const currentYearScore = getUserCurrentYearXp(matchedSource as ActiveUser);
+        const lifetimeScore = getUserLifetimeXp(
+          matchedSource as ActiveUser,
+          activeAttendanceSessions
+        );
+        const yearlyEntries = Object.entries(
+          (matchedSource?.yearlyXpHistory as Record<string, number>) || {
+            [String(currentCalendarYear)]: currentYearScore
+          }
+        )
+          .map(([yr, xp]) => ({ year: yr, xp: Number(xp) || 0 }))
+          .sort((a, b) => Number(b.year) - Number(a.year));
+        const monthlyKeysForPerson = Array.from(
+          new Set([
+            ...Object.keys((matchedSource?.monthlyXpHistory as Record<string, number>) || {}),
+            ...availableHistoryMonths
+          ])
+        )
+          .sort((a, b) => b.localeCompare(a))
+          .map((mk) => ({
+            monthKey: mk,
+            label: formatMonthKeyIndonesian(mk),
+            xp: getUserXpForPeriod(
+              matchedSource as ActiveUser,
+              `month:${mk}`,
+              activeAttendanceSessions
+            )
+          }))
+          .filter((item) => item.xp > 0 || item.monthKey === availableHistoryMonths[0]);
+
+        return (
+        <div className="fixed inset-0 z-[60] bg-[#141b2b]/55 backdrop-blur-sm flex items-center justify-center p-4 animate-in fade-in duration-150 overflow-y-auto">
+          <div className="w-full max-w-md bg-white rounded-3xl p-5 sm:p-6 shadow-2xl flex flex-col space-y-4 border border-[#1b4332]/10 my-auto max-h-[90vh] overflow-y-auto">
             <div className="flex items-center justify-between pb-3 border-b border-[#f1f3ff]">
               <div>
                 <span
@@ -4906,21 +5216,90 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
                 </div>
               </div>
             ) : (
-              <div className="grid grid-cols-3 gap-2">
-                <div className="p-3 rounded-2xl bg-emerald-50 border border-emerald-200 text-center">
-                  <span className="text-[10px] font-semibold text-emerald-800 uppercase block">Total XP</span>
-                  <span className="text-base font-extrabold text-emerald-950">{selectedStudentDetail.totalXp ?? 0}</span>
+              <div className="space-y-3">
+                <div className="grid grid-cols-3 gap-2">
+                  <div className="p-3 rounded-2xl bg-emerald-50 border border-emerald-200 text-center">
+                    <span className="text-[10px] font-semibold text-emerald-800 uppercase block">
+                      Tahun {currentCalendarYear}
+                    </span>
+                    <span className="text-base font-extrabold text-emerald-950 tabular-nums">
+                      {currentYearScore.toLocaleString('id-ID')}
+                    </span>
+                  </div>
+                  <div className="p-3 rounded-2xl bg-[#fff8ef] border border-[#fed488] text-center">
+                    <span className="text-[10px] font-semibold text-[#785a1a] uppercase block">
+                      All-Time XP
+                    </span>
+                    <span className="text-base font-extrabold text-[#261900] tabular-nums">
+                      {lifetimeScore.toLocaleString('id-ID')}
+                    </span>
+                  </div>
+                  <div className="p-3 rounded-2xl bg-amber-50 border border-amber-200 text-center">
+                    <span className="text-[10px] font-semibold text-amber-800 uppercase block">Streak</span>
+                    <span className="text-base font-extrabold text-amber-950 tabular-nums">
+                      {selectedStudentDetail.streakDays ?? 0} Hari
+                    </span>
+                  </div>
                 </div>
-                <div className="p-3 rounded-2xl bg-amber-50 border border-amber-200 text-center">
-                  <span className="text-[10px] font-semibold text-amber-800 uppercase block">Streak</span>
-                  <span className="text-base font-extrabold text-amber-950">{selectedStudentDetail.streakDays ?? 0} Hari</span>
-                </div>
-                <div className="p-3 rounded-2xl bg-slate-50 border border-slate-200 text-center">
-                  <span className="text-[10px] font-semibold text-slate-600 uppercase block">Tilawah</span>
-                  <span className="text-xs font-bold text-slate-600 inline-flex items-center justify-center gap-0.5 mt-1">
-                    <span className="material-symbols-outlined text-[14px]">lock</span>
-                    <span>Dikunci</span>
-                  </span>
+
+                {/* Multi-Period Historical Recap Panel (HX Monitoring Only) */}
+                <div className="p-3.5 rounded-2xl bg-[#f9f9ff] border border-[#1b4332]/10 space-y-2.5 text-xs">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-bold text-[#012d1d] flex items-center gap-1.5">
+                      <span className="material-symbols-outlined text-[16px] text-[#00452c]">
+                        calendar_month
+                      </span>
+                      Riwayat Rekap Skor Lintas Periode
+                    </span>
+                    <span className="text-[10px] font-bold text-[#785a1a] bg-[#fff8ef] px-2 py-0.5 rounded-full border border-[#fed488]">
+                      Arsip HX
+                    </span>
+                  </div>
+
+                  {/* Per Year Breakdown */}
+                  <div className="space-y-1">
+                    <span className="text-[10px] font-bold uppercase tracking-wider text-[#717973] block">
+                      Rekap Per Tahun
+                    </span>
+                    <div className="grid grid-cols-2 gap-1.5">
+                      {yearlyEntries.map((entry) => (
+                        <div
+                          key={entry.year}
+                          className="px-2.5 py-1.5 rounded-xl bg-white border border-[#1b4332]/10 flex items-center justify-between gap-2"
+                        >
+                          <span className="font-semibold text-[#414844]">
+                            Tahun {entry.year}
+                            {Number(entry.year) === currentCalendarYear ? ' (Aktif)' : ''}
+                          </span>
+                          <span className="font-extrabold text-[#012d1d] tabular-nums">
+                            {entry.xp.toLocaleString('id-ID')} XP
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* Per Month Breakdown */}
+                  {monthlyKeysForPerson.length > 0 && (
+                    <div className="space-y-1 pt-1 border-t border-[#e5e9f5]">
+                      <span className="text-[10px] font-bold uppercase tracking-wider text-[#717973] block">
+                        Rekap Per Bulan
+                      </span>
+                      <div className="max-h-28 overflow-y-auto space-y-1 pr-0.5">
+                        {monthlyKeysForPerson.map((m) => (
+                          <div
+                            key={m.monthKey}
+                            className="px-2.5 py-1.5 rounded-xl bg-white border border-[#1b4332]/8 flex items-center justify-between gap-2 text-[11px]"
+                          >
+                            <span className="font-medium text-[#414844]">{m.label}</span>
+                            <span className="font-bold text-[#00452c] tabular-nums">
+                              {m.xp.toLocaleString('id-ID')} XP
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
                 </div>
               </div>
             )}
@@ -4951,7 +5330,8 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
             </div>
           </div>
         </div>
-      )}
+        );
+      })()}
 
       {/* Modal Daftar Halaqah Baru */}
       {showAddHalaqahModal && (

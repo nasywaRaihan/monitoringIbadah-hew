@@ -139,8 +139,11 @@ export const NotificationsModal: React.FC<NotificationsModalProps> = ({
         }
 
         if (isUstadz) {
-          // Ustadz sees global broadcasts, notifications targeted to them, or notifications in their halaqah / sent by them
+          if (item.targetRole === 'member') return false;
+
+          // Ustadz sees global broadcasts, role-targeted broadcasts for admin, notifications targeted to them, or notifications in their halaqah / sent by them
           const relevantToUstadz =
+            item.targetRole === 'admin' ||
             item.isGlobal === true ||
             matchesUserId ||
             matchesUserName ||
@@ -159,6 +162,8 @@ export const NotificationsModal: React.FC<NotificationsModalProps> = ({
         }
 
         // Member (Karyawan):
+        if (item.targetRole === 'admin') return false;
+
         // 1. Directly targeted to this member
         if (matchesUserId || matchesUserName) {
           const dedupKey =
@@ -172,8 +177,13 @@ export const NotificationsModal: React.FC<NotificationsModalProps> = ({
         if (item.targetUserId || item.recipientName) {
           return false;
         }
-        // 3. Global or Halaqah-level notification
-        if (item.isGlobal === true || matchesHalaqah || !itemHalaqah) {
+        // 3. Global, member-targeted, or Halaqah-level notification
+        if (
+          item.targetRole === 'member' ||
+          item.isGlobal === true ||
+          matchesHalaqah ||
+          !itemHalaqah
+        ) {
           const dedupKey =
             item.batchId ||
             `${item.type}|${item.title}|${item.message}|${(item.createdAt || '').slice(0, 16)}`;
@@ -436,6 +446,16 @@ export const NotificationsModal: React.FC<NotificationsModalProps> = ({
                           <span className="text-[9px] font-extrabold uppercase tracking-wider px-1.5 py-0.2 rounded bg-white/80 text-[#012d1d] border border-[#1b4332]/10">
                             {cfg.badge}
                           </span>
+                          {item.targetRole === 'admin' && (
+                            <span className="text-[9px] font-bold px-1.5 py-0.2 rounded bg-[#fff3db] text-[#775a19] border border-[#fed488]/60">
+                              Khusus Ustadz/ah
+                            </span>
+                          )}
+                          {item.targetRole === 'member' && (
+                            <span className="text-[9px] font-bold px-1.5 py-0.2 rounded bg-[#e9fbf2] text-[#00452c] border border-[#00452c]/15">
+                              Khusus Karyawan
+                            </span>
+                          )}
                           {!item.read && (
                             <span className="w-2 h-2 rounded-full bg-[#00452c] shrink-0" />
                           )}

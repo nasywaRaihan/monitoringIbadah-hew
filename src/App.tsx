@@ -105,6 +105,14 @@ import {
   getLocalDateString,
   isCompletionValidForDate
 } from './services/streakService';
+import {
+  ensureUserYearlyScoreCycle,
+  applyXpDeltaToUser,
+  mergeUserScoreFields,
+  getCurrentCalendarYear,
+  getYearlyResetNoticeInfo
+} from './services/scorePeriodService';
+import { pushNotification } from './services/notificationService';
 
 export default function App() {
   // Splash & Authentication Lifecycle State
@@ -225,11 +233,7 @@ export default function App() {
     const mergedActiveDates = Array.from(
       new Set([...(secondary.activeDates || []), ...(primary.activeDates || [])])
     ).sort();
-    const resolvedTotalXp = preferPrimaryXp
-      ? typeof primary.totalXp === 'number'
-        ? primary.totalXp
-        : secondary.totalXp || 0
-      : Math.max(primary.totalXp || 0, secondary.totalXp || 0);
+    const mergedScores = mergeUserScoreFields(primary, secondary, preferPrimaryXp);
     const primaryReset = primary.streakResetDate || '';
     const secondaryReset = secondary.streakResetDate || '';
     const resolvedResetDate =
@@ -257,7 +261,11 @@ export default function App() {
     const candidateMerged: ActiveUser = {
       ...secondary,
       ...primary,
-      totalXp: resolvedTotalXp,
+      totalXp: mergedScores.totalXp,
+      scoreYear: mergedScores.scoreYear,
+      lifetimeXp: mergedScores.lifetimeXp,
+      yearlyXpHistory: mergedScores.yearlyXpHistory,
+      ...(mergedScores.monthlyXpHistory ? { monthlyXpHistory: mergedScores.monthlyXpHistory } : {}),
       streakDays: resolvedInitialStreak,
       longestStreak: Math.max(primary.longestStreak || 0, secondary.longestStreak || 0),
       ...(resolvedResetDate ? { streakResetDate: resolvedResetDate } : {}),
@@ -322,7 +330,9 @@ export default function App() {
         byKey.set(key, mergeTwoUserRecords(u, existing));
       } else if (
         candidateHasActiveHalaqah === existingHasActiveHalaqah &&
-        (u.totalXp || 0) > (existing.totalXp || 0)
+        ((u.scoreYear || 0) > (existing.scoreYear || 0) ||
+          ((u.scoreYear || 0) === (existing.scoreYear || 0) &&
+            (u.totalXp || 0) > (existing.totalXp || 0)))
       ) {
         duplicateIds.push(existing.id);
         byKey.set(key, mergeTwoUserRecords(u, existing));
@@ -362,7 +372,9 @@ export default function App() {
       if (saved) {
         const parsed = JSON.parse(saved);
         if (Array.isArray(parsed) && parsed.length > 0) {
-          const filtered = parsed.filter((u: ActiveUser) => !LEGACY_DEMO_USER_IDS.has(u.id));
+          const filtered = parsed
+            .filter((u: ActiveUser) => !LEGACY_DEMO_USER_IDS.has(u.id))
+            .map((u: ActiveUser) => ensureUserYearlyScoreCycle(normalizeDeptHXUser(u)).user);
           return deduplicateActiveUsers(filtered).unique;
         }
       }
@@ -378,7 +390,7 @@ export default function App() {
       if (saved) {
         const parsed = JSON.parse(saved);
         if (parsed && parsed.id && !LEGACY_DEMO_USER_IDS.has(parsed.id)) {
-          return normalizeDeptHXUser(parsed);
+          return ensureUserYearlyScoreCycle(normalizeDeptHXUser(parsed)).user;
         }
       }
     } catch (e) {
@@ -469,7 +481,15 @@ export default function App() {
               const prevUser = userMap.get(fsUser.id);
               userMap.set(fsUser.id, prevUser ? mergeTwoUserRecords(fsUser, prevUser, true) : fsUser);
             });
-          const { unique, duplicateIds } = deduplicateActiveUsers(Array.from(userMap.values()));
+          const { unique: rawUnique, duplicateIds } = deduplicateActiveUsers(Array.from(userMap.values()));
+          const rolledIds = new Set<string>();
+          const unique = rawUnique.map((u) => {
+            const cycle = ensureUserYearlyScoreCycle(u);
+            if (cycle.didRollover) {
+              rolledIds.add(cycle.user.id);
+            }
+            return cycle.user;
+          });
 
           if (!snapshot.metadata.hasPendingWrites && !isFirestoreQuotaExhausted()) {
             // Purge duplicate user IDs from Firestore at most once per ID
@@ -477,6 +497,30 @@ export default function App() {
               if (firestoreIds.has(dupId) && !syncedUserIdsRef.current.has(`del:${dupId}`)) {
                 syncedUserIdsRef.current.add(`del:${dupId}`);
                 safeFirestoreWrite(() => deleteDoc(doc(db, 'users', dupId)));
+              }
+            });
+
+            // Persist yearly rollover archive + reset to Firestore at most once per user+year
+            unique.forEach((u) => {
+              const rolloverSyncKey = `rollover:${u.id}:${u.scoreYear}`;
+              if (
+                rolledIds.has(u.id) &&
+                firestoreIds.has(u.id) &&
+                !syncedUserIdsRef.current.has(rolloverSyncKey)
+              ) {
+                syncedUserIdsRef.current.add(rolloverSyncKey);
+                safeFirestoreWrite(() =>
+                  setDoc(
+                    doc(db, 'users', u.id),
+                    sanitizeFirestoreData({
+                      totalXp: u.totalXp,
+                      scoreYear: u.scoreYear,
+                      lifetimeXp: u.lifetimeXp,
+                      yearlyXpHistory: u.yearlyXpHistory
+                    }),
+                    { merge: true }
+                  )
+                );
               }
             });
 
@@ -620,8 +664,12 @@ export default function App() {
     }
 
     // 3. Calculate XP delta per member (handles both new session & editing an existing session)
+    const sessionDateObj = session.date ? new Date(`${session.date}T12:00:00`) : new Date();
     const computeAdjustedUsers = (usersList: ActiveUser[]) => {
-      const updates: Array<{ userId: string; newXp: number }> = [];
+      const updates: Array<{
+        userId: string;
+        updated: ActiveUser;
+      }> = [];
       const updatedUsers = usersList.map((u) => {
         if (u.role !== 'member') return u;
         const oldMember = findMatchingAttendanceMember(previousSession?.members, u);
@@ -631,9 +679,9 @@ export default function App() {
         const deltaXp = newXpAward - oldXp;
 
         if (deltaXp !== 0) {
-          const newXp = Math.max(0, Math.round(((u.totalXp || 0) + deltaXp) * 100) / 100);
-          updates.push({ userId: u.id, newXp });
-          return { ...u, totalXp: newXp };
+          const updated = applyXpDeltaToUser(u, deltaXp, sessionDateObj);
+          updates.push({ userId: u.id, updated });
+          return updated;
         }
         return u;
       });
@@ -652,12 +700,23 @@ export default function App() {
 
     for (const upd of xpUpdatesToSync) {
       safeFirestoreWrite(
-        () => setDoc(doc(db, 'users', upd.userId), { totalXp: upd.newXp }, { merge: true }),
+        () =>
+          setDoc(
+            doc(db, 'users', upd.userId),
+            sanitizeFirestoreData({
+              totalXp: upd.updated.totalXp,
+              scoreYear: upd.updated.scoreYear,
+              lifetimeXp: upd.updated.lifetimeXp,
+              yearlyXpHistory: upd.updated.yearlyXpHistory,
+              monthlyXpHistory: upd.updated.monthlyXpHistory
+            }),
+            { merge: true }
+          ),
         { force: true }
       );
       if (activeUser?.id === upd.userId) {
-        setTotalXp(upd.newXp);
-        setActiveUser((curr) => (curr.id === upd.userId ? { ...curr, totalXp: upd.newXp } : curr));
+        setTotalXp(upd.updated.totalXp);
+        setActiveUser((curr) => (curr.id === upd.userId ? upd.updated : curr));
       }
     }
 
@@ -682,17 +741,20 @@ export default function App() {
     let deductedCount = 0;
 
     if (targetSession && targetSession.members && targetSession.members.length > 0) {
+      const sessionDateObj = targetSession.date
+        ? new Date(`${targetSession.date}T12:00:00`)
+        : new Date();
       const computeDeductedUsers = (usersList: ActiveUser[]) => {
-        const deductions: Array<{ userId: string; newXp: number }> = [];
+        const deductions: Array<{ userId: string; updated: ActiveUser }> = [];
         const updatedUsers = usersList.map((u) => {
           if (u.role !== 'member') return u;
           const matchedMember = findMatchingAttendanceMember(targetSession.members, u);
           const xpToDeduct = getAttendanceMemberXp(matchedMember);
 
           if (xpToDeduct > 0) {
-            const newXp = Math.max(0, Math.round(((u.totalXp || 0) - xpToDeduct) * 100) / 100);
-            deductions.push({ userId: u.id, newXp });
-            return { ...u, totalXp: newXp };
+            const updated = applyXpDeltaToUser(u, -xpToDeduct, sessionDateObj);
+            deductions.push({ userId: u.id, updated });
+            return updated;
           }
           return u;
         });
@@ -712,12 +774,23 @@ export default function App() {
 
       for (const upd of deductedUpdates) {
         safeFirestoreWrite(
-          () => setDoc(doc(db, 'users', upd.userId), { totalXp: upd.newXp }, { merge: true }),
+          () =>
+            setDoc(
+              doc(db, 'users', upd.userId),
+              sanitizeFirestoreData({
+                totalXp: upd.updated.totalXp,
+                scoreYear: upd.updated.scoreYear,
+                lifetimeXp: upd.updated.lifetimeXp,
+                yearlyXpHistory: upd.updated.yearlyXpHistory,
+                monthlyXpHistory: upd.updated.monthlyXpHistory
+              }),
+              { merge: true }
+            ),
           { force: true }
         );
         if (activeUser?.id === upd.userId) {
-          setTotalXp(upd.newXp);
-          setActiveUser((curr) => (curr.id === upd.userId ? { ...curr, totalXp: upd.newXp } : curr));
+          setTotalXp(upd.updated.totalXp);
+          setActiveUser((curr) => (curr.id === upd.userId ? upd.updated : curr));
         }
       }
     }
@@ -970,8 +1043,11 @@ export default function App() {
       const cloudNeedsSync =
         JSON.stringify(cloudTodayRaw) !== JSON.stringify(cleanTodayMap) ||
         mergedUser.streakDays !== matched.streakDays ||
-        (mergedUser.streakResetDate || '') !== (matched.streakResetDate || '');
-      const sig = `${matched.id}:${localTodayStr}:${mergedUser.streakDays}:${mergedUser.streakResetDate || ''}:${JSON.stringify(cleanTodayMap)}`;
+        (mergedUser.streakResetDate || '') !== (matched.streakResetDate || '') ||
+        mergedUser.scoreYear !== matched.scoreYear ||
+        mergedUser.totalXp !== matched.totalXp ||
+        mergedUser.lifetimeXp !== matched.lifetimeXp;
+      const sig = `${matched.id}:${localTodayStr}:${mergedUser.scoreYear}:${mergedUser.totalXp}:${mergedUser.streakDays}:${mergedUser.streakResetDate || ''}:${JSON.stringify(cleanTodayMap)}`;
       if (cloudNeedsSync && backfilledCloudCompletionSignatureRef.current !== sig) {
         backfilledCloudCompletionSignatureRef.current = sig;
         safeFirestoreWrite(
@@ -981,6 +1057,10 @@ export default function App() {
               sanitizeFirestoreData({
                 dailyCompletions: nextDailyCompletions || {},
                 totalXp: mergedUser.totalXp,
+                scoreYear: mergedUser.scoreYear,
+                lifetimeXp: mergedUser.lifetimeXp,
+                yearlyXpHistory: mergedUser.yearlyXpHistory,
+                monthlyXpHistory: mergedUser.monthlyXpHistory,
                 streakDays: mergedUser.streakDays,
                 longestStreak: mergedUser.longestStreak,
                 ...(mergedUser.streakResetDate ? { streakResetDate: mergedUser.streakResetDate } : {}),
@@ -993,6 +1073,10 @@ export default function App() {
                 sanitizeFirestoreData({
                   dailyCompletions: nextDailyCompletions || {},
                   totalXp: mergedUser.totalXp,
+                  scoreYear: mergedUser.scoreYear,
+                  lifetimeXp: mergedUser.lifetimeXp,
+                  yearlyXpHistory: mergedUser.yearlyXpHistory,
+                  monthlyXpHistory: mergedUser.monthlyXpHistory,
                   streakDays: mergedUser.streakDays,
                   longestStreak: mergedUser.longestStreak,
                   ...(mergedUser.streakResetDate ? { streakResetDate: mergedUser.streakResetDate } : {}),
@@ -1012,6 +1096,8 @@ export default function App() {
     if (
       mergedUser.id !== activeUser.id ||
       mergedUser.totalXp !== activeUser.totalXp ||
+      mergedUser.scoreYear !== activeUser.scoreYear ||
+      mergedUser.lifetimeXp !== activeUser.lifetimeXp ||
       mergedUser.streakDays !== activeUser.streakDays ||
       (mergedUser.streakResetDate || '') !== (activeUser.streakResetDate || '') ||
       mergedUser.halaqah !== activeUser.halaqah ||
@@ -1385,6 +1471,72 @@ export default function App() {
     }
   }, [activeUser]);
 
+  // Evaluate & maintain annual score cycle (Jan 1 00:00 reset) & motivational year-end / new-year notifications
+  const currentLocalYear = new Date(directiveClockMs).getFullYear();
+  useEffect(() => {
+    if (!activeUser?.id) return;
+    const nowDate = new Date(directiveClockMs);
+    const cycle = ensureUserYearlyScoreCycle(activeUser, nowDate);
+
+    if (cycle.didRollover || cycle.user !== activeUser) {
+      const rolledUser = cycle.user;
+      setActiveUser(rolledUser);
+      if (rolledUser.totalXp !== totalXp) {
+        setTotalXp(rolledUser.totalXp);
+      }
+      setRegisteredUsers((prev) =>
+        prev.map((u) => (u.id === rolledUser.id ? rolledUser : u))
+      );
+      if (rolledUser.role === 'member') {
+        safeFirestoreWrite(() =>
+          setDoc(
+            doc(db, 'users', rolledUser.id),
+            sanitizeFirestoreData({
+              totalXp: rolledUser.totalXp,
+              scoreYear: rolledUser.scoreYear,
+              lifetimeXp: rolledUser.lifetimeXp,
+              yearlyXpHistory: rolledUser.yearlyXpHistory
+            }),
+            { merge: true }
+          )
+        );
+      }
+      if (cycle.didRollover && rolledUser.role === 'member' && (cycle.archivedXp || 0) > 0) {
+        showToast(
+          `Bismillah! Skor Tahun Baru ${rolledUser.scoreYear} dimulai dari 0. Riwayat ${cycle.archivedYear} (${cycle.archivedXp?.toLocaleString('id-ID')} XP) tetap tersimpan di Dept HX.`
+        );
+      }
+    }
+
+    if (isLoggedIn && activeUser.role === 'member') {
+      const notice = getYearlyResetNoticeInfo(cycle.user, nowDate);
+      if (notice.milestoneKey !== 'none') {
+        const sentFlagKey = `noorworship_yearly_notif_sent_${activeUser.id}_${notice.currentYear}_${notice.milestoneKey}`;
+        let alreadySent = false;
+        try {
+          alreadySent = localStorage.getItem(sentFlagKey) === 'true';
+        } catch {}
+
+        if (!alreadySent) {
+          try {
+            localStorage.setItem(sentFlagKey, 'true');
+          } catch {}
+          pushNotification({
+            id: `notif-yearly-reset-${activeUser.id}-${notice.currentYear}-${notice.milestoneKey}`,
+            targetUserId: activeUser.id,
+            recipientName: activeUser.name,
+            targetRole: 'member',
+            isGlobal: false,
+            senderName: 'Sistem & Dept HX',
+            title: notice.headline,
+            message: `${notice.message} ${notice.encouragementQuote}`,
+            type: 'reminder'
+          }).catch(() => {});
+        }
+      }
+    }
+  }, [activeUser?.id, activeUser?.role, activeUser?.scoreYear, currentLocalTodayStr, currentLocalYear, isLoggedIn]);
+
   // Evaluate & maintain streak consistency on load / user switch / day rollover
   useEffect(() => {
     if (!activeUser?.id) return;
@@ -1521,6 +1673,9 @@ export default function App() {
       role: newUserData.role,
       gender: inferredGender,
       totalXp: 0,
+      scoreYear: getCurrentCalendarYear(),
+      lifetimeXp: 0,
+      yearlyXpHistory: { [String(getCurrentCalendarYear())]: 0 },
       streakDays: 0,
       assignedHalaqahBy: 'Dept HX',
       hxAssignmentId: `HX-${Date.now().toString().slice(-4)}`,
@@ -1644,6 +1799,9 @@ export default function App() {
       role: newUserData.role,
       gender: inferredGender,
       totalXp: 0,
+      scoreYear: getCurrentCalendarYear(),
+      lifetimeXp: 0,
+      yearlyXpHistory: { [String(getCurrentCalendarYear())]: 0 },
       streakDays: 0,
       assignedHalaqahBy: 'Dept HX',
       hxAssignmentId: `HX-${Date.now().toString().slice(-4)}`,
@@ -1908,6 +2066,9 @@ export default function App() {
             avatar: BRAND_ASSETS.currentUserAvatar,
             role: 'member',
             totalXp: 0,
+            scoreYear: getCurrentCalendarYear(),
+            lifetimeXp: 0,
+            yearlyXpHistory: { [String(getCurrentCalendarYear())]: 0 },
             streakDays: 0,
             assignedHalaqahBy: 'Import Dept HX',
             hxAssignmentId: `HX-${Date.now().toString().slice(-4)}`,
@@ -2112,20 +2273,21 @@ export default function App() {
   };
 
   const handleSelectUser = (selected: ActiveUser) => {
-    setActiveUser(selected);
-    setTotalXp(selected.totalXp);
-    setStreakDays(selected.streakDays);
-    setCurrentRole(selected.role);
+    const normalizedSelected = ensureUserYearlyScoreCycle(selected).user;
+    setActiveUser(normalizedSelected);
+    setTotalXp(normalizedSelected.totalXp);
+    setStreakDays(normalizedSelected.streakDays);
+    setCurrentRole(normalizedSelected.role);
     setIsLoggedIn(true);
     try {
       localStorage.setItem('noorworship_is_logged_in_prod_v1', 'true');
-      localStorage.setItem('noorworship_active_user_prod_v1', JSON.stringify(selected));
+      localStorage.setItem('noorworship_active_user_prod_v1', JSON.stringify(normalizedSelected));
     } catch (e) {
       console.warn(e);
     }
-    if (selected.role === 'admin') {
+    if (normalizedSelected.role === 'admin') {
       setCurrentTab('admin');
-    } else if (selected.role === 'dept-hx' || selected.role === 'hq-admin') {
+    } else if (normalizedSelected.role === 'dept-hx' || normalizedSelected.role === 'hq-admin') {
       setCurrentTab('dept-hx');
       setIsDeptHXUnlocked(true);
     } else {
@@ -2252,18 +2414,20 @@ export default function App() {
 
     const isMonitoringHx = activeUser.role === 'dept-hx' || activeUser.role === 'hq-admin';
     const streakResult = recordDailyActivityStreak(activeUser);
-    const newXp = isMonitoringHx ? 0 : Math.round((totalXp + finalXp) * 100) / 100;
-    setTotalXp(newXp);
-    setStreakDays(isMonitoringHx ? 0 : streakResult.streakDays);
-
     const updatedDailyCompletions = mergeDailyCompletions(activeUser.dailyCompletions, {
       [localTodayStr]: userCompletions
     });
-
     const isCheckingHaidTask = Boolean(task.isHaidTask || taskId.startsWith('haid-'));
 
+    const userWithDelta = isMonitoringHx
+      ? { ...activeUser, totalXp: 0, lifetimeXp: 0 }
+      : applyXpDeltaToUser(activeUser, finalXp, new Date());
+    const newXp = isMonitoringHx ? 0 : userWithDelta.totalXp;
+    setTotalXp(newXp);
+    setStreakDays(isMonitoringHx ? 0 : streakResult.streakDays);
+
     const updatedUser: ActiveUser = {
-      ...activeUser,
+      ...userWithDelta,
       totalXp: newXp,
       streakDays: isMonitoringHx ? 0 : streakResult.streakDays,
       longestStreak: isMonitoringHx ? 0 : streakResult.longestStreak,
@@ -2298,6 +2462,10 @@ export default function App() {
           doc(db, 'users', activeUser.id),
           sanitizeFirestoreData({
             totalXp: newXp,
+            scoreYear: updatedUser.scoreYear,
+            lifetimeXp: updatedUser.lifetimeXp,
+            yearlyXpHistory: updatedUser.yearlyXpHistory,
+            monthlyXpHistory: updatedUser.monthlyXpHistory,
             streakDays: streakResult.streakDays,
             longestStreak: streakResult.longestStreak,
             lastActiveDate: streakResult.lastActiveDate,
@@ -2455,42 +2623,46 @@ export default function App() {
     const targetStudentId = details?.studentId;
 
     if (isDeptHX) {
-      // Dept HX evaluation: Internal to Dept HX only! (Does NOT add XP to Klasemen)
-      showToast(`Hasil evaluasi tilawah Dept HX tersimpan privat di Rekap Internal HX (Tidak memengaruhi Klasemen Karyawan).`);
+      // Dept HX evaluation: Persisted to Firestore (recitationExams: totalScore + notes only),
+      // strictly isolated from Klasemen Karyawan and daily Amalan Pasti checklist.
+      return;
     } else if (isUstadz && targetStudentId) {
       // Ustadz evaluation: Adds XP to Karyawan for Klasemen & marks student streak!
-      setRegisteredUsers((prev) =>
-        prev.map((usr) => {
-          if (usr.id === targetStudentId) {
-            const studentStreak = recordDailyActivityStreak(usr);
-            const updatedStudent: ActiveUser = {
-              ...usr,
-              totalXp: (usr.totalXp || 0) + earnedXp,
-              streakDays: studentStreak.streakDays,
-              longestStreak: studentStreak.longestStreak,
-              lastActiveDate: studentStreak.lastActiveDate,
-              ...(studentStreak.streakResetDate ? { streakResetDate: studentStreak.streakResetDate } : {}),
-              activeDates: studentStreak.activeDates
-            };
-            setDoc(doc(db, 'users', targetStudentId), updatedStudent, { merge: true }).catch((e) => {
-              console.error('Error syncing student XP to Firestore:', e);
-            });
-            return updatedStudent;
-          }
-          return usr;
-        })
-      );
-      showToast(`Alhamdulillah! Nilai tilawah ${getUstadzTitle(activeUser)} untuk ${details?.studentName || 'Karyawan'} tersimpan (+${earnedXp} XP Klasemen).`);
+      if (earnedXp > 0) {
+        setRegisteredUsers((prev) =>
+          prev.map((usr) => {
+            if (usr.id === targetStudentId) {
+              const studentStreak = recordDailyActivityStreak(usr);
+              const studentWithXp = applyXpDeltaToUser(usr, earnedXp, new Date());
+              const updatedStudent: ActiveUser = {
+                ...studentWithXp,
+                streakDays: studentStreak.streakDays,
+                longestStreak: studentStreak.longestStreak,
+                lastActiveDate: studentStreak.lastActiveDate,
+                ...(studentStreak.streakResetDate ? { streakResetDate: studentStreak.streakResetDate } : {}),
+                activeDates: studentStreak.activeDates
+              };
+              setDoc(doc(db, 'users', targetStudentId), sanitizeFirestoreData(updatedStudent), { merge: true }).catch((e) => {
+                console.error('Error syncing student XP to Firestore:', e);
+              });
+              return updatedStudent;
+            }
+            return usr;
+          })
+        );
+      }
+      showToast(`Alhamdulillah! Nilai tilawah ${getUstadzTitle(activeUser)} untuk ${details?.studentName || 'Karyawan'} tersimpan.`);
+      return;
     } else if (!isDeptHX && !isUstadz) {
       // Regular employee self-tilawah submission (guided by Ustadz)
       const streakResult = recordDailyActivityStreak(activeUser);
-      const newXp = totalXp + earnedXp;
+      const userWithXp = applyXpDeltaToUser(activeUser, earnedXp, new Date());
+      const newXp = userWithXp.totalXp;
       setTotalXp(newXp);
       setStreakDays(streakResult.streakDays);
 
       const updatedUser: ActiveUser = {
-        ...activeUser,
-        totalXp: newXp,
+        ...userWithXp,
         streakDays: streakResult.streakDays,
         longestStreak: streakResult.longestStreak,
         lastActiveDate: streakResult.lastActiveDate,
@@ -2504,53 +2676,43 @@ export default function App() {
       );
 
       try {
-        await setDoc(doc(db, 'users', activeUser.id), updatedUser, { merge: true });
+        await setDoc(doc(db, 'users', activeUser.id), sanitizeFirestoreData(updatedUser), { merge: true });
         localStorage.setItem('noorworship_active_user_prod_v1', JSON.stringify(updatedUser));
       } catch (e) {}
 
       if (streakResult.isNewDayStreak) {
         showToast(`Alhamdulillah! ${streakResult.statusMessage} (+${earnedXp} XP Ujian Tilawah)`);
       }
-    }
 
-    const todayStr = getLocalDateString();
-    const userCompletionKey = `noorworship_completions_${activeUser.id}_${todayStr}`;
-    let userCompletions: Record<string, DailyTaskCompletionRecord> = {};
-    try {
-      const raw = localStorage.getItem(userCompletionKey);
-      if (raw) userCompletions = JSON.parse(raw);
-    } catch (e) {}
-
-    setTasks((prev) =>
-      prev.map((t) => {
-        const isRecitationTask = t.id === 'task-3' || t.isRecitationTest || t.category === 'Al-Qur’an' || t.category === 'Tilawah & Hifdz' || /setor|tilawah|alqur'an|quran/i.test(t.title);
-        if (isRecitationTask) {
-          userCompletions[t.id] = {
-            completed: true,
-            xp: t.xp,
-            note: 'Telah disetor',
-            completedAt: new Date().toISOString()
-          };
-          return { ...t, completed: true };
-        }
-        return t;
-      })
-    );
-    try {
-      localStorage.setItem(userCompletionKey, JSON.stringify(userCompletions));
-    } catch (e) {}
-
-    const ayahTitle = details?.ayah || 'Surah Al-Mulk (Ayat 1)';
-    const scoreVal = details?.score || 94;
-    const logName = details?.studentName || activeUser.name;
-
-    if (googleToken && spreadsheet) {
+      const todayStr = getLocalDateString();
+      const userCompletionKey = `noorworship_completions_${activeUser.id}_${todayStr}`;
+      let userCompletions: Record<string, DailyTaskCompletionRecord> = {};
       try {
-        await logRecitationToSheets(googleToken, spreadsheet.id, logName, ayahTitle, `${scoreVal}% (Mumtaz)`, '96%', '92%', '95%', 'Mumtaz • Top 5% Karyawan Halaqah', 'Alhamdulillah bacaan tartil dan makharij fasih, tingkatkan ketukan mad akhir ayat.');
-        showToast(`Hasil tes tilawah ${logName} disimpan di Google Sheets!`);
-      } catch (e) {
-        console.error('Error logging recitation to Sheets:', e);
-      }
+        const raw = localStorage.getItem(userCompletionKey);
+        if (raw) userCompletions = JSON.parse(raw);
+      } catch (e) {}
+
+      setTasks((prev) =>
+        prev.map((t) => {
+          if (isTilawahAmalan(t)) return t;
+          const isRecitationTask =
+            Boolean(t.isRecitationTest) ||
+            Boolean(t.directiveId && t.directiveId.startsWith('ibadah-recitation-'));
+          if (isRecitationTask) {
+            userCompletions[t.id] = {
+              completed: true,
+              xp: t.xp,
+              note: 'Telah disetor',
+              completedAt: new Date().toISOString()
+            };
+            return { ...t, completed: true };
+          }
+          return t;
+        })
+      );
+      try {
+        localStorage.setItem(userCompletionKey, JSON.stringify(userCompletions));
+      } catch (e) {}
     }
   };
 

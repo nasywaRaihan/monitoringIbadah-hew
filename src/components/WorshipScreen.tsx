@@ -37,6 +37,10 @@ import { StreakModal } from './StreakModal';
 import { PremiumInitialAvatar } from './PremiumInitialAvatar';
 import { hasUserCompletedIbadahToday } from '../services/streakService';
 import { getUstadzTitle, formatSupervisorDisplayName, isMemberUnderUstadzah } from '../services/ustadzTitle';
+import {
+  ensureUserYearlyScoreCycle,
+  getYearlyResetNoticeInfo
+} from '../services/scorePeriodService';
 
 interface WorshipScreenProps {
   tasks: DailyTask[];
@@ -220,10 +224,11 @@ export const WorshipScreen: React.FC<WorshipScreenProps> = ({
       if (u.role !== 'member' || deletedIds.has(u.id)) return;
       const effectiveHalaqah = (overrides[u.id] !== undefined ? overrides[u.id] : u.halaqah || '').trim();
       if (effectiveHalaqah.toLowerCase() === targetLower) {
+        const normalizedU = ensureUserYearlyScoreCycle(u).user;
         poolMap.set(u.id, {
-          ...u,
+          ...normalizedU,
           halaqah: effectiveHalaqah,
-          totalXp: u.id === activeUser.id ? totalXp : (u.totalXp || 0),
+          totalXp: u.id === activeUser.id ? totalXp : normalizedU.totalXp,
           streakDays: u.id === activeUser.id ? streakDays : (u.streakDays || 0)
         });
       }
@@ -271,6 +276,14 @@ export const WorshipScreen: React.FC<WorshipScreenProps> = ({
   }, []);
 
   const currentMinuteKey = Math.floor(currentTime.getTime() / 60000);
+  const currentYearKey = currentTime.getFullYear();
+  const currentMonthKey = currentTime.getMonth();
+  const currentDayKey = currentTime.getDate();
+
+  const yearlyResetNotice = useMemo(
+    () => getYearlyResetNoticeInfo(activeUser, currentTime),
+    [activeUser, currentYearKey, currentMonthKey, currentDayKey]
+  );
 
   // --- REGIONAL LOCATION & VISITED AREA PRAYER TIMES STATE ---
   const [currentRegion, setCurrentRegion] = useState<RegionLocation>(() => {
@@ -1008,17 +1021,22 @@ export const WorshipScreen: React.FC<WorshipScreenProps> = ({
           )}
         </button>
 
-        <div className="flex flex-col items-center justify-start pt-3 pb-2.5 px-1.5 sm:justify-center sm:p-3 rounded-2xl bg-white shadow-sm border border-[#1b4332]/8 text-center relative min-w-0 select-none">
+        <button
+          type="button"
+          onClick={() => setShowHistoryModal(true)}
+          title={`Klik untuk melihat rincian XP periode ${yearlyResetNotice.currentYear}`}
+          className="flex flex-col items-center justify-start pt-3 pb-2.5 px-1.5 sm:justify-center sm:p-3 rounded-2xl bg-white shadow-sm border border-[#1b4332]/8 hover:border-[#00452c]/35 hover:shadow-md transition-all active:scale-95 text-center relative min-w-0 select-none cursor-pointer group"
+        >
           <div className="flex items-center justify-center gap-0.5 sm:gap-1 text-[#012d1d]">
-            <span className="material-symbols-outlined text-[18px] sm:text-[20px] shrink-0">bolt</span>
+            <span className="material-symbols-outlined text-[18px] sm:text-[20px] shrink-0 group-hover:scale-110 transition-transform">bolt</span>
             <span className="text-lg sm:text-xl font-bold text-[#141b2b] tabular-nums leading-tight truncate">
               {totalXp.toLocaleString()}
             </span>
           </div>
           <span className="text-[10px] sm:text-xs text-[#414844] mt-1 sm:mt-0.5 leading-tight truncate max-w-full flex items-center justify-center">
-            <span className="truncate">Total XP</span>
+            <span className="truncate">Total XP • {yearlyResetNotice.currentYear}</span>
           </span>
-        </div>
+        </button>
 
         <div
           role="button"
@@ -1055,6 +1073,72 @@ export const WorshipScreen: React.FC<WorshipScreenProps> = ({
           </span>
         </div>
       </div>
+
+      {/* Motivational Year-End Reset Notice / New Year Fresh-Start Banner */}
+      {!isUstadz && (yearlyResetNotice.isNearReset || yearlyResetNotice.isNewYearFreshStart) && (
+        <div
+          className={`relative overflow-hidden rounded-2xl p-3.5 sm:p-4 border shadow-sm space-y-2 ${
+            yearlyResetNotice.isNewYearFreshStart
+              ? 'bg-gradient-to-br from-[#e9fbf2] via-white to-[#fff8eb] border-[#00452c]/20 text-[#141b2b]'
+              : yearlyResetNotice.milestoneKey === 'h1'
+              ? 'bg-gradient-to-br from-[#fff5e6] via-[#fffaf2] to-white border-[#d99b26]/45 text-[#141b2b]'
+              : 'bg-gradient-to-br from-[#fff9ee] via-white to-[#f1f3ff] border-[#fed488] text-[#141b2b]'
+          }`}
+        >
+          <div className="flex items-start justify-between gap-2.5">
+            <div className="flex items-start gap-2.5 min-w-0 flex-1">
+              <div
+                className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 shadow-2xs ${
+                  yearlyResetNotice.isNewYearFreshStart
+                    ? 'bg-[#012d1d] text-[#fed488]'
+                    : 'bg-[#fed488] text-[#785a1a]'
+                }`}
+              >
+                <span className="material-symbols-outlined text-[19px]">
+                  {yearlyResetNotice.isNewYearFreshStart ? 'auto_awesome' : 'event_upcoming'}
+                </span>
+              </div>
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  <span
+                    className={`px-2 py-0.5 rounded-full text-[10px] font-extrabold tracking-wide ${
+                      yearlyResetNotice.isNewYearFreshStart
+                        ? 'bg-[#c1ecd4] text-[#002114]'
+                        : 'bg-[#785a1a] text-white'
+                    }`}
+                  >
+                    {yearlyResetNotice.isNewYearFreshStart
+                      ? `Periode ${yearlyResetNotice.currentYear}`
+                      : `H-${yearlyResetNotice.daysRemaining} • Reset 1 Jan 00:00`}
+                  </span>
+                  <span className="text-[10px] font-semibold text-[#414844]">
+                    Riwayat Aman di Dept HX
+                  </span>
+                </div>
+                <h4 className="text-xs sm:text-sm font-bold text-[#012d1d] mt-1 leading-snug">
+                  {yearlyResetNotice.headline}
+                </h4>
+              </div>
+            </div>
+          </div>
+
+          <p className="text-[11px] sm:text-xs text-[#414844] leading-relaxed">
+            {yearlyResetNotice.message}
+          </p>
+
+          <div className="p-2.5 rounded-xl bg-white/85 border border-[#012d1d]/10 flex items-start gap-2">
+            <span
+              className="material-symbols-outlined text-[16px] text-[#00452c] shrink-0 mt-0.5"
+              style={{ fontVariationSettings: "'FILL' 1" }}
+            >
+              favorite
+            </span>
+            <p className="text-[11px] font-semibold text-[#012d1d] leading-snug italic">
+              &ldquo;{yearlyResetNotice.encouragementQuote}&rdquo;
+            </p>
+          </div>
+        </div>
+      )}
 
       {/* Ringkasan Kehadiran Halaqah (Animated Summary Card) */}
       <div
@@ -1582,16 +1666,36 @@ export const WorshipScreen: React.FC<WorshipScreenProps> = ({
             </div>
 
             {/* Total XP Highlight */}
-            <div className="p-4 rounded-2xl bg-gradient-to-r from-[#012d1d] to-[#1b4332] text-white flex items-center justify-between shadow-sm">
-              <div>
-                <span className="text-[11px] text-[#92f7c3] font-medium block">Total Akumulasi XP</span>
-                <span className="text-2xl font-extrabold text-[#fed488] tabular-nums">{totalXp.toLocaleString()} XP</span>
+            <div className="p-4 rounded-2xl bg-gradient-to-r from-[#012d1d] to-[#1b4332] text-white space-y-2 shadow-sm">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <span className="text-[11px] text-[#92f7c3] font-medium block">
+                    Total Akumulasi XP ({yearlyResetNotice.currentYear})
+                  </span>
+                  <span className="text-2xl font-extrabold text-[#fed488] tabular-nums">
+                    {totalXp.toLocaleString()} XP
+                  </span>
+                </div>
+                <div className="text-right">
+                  <span className="px-2.5 py-1 rounded-full bg-white/15 text-white text-[10px] font-bold border border-white/20">
+                    {streakDays} Hari Istiqamah 🔥
+                  </span>
+                </div>
               </div>
-              <div className="text-right">
-                <span className="px-2.5 py-1 rounded-full bg-white/15 text-white text-[10px] font-bold border border-white/20">
-                  {streakDays} Hari Istiqamah 🔥
+              <div className="pt-2 border-t border-white/15 flex items-center justify-between gap-2 text-[10px] text-[#c1ecd4]">
+                <span>Reset otomatis setiap 1 Januari 00:00</span>
+                <span className="font-semibold text-[#fed488]">
+                  Riwayat penuh tersimpan di Dept HX
                 </span>
               </div>
+              {yearlyResetNotice.isNearReset && (
+                <div className="p-2.5 rounded-xl bg-white/10 border border-[#fed488]/30 text-[11px] text-[#fff8e7] leading-snug">
+                  <strong className="text-[#fed488]">
+                    H-{yearlyResetNotice.daysRemaining} menuju 1 Januari {yearlyResetNotice.nextYear}:
+                  </strong>{' '}
+                  {yearlyResetNotice.encouragementQuote}
+                </div>
+              )}
             </div>
 
             {(() => {

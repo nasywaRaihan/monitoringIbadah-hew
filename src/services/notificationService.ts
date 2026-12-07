@@ -6,6 +6,7 @@ export interface AppNotification {
   targetUserId?: string;
   recipientName?: string;
   targetHalaqah?: string;
+  targetRole?: 'all' | 'admin' | 'member';
   isGlobal?: boolean;
   senderName?: string;
   title: string;

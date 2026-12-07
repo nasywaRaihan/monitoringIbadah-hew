@@ -143,6 +143,11 @@ export interface ReciterProfile {
   tajweedAcc: number;
   streakDays: number;
   totalXp: string;
+  numericTotalXp?: number;
+  lifetimeXp?: number;
+  scoreYear?: number;
+  yearlyXpHistory?: Record<string, number>;
+  monthlyXpHistory?: Record<string, number>;
   currentActivity: string;
   lastActive: string;
 }
@@ -170,6 +175,10 @@ export interface ActiveUser {
   avatar: string;
   role: 'member' | 'admin' | 'dept-hx' | 'hq-admin';
   totalXp: number;
+  scoreYear?: number;
+  lifetimeXp?: number;
+  yearlyXpHistory?: Record<string, number>;
+  monthlyXpHistory?: Record<string, number>;
   streakDays: number;
   lastActiveDate?: string;
   streakResetDate?: string;

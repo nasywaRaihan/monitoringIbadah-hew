@@ -12,6 +12,12 @@ import {
 } from 'recharts';
 import { ActiveUser, HalaqahAttendanceSession } from '../types';
 import { getLocalDateString, evaluateStreakOnLoad } from '../services/streakService';
+import {
+  getAvailableHistoryYears,
+  getUserLifetimeXp,
+  getUserCurrentYearXp,
+  getUserXpForPeriod
+} from '../services/scorePeriodService';
 
 export interface HalaqahAnalyticsChartProps {
   users: ActiveUser[];
@@ -221,6 +227,9 @@ export const HalaqahAnalyticsChart: React.FC<HalaqahAnalyticsChartProps> = ({
   const [chartView, setChartView] = useState<'trend' | 'members'>('trend');
   const [selectedHalaqah, setSelectedHalaqah] = useState<string>('all');
   const [selectedUserId, setSelectedUserId] = useState<string>('');
+  const [selectedHistoryYear, setSelectedHistoryYear] = useState<string>('rolling');
+  const [isHistoryYearDropdownOpen, setIsHistoryYearDropdownOpen] = useState<boolean>(false);
+  const historyYearDropdownRef = useRef<HTMLDivElement | null>(null);
   const [isHalaqahDropdownOpen, setIsHalaqahDropdownOpen] = useState<boolean>(false);
   const halaqahDropdownRef = useRef<HTMLDivElement | null>(null);
   const [isPersonDropdownOpen, setIsPersonDropdownOpen] = useState<boolean>(false);
@@ -232,8 +241,13 @@ export const HalaqahAnalyticsChart: React.FC<HalaqahAnalyticsChartProps> = ({
     const source = (allEmployees && allEmployees.length > 0 ? allEmployees : users).filter(
       (u) => u.role === 'member'
     );
-    return [...source].sort((a, b) => (b.totalXp || 0) - (a.totalXp || 0));
+    return [...source].sort((a, b) => getUserCurrentYearXp(b) - getUserCurrentYearXp(a));
   }, [allEmployees, users]);
+
+  const availableYears = useMemo(
+    () => getAvailableHistoryYears(memberPool, attendanceSessions),
+    [memberPool, attendanceSessions]
+  );
 
   const halaqahMemberCounts = useMemo(() => {
     const counts = new Map<string, number>();
@@ -247,7 +261,7 @@ export const HalaqahAnalyticsChart: React.FC<HalaqahAnalyticsChartProps> = ({
 
   // Close custom dropdowns on outside click or Escape key
   useEffect(() => {
-    if (!isHalaqahDropdownOpen && !isPersonDropdownOpen) return;
+    if (!isHalaqahDropdownOpen && !isPersonDropdownOpen && !isHistoryYearDropdownOpen) return;
     const handlePointerDown = (event: MouseEvent) => {
       if (halaqahDropdownRef.current && !halaqahDropdownRef.current.contains(event.target as Node)) {
         setIsHalaqahDropdownOpen(false);
@@ -255,11 +269,15 @@ export const HalaqahAnalyticsChart: React.FC<HalaqahAnalyticsChartProps> = ({
       if (personDropdownRef.current && !personDropdownRef.current.contains(event.target as Node)) {
         setIsPersonDropdownOpen(false);
       }
+      if (historyYearDropdownRef.current && !historyYearDropdownRef.current.contains(event.target as Node)) {
+        setIsHistoryYearDropdownOpen(false);
+      }
     };
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         setIsHalaqahDropdownOpen(false);
         setIsPersonDropdownOpen(false);
+        setIsHistoryYearDropdownOpen(false);
       }
     };
     document.addEventListener('mousedown', handlePointerDown);
@@ -268,7 +286,7 @@ export const HalaqahAnalyticsChart: React.FC<HalaqahAnalyticsChartProps> = ({
       document.removeEventListener('mousedown', handlePointerDown);
       document.removeEventListener('keydown', handleKeyDown);
     };
-  }, [isHalaqahDropdownOpen, isPersonDropdownOpen]);
+  }, [isHalaqahDropdownOpen, isPersonDropdownOpen, isHistoryYearDropdownOpen]);
 
   useEffect(() => {
     if (!isPersonDropdownOpen) {
@@ -328,18 +346,32 @@ export const HalaqahAnalyticsChart: React.FC<HalaqahAnalyticsChartProps> = ({
     if (period === 'yearly') {
       const [todayY, todayM] = todayKey.split('-').map(Number);
       const monthBuckets: { year: number; month: number; monthKey: string; label: string; fullDate: string }[] = [];
-      for (let offset = 11; offset >= 0; offset--) {
-        const dt = new Date(todayY, (todayM || 1) - 1 - offset, 1);
-        const y = dt.getFullYear();
-        const m = dt.getMonth() + 1;
-        const monthKey = `${y}-${String(m).padStart(2, '0')}`;
-        monthBuckets.push({
-          year: y,
-          month: m,
-          monthKey,
-          label: SHORT_MONTH_ID[m - 1] || '',
-          fullDate: `${FULL_MONTH_ID[m - 1] || ''} ${y}`
-        });
+      if (isDeptHX && selectedHistoryYear !== 'rolling' && /^\d{4}$/.test(selectedHistoryYear)) {
+        const targetY = Number(selectedHistoryYear);
+        for (let m = 1; m <= 12; m++) {
+          const monthKey = `${targetY}-${String(m).padStart(2, '0')}`;
+          monthBuckets.push({
+            year: targetY,
+            month: m,
+            monthKey,
+            label: SHORT_MONTH_ID[m - 1] || '',
+            fullDate: `${FULL_MONTH_ID[m - 1] || ''} ${targetY}`
+          });
+        }
+      } else {
+        for (let offset = 11; offset >= 0; offset--) {
+          const dt = new Date(todayY, (todayM || 1) - 1 - offset, 1);
+          const y = dt.getFullYear();
+          const m = dt.getMonth() + 1;
+          const monthKey = `${y}-${String(m).padStart(2, '0')}`;
+          monthBuckets.push({
+            year: y,
+            month: m,
+            monthKey,
+            label: SHORT_MONTH_ID[m - 1] || '',
+            fullDate: `${FULL_MONTH_ID[m - 1] || ''} ${y}`
+          });
+        }
       }
 
       let sumYearXp = 0;
@@ -349,14 +381,21 @@ export const HalaqahAnalyticsChart: React.FC<HalaqahAnalyticsChartProps> = ({
         let streakPeakSum = 0;
         let activeCount = 0;
 
-        userMaps.forEach(({ xpByDate, activeDateSet }) => {
+        userMaps.forEach(({ user, xpByDate, activeDateSet }) => {
           let userHasActivityInMonth = false;
+          let userDailyMonthXp = 0;
           xpByDate.forEach((val, dk) => {
             if (dk.startsWith(prefix)) {
-              monthXp += val;
+              userDailyMonthXp += val;
               if (val > 0) userHasActivityInMonth = true;
             }
           });
+          const storedMonthXp = Number(user.monthlyXpHistory?.[bucket.monthKey] || 0);
+          const resolvedUserMonthXp = Math.max(userDailyMonthXp, storedMonthXp);
+          if (resolvedUserMonthXp > 0) {
+            monthXp += resolvedUserMonthXp;
+            userHasActivityInMonth = true;
+          }
 
           let userPeakStreakInMonth = 0;
           activeDateSet.forEach((dk) => {
@@ -406,7 +445,11 @@ export const HalaqahAnalyticsChart: React.FC<HalaqahAnalyticsChartProps> = ({
             ) / 10
           : 0;
       const yearPrefixes = new Set(monthBuckets.map((b) => `${b.monthKey}-`));
-      const activeMembersInYear = userMaps.filter(({ xpByDate, activeDateSet }) => {
+      const monthKeySet = new Set(monthBuckets.map((b) => b.monthKey));
+      const activeMembersInYear = userMaps.filter(({ user, xpByDate, activeDateSet }) => {
+        for (const mk of monthKeySet) {
+          if (Number(user.monthlyXpHistory?.[mk] || 0) > 0) return true;
+        }
         for (const dk of activeDateSet) {
           if (yearPrefixes.has(dk.slice(0, 8))) return true;
         }
@@ -490,23 +533,30 @@ export const HalaqahAnalyticsChart: React.FC<HalaqahAnalyticsChartProps> = ({
       avgOrCurrentStreak: `${avgStreakNow} hari`,
       activeDaysOrMembersLabel: `${activeMembersInPeriod} / ${effectiveUsers.length} aktif`
     };
-  }, [effectiveUsers, attendanceSessions, daysCount, period, allowPersonMode, hxMode]);
+  }, [effectiveUsers, attendanceSessions, daysCount, period, allowPersonMode, hxMode, isDeptHX, selectedHistoryYear]);
 
   const memberComparisonData = useMemo<MemberComparisonPoint[]>(() => {
+    const useArchivedYear =
+      isDeptHX && period === 'yearly' && selectedHistoryYear !== 'rolling' && /^\d{4}$/.test(selectedHistoryYear);
+    const resolveMemberXp = (u: ActiveUser) =>
+      useArchivedYear
+        ? getUserXpForPeriod(u, `year:${Number(selectedHistoryYear)}`, attendanceSessions)
+        : getUserCurrentYearXp(u);
+
     return [...effectiveUsers]
-      .sort((a, b) => (b.totalXp || 0) - (a.totalXp || 0))
+      .sort((a, b) => resolveMemberXp(b) - resolveMemberXp(a))
       .slice(0, 10)
       .map((u) => {
         const firstWord = (u.name || 'Anggota').trim().split(/\s+/)[0] || 'Anggota';
         return {
           name: u.name,
           shortName: firstWord.length > 10 ? `${firstWord.slice(0, 9)}…` : firstWord,
-          xp: Math.round(u.totalXp || 0),
+          xp: Math.round(resolveMemberXp(u)),
           streak: u.streakDays || 0,
           halaqah: u.halaqah || '-'
         };
       });
-  }, [effectiveUsers]);
+  }, [effectiveUsers, isDeptHX, period, selectedHistoryYear, attendanceSessions]);
 
   const selectedPerson =
     allowPersonMode && hxMode === 'per-orang'
@@ -520,8 +570,13 @@ export const HalaqahAnalyticsChart: React.FC<HalaqahAnalyticsChartProps> = ({
     : `${scopeLabel} · ${effectiveUsers.length} Anggota`;
 
   const totalAccumulatedXp = useMemo(
-    () => effectiveUsers.reduce((sum, u) => sum + (u.totalXp || 0), 0),
+    () => effectiveUsers.reduce((sum, u) => sum + getUserCurrentYearXp(u), 0),
     [effectiveUsers]
+  );
+
+  const totalLifetimeAllTimeXp = useMemo(
+    () => effectiveUsers.reduce((sum, u) => sum + getUserLifetimeXp(u, attendanceSessions), 0),
+    [effectiveUsers, attendanceSessions]
   );
 
   const isSinglePersonMode = allowPersonMode && hxMode === 'per-orang';
@@ -648,9 +703,10 @@ export const HalaqahAnalyticsChart: React.FC<HalaqahAnalyticsChartProps> = ({
         </div>
       </div>
 
-      {/* Selector Row for Dept HX: Pick Person (Per Orang) or Filter Halaqah (Keseluruhan) */}
-      {(isSinglePersonMode || (isDeptHX && halaqahNames.length > 1)) && (
-        <div className="flex flex-col sm:flex-row sm:items-center gap-2 min-w-0 w-full">
+      {/* Selector Row for Dept HX: Pick Person (Per Orang), Filter Halaqah (Keseluruhan), and Archive Year (Tahunan) */}
+      {(isSinglePersonMode || (isDeptHX && halaqahNames.length > 1) || (isDeptHX && period === 'yearly')) && (
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5 min-w-0 w-full">
+          <div className="flex-1 min-w-0">
           {isSinglePersonMode ? (
             <div className="flex flex-col sm:flex-row sm:items-center gap-1.5 sm:gap-2.5 w-full min-w-0">
               <label
@@ -686,7 +742,7 @@ export const HalaqahAnalyticsChart: React.FC<HalaqahAnalyticsChartProps> = ({
                   <div className="flex items-center gap-1.5 shrink-0">
                     {selectedPerson && (
                       <span className="text-[11px] font-medium text-[#414844] tabular-nums hidden xs:inline">
-                        {(selectedPerson.totalXp || 0).toLocaleString('id-ID')} XP · {selectedPerson.streakDays || 0}h
+                        {getUserCurrentYearXp(selectedPerson).toLocaleString('id-ID')} XP · {selectedPerson.streakDays || 0}h
                       </span>
                     )}
                     <span
@@ -791,7 +847,7 @@ export const HalaqahAnalyticsChart: React.FC<HalaqahAnalyticsChartProps> = ({
                                     isSelected ? 'text-[#c1ecd4]' : 'text-[#414844]'
                                   }`}
                                 >
-                                  {(u.totalXp || 0).toLocaleString('id-ID')} XP · {u.streakDays || 0}h
+                                  {getUserCurrentYearXp(u).toLocaleString('id-ID')} XP · {u.streakDays || 0}h
                                 </span>
                                 {isSelected && (
                                   <span className="material-symbols-outlined text-[15px] text-[#fed488]">
@@ -959,6 +1015,148 @@ export const HalaqahAnalyticsChart: React.FC<HalaqahAnalyticsChartProps> = ({
               </div>
             )
           )}
+          </div>
+
+          {isDeptHX && period === 'yearly' && (
+            <div className="flex flex-col sm:flex-row sm:items-center gap-1.5 sm:gap-2 shrink-0">
+              <label
+                htmlFor="hx-analytics-year-select"
+                className="text-xs font-semibold text-[#414844] shrink-0"
+              >
+                Arsip Tahun:
+              </label>
+              <div className="relative w-full sm:w-52" ref={historyYearDropdownRef}>
+                <button
+                  id="hx-analytics-year-select"
+                  type="button"
+                  onClick={() => setIsHistoryYearDropdownOpen((prev) => !prev)}
+                  aria-expanded={isHistoryYearDropdownOpen}
+                  aria-haspopup="listbox"
+                  className={`w-full min-w-0 flex items-center justify-between gap-2 px-3 py-2 rounded-xl border text-left transition-all cursor-pointer focus:outline-none ${
+                    selectedHistoryYear !== 'rolling'
+                      ? 'bg-[#012d1d] text-white border-[#012d1d] shadow-xs'
+                      : isHistoryYearDropdownOpen
+                      ? 'bg-white border-[#00452c]/50 ring-2 ring-[#00452c]/15 shadow-xs text-[#012d1d]'
+                      : 'bg-[#f8f9ff] hover:bg-[#f1f4ff] border-[#1b4332]/15 hover:border-[#012d1d]/30 text-[#012d1d]'
+                  }`}
+                >
+                  <div className="flex items-center gap-2 min-w-0 flex-1">
+                    <span
+                      className={`w-6 h-6 rounded-lg flex items-center justify-center shrink-0 ${
+                        selectedHistoryYear !== 'rolling'
+                          ? 'bg-[#fed488]/20 text-[#fed488]'
+                          : 'bg-[#012d1d]/8 text-[#012d1d]'
+                      }`}
+                    >
+                      <span className="material-symbols-outlined text-[15px]">calendar_month</span>
+                    </span>
+                    <span className="text-xs font-bold truncate">
+                      {selectedHistoryYear === 'rolling'
+                        ? '12 Bulan Terakhir'
+                        : `Tahun ${selectedHistoryYear}`}
+                    </span>
+                  </div>
+                  <span
+                    className={`material-symbols-outlined text-[18px] shrink-0 transition-transform duration-200 ${
+                      selectedHistoryYear !== 'rolling' ? 'text-[#fed488]' : 'text-[#012d1d]/75'
+                    } ${isHistoryYearDropdownOpen ? 'rotate-180' : ''}`}
+                  >
+                    expand_more
+                  </span>
+                </button>
+
+                {isHistoryYearDropdownOpen && (
+                  <div
+                    role="listbox"
+                    aria-label="Pilih Arsip Tahun"
+                    className="absolute left-0 right-0 sm:left-auto sm:right-0 sm:w-64 top-[calc(100%+6px)] z-40 bg-white rounded-2xl border border-[#1b4332]/15 shadow-[0_18px_40px_-12px_rgba(1,45,29,0.22)] overflow-hidden p-1.5 space-y-0.5"
+                  >
+                    <button
+                      type="button"
+                      role="option"
+                      aria-selected={selectedHistoryYear === 'rolling'}
+                      onClick={() => {
+                        setSelectedHistoryYear('rolling');
+                        setIsHistoryYearDropdownOpen(false);
+                      }}
+                      className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl text-left transition-colors cursor-pointer ${
+                        selectedHistoryYear === 'rolling'
+                          ? 'bg-[#012d1d] text-white'
+                          : 'hover:bg-[#f1f4ff] text-[#141b2b]'
+                      }`}
+                    >
+                      <div className="min-w-0">
+                        <div className="text-xs font-bold">12 Bulan Terakhir</div>
+                        <div
+                          className={`text-[10px] ${
+                            selectedHistoryYear === 'rolling' ? 'text-[#c1ecd4]' : 'text-[#414844]'
+                          }`}
+                        >
+                          Rentang bergulir otomatis
+                        </div>
+                      </div>
+                      {selectedHistoryYear === 'rolling' && (
+                        <span className="material-symbols-outlined text-[15px] text-[#fed488]">
+                          check_circle
+                        </span>
+                      )}
+                    </button>
+
+                    <div className="my-1 border-t border-[#1b4332]/8" />
+
+                    {availableYears.map((yr) => {
+                      const yrStr = String(yr);
+                      const isSelected = selectedHistoryYear === yrStr;
+                      return (
+                        <button
+                          key={yr}
+                          type="button"
+                          role="option"
+                          aria-selected={isSelected}
+                          onClick={() => {
+                            setSelectedHistoryYear(yrStr);
+                            setIsHistoryYearDropdownOpen(false);
+                          }}
+                          className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl text-left transition-colors cursor-pointer ${
+                            isSelected
+                              ? 'bg-[#012d1d] text-white'
+                              : 'hover:bg-[#f1f4ff] text-[#141b2b]'
+                          }`}
+                        >
+                          <div className="flex items-center gap-2 min-w-0">
+                            <span
+                              className={`w-7 h-7 rounded-lg flex items-center justify-center shrink-0 text-[10px] font-extrabold tabular-nums ${
+                                isSelected
+                                  ? 'bg-[#fed488]/20 text-[#fed488]'
+                                  : 'bg-[#012d1d]/8 text-[#012d1d]'
+                              }`}
+                            >
+                              {yr}
+                            </span>
+                            <div className="min-w-0">
+                              <div className="text-xs font-bold">Tahun {yr}</div>
+                              <div
+                                className={`text-[10px] ${
+                                  isSelected ? 'text-[#c1ecd4]' : 'text-[#414844]'
+                                }`}
+                              >
+                                {yr === new Date().getFullYear() ? 'Tahun berjalan' : 'Arsip tersimpan'}
+                              </div>
+                            </div>
+                          </div>
+                          {isSelected && (
+                            <span className="material-symbols-outlined text-[15px] text-[#fed488]">
+                              check_circle
+                            </span>
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
         </div>
       )}
 
@@ -966,13 +1164,21 @@ export const HalaqahAnalyticsChart: React.FC<HalaqahAnalyticsChartProps> = ({
       <div className="grid grid-cols-3 divide-x divide-[#1b4332]/10 border-y border-[#1b4332]/10 py-3">
         <div className="pr-2 sm:pr-4">
           <div className="text-[11px] text-[#414844] font-medium">
-            {period === 'weekly' ? 'XP 7 Hari' : period === 'monthly' ? 'XP 30 Hari' : 'XP 12 Bulan'}
+            {period === 'weekly'
+              ? 'XP 7 Hari'
+              : period === 'monthly'
+              ? 'XP 30 Hari'
+              : selectedHistoryYear !== 'rolling'
+              ? `XP Tahun ${selectedHistoryYear}`
+              : 'XP 12 Bulan'}
           </div>
           <div className="text-base sm:text-lg font-extrabold text-[#012d1d] tabular-nums mt-0.5">
             +{periodXpTotal.toLocaleString('id-ID')}
           </div>
           <div className="text-[10px] text-[#414844]/80 tabular-nums truncate">
-            Total: {Math.round(totalAccumulatedXp).toLocaleString('id-ID')} XP
+            {isDeptHX
+              ? `All-Time: ${Math.round(totalLifetimeAllTimeXp).toLocaleString('id-ID')} XP`
+              : `Tahun Ini: ${Math.round(totalAccumulatedXp).toLocaleString('id-ID')} XP`}
           </div>
         </div>
 
@@ -1002,6 +1208,8 @@ export const HalaqahAnalyticsChart: React.FC<HalaqahAnalyticsChartProps> = ({
               ? 'Periode pekan ini'
               : period === 'monthly'
               ? '30 hari terakhir'
+              : selectedHistoryYear !== 'rolling'
+              ? `Jan – Des ${selectedHistoryYear}`
               : '12 bulan terakhir'}
           </div>
         </div>

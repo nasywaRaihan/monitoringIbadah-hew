@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { collection, onSnapshot, query, orderBy, limit } from 'firebase/firestore';
 import { db } from '../services/firebase';
 import { LeaderboardUser, ActiveUser, HalaqahAttendanceSession } from '../types';
@@ -6,6 +6,18 @@ import { DEFAULT_BASE_HALAQAHS, HalaqahDetail } from './HQAdminScreen';
 import { PremiumInitialAvatar } from './PremiumInitialAvatar';
 import { getUstadzTitle, formatSupervisorDisplayName } from '../services/ustadzTitle';
 import { evaluateStreakOnLoad } from '../services/streakService';
+import {
+  ScorePeriodFilter,
+  ensureUserYearlyScoreCycle,
+  getCurrentCalendarYear,
+  getUserCurrentYearXp,
+  getUserXpForPeriod,
+  getUserLifetimeXp,
+  getAvailableHistoryYears,
+  getAvailableHistoryMonths,
+  formatMonthKeyIndonesian
+} from '../services/scorePeriodService';
+import { downloadExcelSheet } from '../services/csvExport';
 
 interface LeaderboardScreenProps {
   userXp: number;
@@ -36,7 +48,8 @@ export const LeaderboardScreen: React.FC<LeaderboardScreenProps> = ({
   onShowToast,
   activeUser,
   onOpenAuth,
-  registeredUsers
+  registeredUsers,
+  attendanceSessions = []
 }) => {
   const isDeptHX = activeUser?.role === 'dept-hx' || activeUser?.role === 'hq-admin';
   const [scope, setScope] = useState<'group' | 'global'>('group');
@@ -52,10 +65,35 @@ export const LeaderboardScreen: React.FC<LeaderboardScreenProps> = ({
   
   // Sub-filter for Dept HX in "Per Halaqah" mode: 'all' or specific halaqah name
   const [selectedHalaqahFilter, setSelectedHalaqahFilter] = useState<string>('all');
+  // Period / Archive filter (Dept HX only)
+  const [scorePeriodFilter, setScorePeriodFilter] = useState<ScorePeriodFilter>('current-year');
+  const [isPeriodDropdownOpen, setIsPeriodDropdownOpen] = useState<boolean>(false);
+  const [periodDropdownTab, setPeriodDropdownTab] = useState<'year' | 'month'>('year');
+  const periodDropdownRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!isPeriodDropdownOpen) return;
+    const handlePointerDown = (event: MouseEvent) => {
+      if (periodDropdownRef.current && !periodDropdownRef.current.contains(event.target as Node)) {
+        setIsPeriodDropdownOpen(false);
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setIsPeriodDropdownOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [isPeriodDropdownOpen]);
 
   // Listen to all users in Firestore for leaderboard
   useEffect(() => {
-    const q = query(collection(db, 'users'), orderBy('totalXp', 'desc'), limit(100));
+    const q = query(collection(db, 'users'), orderBy('totalXp', 'desc'), limit(500));
     const unsub = onSnapshot(q, (snapshot) => {
       const users: ActiveUser[] = [];
       snapshot.forEach((docSnap) => {
@@ -114,7 +152,7 @@ export const LeaderboardScreen: React.FC<LeaderboardScreenProps> = ({
       registeredUsers.forEach((u) => {
         if (u.role === 'member' && !LEGACY_DEMO_IDS.has(u.id) && !deletedIds.has(u.id)) {
           const effectiveHalaqah = overrides[u.id] !== undefined ? overrides[u.id] : u.halaqah;
-          const merged = { ...(map.get(u.id) || {}), ...u, halaqah: effectiveHalaqah };
+          const merged = ensureUserYearlyScoreCycle({ ...(map.get(u.id) || {}), ...u, halaqah: effectiveHalaqah }).user;
           map.set(u.id, {
             ...merged,
             streakDays: evaluateStreakOnLoad(merged).currentStreak
@@ -127,7 +165,7 @@ export const LeaderboardScreen: React.FC<LeaderboardScreenProps> = ({
     liveUsers.forEach((u) => {
       if (u.role === 'member' && !LEGACY_DEMO_IDS.has(u.id) && !deletedIds.has(u.id)) {
         const effectiveHalaqah = overrides[u.id] !== undefined ? overrides[u.id] : u.halaqah;
-        const merged = { ...(map.get(u.id) || {}), ...u, halaqah: effectiveHalaqah };
+        const merged = ensureUserYearlyScoreCycle({ ...(map.get(u.id) || {}), ...u, halaqah: effectiveHalaqah }).user;
         map.set(u.id, {
           ...merged,
           streakDays: evaluateStreakOnLoad(merged).currentStreak
@@ -138,13 +176,14 @@ export const LeaderboardScreen: React.FC<LeaderboardScreenProps> = ({
     // 4. Ensure activeUser's live XP and streak are always reflected immediately
     if (activeUser && activeUser.role === 'member' && !LEGACY_DEMO_IDS.has(activeUser.id) && !deletedIds.has(activeUser.id)) {
       const effectiveHalaqah = overrides[activeUser.id] !== undefined ? overrides[activeUser.id] : activeUser.halaqah;
-      map.set(activeUser.id, {
+      const normalizedActive = ensureUserYearlyScoreCycle({
         ...(map.get(activeUser.id) || {}),
         ...activeUser,
         halaqah: effectiveHalaqah,
         totalXp: userXp,
         streakDays: userStreak
-      });
+      }).user;
+      map.set(activeUser.id, normalizedActive);
     }
 
     return Array.from(map.values());
@@ -183,24 +222,135 @@ export const LeaderboardScreen: React.FC<LeaderboardScreenProps> = ({
     return Array.from(names);
   }, [halaqahDetailsList, allEmployees]);
 
-  // Helper to get formatted ranked leaderboard list for a given set of users
-  const formatLeaderboardUsers = (users: ActiveUser[]): LeaderboardUser[] => {
-    return [...users]
-      .sort((a, b) => {
-        const xpDiff = (b.totalXp || 0) - (a.totalXp || 0);
+  const currentCalendarYear = getCurrentCalendarYear();
+  const effectivePeriodFilter: ScorePeriodFilter = isDeptHX ? scorePeriodFilter : 'current-year';
+
+  const availableHistoryYears = useMemo(
+    () => getAvailableHistoryYears(allEmployees, attendanceSessions),
+    [allEmployees, attendanceSessions]
+  );
+
+  const availableHistoryMonths = useMemo(
+    () => getAvailableHistoryMonths(allEmployees, attendanceSessions),
+    [allEmployees, attendanceSessions]
+  );
+
+  const scorePeriodLabel = useMemo(() => {
+    if (effectivePeriodFilter === 'current-year') return `Tahun ${currentCalendarYear} (Aktif)`;
+    if (effectivePeriodFilter === 'all-time') return 'Keseluruhan (All-Time)';
+    if (effectivePeriodFilter.startsWith('year:')) {
+      return `Tahun ${effectivePeriodFilter.slice('year:'.length)}`;
+    }
+    if (effectivePeriodFilter.startsWith('month:')) {
+      return formatMonthKeyIndonesian(effectivePeriodFilter.slice('month:'.length));
+    }
+    return `Tahun ${currentCalendarYear}`;
+  }, [effectivePeriodFilter, currentCalendarYear]);
+
+  const resolveUserPeriodXp = (u: ActiveUser): number =>
+    getUserXpForPeriod(u, effectivePeriodFilter, attendanceSessions);
+
+  const handleDownloadLeaderboardData = () => {
+    const sortByPeriod = (list: ActiveUser[]) =>
+      [...list].sort((a, b) => {
+        const xpDiff = resolveUserPeriodXp(b) - resolveUserPeriodXp(a);
         if (xpDiff !== 0) return xpDiff;
         const streakDiff = (b.streakDays || 0) - (a.streakDays || 0);
         if (streakDiff !== 0) return streakDiff;
         return (a.name || '').localeCompare(b.name || '', 'id');
+      });
+
+    const getSupervisorForUser = (u: ActiveUser): string => {
+      const hDetail = halaqahDetailsList.find(
+        (h) => h.name.trim().toLowerCase() === (u.halaqah || '').trim().toLowerCase()
+      );
+      return formatSupervisorDisplayName(hDetail?.supervisor || u.supervisor || 'Ustadz/ah Pembimbing');
+    };
+
+    let targetRows: { rank: number; user: ActiveUser }[] = [];
+    let scopeDesc = 'Peringkat Global';
+    let fileScopeSlug = 'Global';
+
+    if (scope === 'global') {
+      targetRows = sortByPeriod(allEmployees).map((user, idx) => ({ rank: idx + 1, user }));
+    } else if (selectedHalaqahFilter !== 'all') {
+      const targetLower = activeHalaqahTarget.trim().toLowerCase();
+      const members = allEmployees.filter(
+        (u) => (u.halaqah || '').trim().toLowerCase() === targetLower
+      );
+      targetRows = sortByPeriod(members).map((user, idx) => ({ rank: idx + 1, user }));
+      scopeDesc = activeHalaqahTarget;
+      fileScopeSlug = activeHalaqahTarget.replace(/[^a-zA-Z0-9]+/g, '_');
+    } else {
+      scopeDesc = 'Semua Halaqah';
+      fileScopeSlug = 'Per_Halaqah';
+      allHalaqahNames.forEach((hName) => {
+        const members = allEmployees.filter((u) => u.halaqah === hName);
+        sortByPeriod(members).forEach((user, idx) => {
+          targetRows.push({ rank: idx + 1, user });
+        });
+      });
+      // Include any employees without a listed halaqah at the end
+      const listedNames = new Set(allHalaqahNames);
+      const unassigned = allEmployees.filter((u) => !u.halaqah || !listedNames.has(u.halaqah));
+      sortByPeriod(unassigned).forEach((user, idx) => {
+        targetRows.push({ rank: idx + 1, user });
+      });
+    }
+
+    if (targetRows.length === 0) {
+      onShowToast('Belum ada data peringkat karyawan untuk diunduh');
+      return;
+    }
+
+    const headers = [
+      scope === 'group' && selectedHalaqahFilter === 'all' ? 'Peringkat Halaqah' : 'Peringkat',
+      'Nama Karyawan',
+      'Kelompok Halaqah',
+      'Ustadz/ah Pembimbing',
+      'Streak (Hari)',
+      `Skor (${scorePeriodLabel})`,
+      `Skor Tahun ${currentCalendarYear}`,
+      'Total Keseluruhan (All-Time)'
+    ];
+
+    const rows = targetRows.map(({ rank, user }) => [
+      rank,
+      user.name,
+      user.halaqah || 'Tanpa Halaqah',
+      getSupervisorForUser(user),
+      user.streakDays || 0,
+      resolveUserPeriodXp(user),
+      getUserCurrentYearXp(user),
+      getUserLifetimeXp(user, attendanceSessions)
+    ]);
+
+    const periodSlug = effectivePeriodFilter.replace(/[^a-zA-Z0-9_-]+/g, '_');
+    const dateStamp = new Date().toISOString().slice(0, 10);
+    const filename = `JejakTaqwa_Peringkat_${fileScopeSlug}_${periodSlug}_${dateStamp}`;
+    downloadExcelSheet(filename, headers, rows, scope === 'global' ? 'Peringkat Global' : 'Per Halaqah');
+    onShowToast(`Data ${scopeDesc} (${scorePeriodLabel}) berhasil diunduh (.xlsx)!`);
+  };
+
+  // Helper to get formatted ranked leaderboard list for a given set of users
+  const formatLeaderboardUsers = (users: ActiveUser[]): LeaderboardUser[] => {
+    return [...users]
+      .map((u) => ({ user: u, periodXp: resolveUserPeriodXp(u) }))
+      .sort((a, b) => {
+        const xpDiff = b.periodXp - a.periodXp;
+        if (xpDiff !== 0) return xpDiff;
+        const streakDiff = (b.user.streakDays || 0) - (a.user.streakDays || 0);
+        if (streakDiff !== 0) return streakDiff;
+        return (a.user.name || '').localeCompare(b.user.name || '', 'id');
       })
-      .map((u, index) => ({
+      .map(({ user: u, periodXp }, index) => ({
         rank: index + 1,
         name: u.name,
-        xp: u.totalXp || 0,
+        xp: periodXp,
         streak: u.streakDays || 0,
         avatar: u.avatar || 'https://lh3.googleusercontent.com/aida-public/AB6AXuDD9rhoZ_oKw2kaX_ib087jl58ZWxEyxXJe-f4-lkyam50XjJD1y4vmoJo_OP09N6wOgiWdvpNv5yr2G5JpuvLbm3TjeqXW0MHbuS6TtuFe6htOFVs18a00iBznKV3vany3LAk28L6AP7NVZ7sHf96ricgJ9NAjW7IvzR3eOOx6e1jpn11EVj5B7ar7C5WcI3CuYTneLk3RmV3-rVsJ7YE27-9cIjSlc_qil1T1R8WayBovHjw6vbVCog',
         isCurrentUser: u.id === activeUser?.id,
-        tajweedAcc: (u.totalXp || 0) > 0 ? Math.min(99, Math.max(86, Math.floor(90 + ((u.totalXp || 0) % 9)))) : 0,
+        tajweedAcc: periodXp > 0 ? Math.min(99, Math.max(86, Math.floor(90 + (periodXp % 9)))) : 0,
         badge: index === 0 ? 'Peringkat 1' : index === 1 ? 'Peringkat 2' : index === 2 ? 'Peringkat 3' : 'Karyawan',
         roleOrCircle: u.halaqah
       }));
@@ -209,7 +359,7 @@ export const LeaderboardScreen: React.FC<LeaderboardScreenProps> = ({
   // National / Global ranking (accumulated from all employees across all halaqahs)
   const nationalLeaderboard = useMemo<LeaderboardUser[]>(() => {
     return formatLeaderboardUsers(allEmployees);
-  }, [allEmployees, activeUser?.id]);
+  }, [allEmployees, activeUser?.id, effectivePeriodFilter, attendanceSessions]);
 
   // Halaqah-specific ranking for current view
   // If Dept HX & specific halaqah chosen: use that. If member: use activeUser's halaqah
@@ -223,7 +373,7 @@ export const LeaderboardScreen: React.FC<LeaderboardScreenProps> = ({
       (u) => (u.halaqah || '').trim().toLowerCase() === targetLower
     );
     return formatLeaderboardUsers(halaqahMembers);
-  }, [allEmployees, activeHalaqahTarget, activeUser?.id]);
+  }, [allEmployees, activeHalaqahTarget, activeUser?.id, effectivePeriodFilter, attendanceSessions]);
 
   // Current active list for podium display
   const currentList = scope === 'global' ? nationalLeaderboard : singleHalaqahLeaderboard;
@@ -238,7 +388,7 @@ export const LeaderboardScreen: React.FC<LeaderboardScreenProps> = ({
       const detail = halaqahDetailsList.find((h) => h.name === name);
       const members = allEmployees.filter((u) => u.halaqah === name);
       const ranked = formatLeaderboardUsers(members);
-      const totalXp = members.reduce((sum, u) => sum + (u.totalXp || 0), 0);
+      const totalXp = members.reduce((sum, u) => sum + resolveUserPeriodXp(u), 0);
       const avgAcc = members.length > 0
         ? Math.round(ranked.reduce((sum, r) => sum + r.tajweedAcc, 0) / members.length)
         : 0;
@@ -254,7 +404,7 @@ export const LeaderboardScreen: React.FC<LeaderboardScreenProps> = ({
         rankedList: ranked
       };
     });
-  }, [allHalaqahNames, halaqahDetailsList, allEmployees]);
+  }, [allHalaqahNames, halaqahDetailsList, allEmployees, effectivePeriodFilter, attendanceSessions]);
 
   return (
     <div className="flex flex-col w-full px-4 md:px-6 py-4 space-y-5 max-w-4xl mx-auto pb-28">
@@ -277,10 +427,27 @@ export const LeaderboardScreen: React.FC<LeaderboardScreenProps> = ({
           </p>
         </div>
 
-        {/* Mini Timer Chip */}
-        <div className="flex items-center gap-1 bg-[#e9edff] px-2 sm:px-3 py-1 rounded-full shadow-sm shrink-0 whitespace-nowrap">
-          <span className="material-symbols-outlined text-[13px] sm:text-[15px] text-[#775a19] shrink-0">schedule</span>
-          <span className="text-[10px] sm:text-xs text-[#141b2b] font-semibold">Reset Ahad</span>
+        {/* Mini Timer / Period Chip */}
+        <div
+          title={
+            isDeptHX && effectivePeriodFilter !== 'current-year'
+              ? `Menampilkan peringkat berdasarkan ${scorePeriodLabel}`
+              : `Klasemen menggunakan skor periode tahun ${currentCalendarYear} dan di-reset otomatis setiap 1 Januari pukul 00:00`
+          }
+          className={`flex items-center gap-1 px-2 sm:px-3 py-1 rounded-full shadow-sm shrink-0 whitespace-nowrap ${
+            isDeptHX && effectivePeriodFilter !== 'current-year'
+              ? 'bg-[#fff8ef] border border-[#fed488]'
+              : 'bg-[#e9edff]'
+          }`}
+        >
+          <span className="material-symbols-outlined text-[13px] sm:text-[15px] text-[#775a19] shrink-0">
+            {isDeptHX && effectivePeriodFilter !== 'current-year' ? 'history_edu' : 'schedule'}
+          </span>
+          <span className="text-[10px] sm:text-xs text-[#141b2b] font-semibold">
+            {isDeptHX && effectivePeriodFilter !== 'current-year'
+              ? scorePeriodLabel
+              : `Periode ${currentCalendarYear} • Reset 1 Jan`}
+          </span>
         </div>
       </div>
 
@@ -387,6 +554,336 @@ export const LeaderboardScreen: React.FC<LeaderboardScreenProps> = ({
           </span>
         </button>
       </div>
+
+      {/* HX Monitoring Period & History Filter Bar */}
+      {isDeptHX && (
+        <div className="w-full bg-white rounded-2xl p-3.5 sm:p-4 border border-[#1b4332]/10 shadow-sm space-y-3">
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <div className="flex items-center gap-2 text-xs font-bold text-[#012d1d]">
+              <span className="w-7 h-7 rounded-xl bg-[#012d1d]/8 text-[#012d1d] flex items-center justify-center shrink-0">
+                <span className="material-symbols-outlined text-[16px]">history_edu</span>
+              </span>
+              <div>
+                <span className="block leading-tight">Periode Peringkat &amp; Arsip Skor</span>
+                <span className="text-[10px] font-medium text-[#414844]">
+                  Pantau peringkat tahun berjalan, semua masa, atau arsip periode lalu
+                </span>
+              </div>
+            </div>
+            <div className="text-right shrink-0">
+              <span className="text-[10px] font-medium text-[#414844] block">Total Akumulasi</span>
+              <span className="text-xs sm:text-sm font-extrabold text-[#00452c] tabular-nums">
+                {allEmployees
+                  .reduce((sum, u) => sum + resolveUserPeriodXp(u), 0)
+                  .toLocaleString('id-ID')}{' '}
+                XP
+              </span>
+            </div>
+          </div>
+
+          <div className="flex flex-col sm:flex-row sm:items-center gap-2">
+            {/* Quick Segmented Switch: Tahun Aktif vs Semua Masa */}
+            <div className="grid grid-cols-2 sm:inline-flex items-center p-1 bg-[#f1f3ff] rounded-xl border border-[#1b4332]/10 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  setScorePeriodFilter('current-year');
+                  setIsPeriodDropdownOpen(false);
+                  onShowToast(`Menampilkan klasemen Tahun ${currentCalendarYear} (Aktif)`);
+                }}
+                className={`px-3 py-1.5 rounded-lg text-[11px] font-bold whitespace-nowrap transition-all cursor-pointer ${
+                  scorePeriodFilter === 'current-year'
+                    ? 'bg-white text-[#012d1d] shadow-xs'
+                    : 'text-[#414844] hover:text-[#012d1d]'
+                }`}
+              >
+                Tahun {currentCalendarYear}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setScorePeriodFilter('all-time');
+                  setIsPeriodDropdownOpen(false);
+                  onShowToast('Menampilkan klasemen akumulasi Keseluruhan (All-Time)');
+                }}
+                className={`px-3 py-1.5 rounded-lg text-[11px] font-bold whitespace-nowrap transition-all cursor-pointer ${
+                  scorePeriodFilter === 'all-time'
+                    ? 'bg-[#012d1d] text-[#fed488] shadow-xs'
+                    : 'text-[#414844] hover:text-[#012d1d]'
+                }`}
+              >
+                Semua
+              </button>
+            </div>
+
+            {/* Bespoke Luxury Year & Month Archive Dropdown */}
+            <div className="relative flex-1 min-w-0 sm:max-w-xs" ref={periodDropdownRef}>
+              {(() => {
+                const isArchiveSelected =
+                  scorePeriodFilter.startsWith('year:') || scorePeriodFilter.startsWith('month:');
+                const currentMonthPrefix = `${currentCalendarYear}-${String(new Date().getMonth() + 1).padStart(2, '0')}`;
+
+                return (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (scorePeriodFilter.startsWith('month:')) {
+                          setPeriodDropdownTab('month');
+                        } else if (scorePeriodFilter.startsWith('year:')) {
+                          setPeriodDropdownTab('year');
+                        }
+                        setIsPeriodDropdownOpen((prev) => !prev);
+                      }}
+                      aria-expanded={isPeriodDropdownOpen}
+                      aria-haspopup="listbox"
+                      className={`w-full min-w-0 flex items-center justify-between gap-2.5 px-3 py-2 rounded-xl border text-left transition-all duration-150 cursor-pointer focus:outline-none ${
+                        isArchiveSelected
+                          ? 'bg-[#012d1d] text-white border-[#012d1d] shadow-sm'
+                          : isPeriodDropdownOpen
+                          ? 'bg-white border-[#00452c]/50 ring-2 ring-[#00452c]/15 shadow-xs text-[#012d1d]'
+                          : 'bg-[#f8f9ff] hover:bg-[#f1f4ff] border-[#1b4332]/15 hover:border-[#012d1d]/30 text-[#012d1d]'
+                      }`}
+                    >
+                      <div className="flex items-center gap-2 min-w-0 flex-1">
+                        <span
+                          className={`w-6 h-6 rounded-lg flex items-center justify-center shrink-0 ${
+                            isArchiveSelected
+                              ? 'bg-[#fed488]/20 text-[#fed488]'
+                              : 'bg-[#012d1d]/8 text-[#012d1d]'
+                          }`}
+                        >
+                          <span className="material-symbols-outlined text-[15px]">calendar_month</span>
+                        </span>
+                        <span className="text-xs font-bold truncate">
+                          {isArchiveSelected ? `Arsip: ${scorePeriodLabel}` : 'Pilih Tahun / Bulan'}
+                        </span>
+                      </div>
+                      <span
+                        className={`material-symbols-outlined text-[18px] shrink-0 transition-transform duration-200 ${
+                          isArchiveSelected ? 'text-[#fed488]' : 'text-[#012d1d]/75'
+                        } ${isPeriodDropdownOpen ? 'rotate-180' : ''}`}
+                      >
+                        expand_more
+                      </span>
+                    </button>
+
+                    {isPeriodDropdownOpen && (
+                      <div
+                        role="dialog"
+                        aria-label="Pilih Arsip Tahun atau Bulan"
+                        className="absolute left-0 right-0 sm:left-auto sm:right-0 sm:w-[320px] top-[calc(100%+8px)] z-50 bg-white rounded-2xl border border-[#1b4332]/15 shadow-[0_22px_50px_-12px_rgba(1,45,29,0.28)] overflow-hidden animate-in fade-in zoom-in-95 duration-150"
+                      >
+                        {/* Popover Header with Segmented Mode Tabs */}
+                        <div className="p-2.5 bg-[#f8f9ff] border-b border-[#1b4332]/10 space-y-2">
+                          <div className="flex items-center justify-between px-1">
+                            <span className="text-[11px] font-bold text-[#012d1d]">
+                              Jelajahi Arsip Periode
+                            </span>
+                            <span className="text-[10px] font-semibold text-[#414844]">
+                              {periodDropdownTab === 'year'
+                                ? `${availableHistoryYears.length} Tahun`
+                                : `${availableHistoryMonths.length} Bulan`}
+                            </span>
+                          </div>
+                          <div className="grid grid-cols-2 gap-1 p-1 bg-[#e9edff]/80 rounded-xl">
+                            <button
+                              type="button"
+                              onClick={() => setPeriodDropdownTab('year')}
+                              className={`py-1.5 px-2.5 rounded-lg text-[11px] font-bold flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
+                                periodDropdownTab === 'year'
+                                  ? 'bg-[#012d1d] text-white shadow-xs'
+                                  : 'text-[#414844] hover:text-[#012d1d]'
+                              }`}
+                            >
+                              <span className="material-symbols-outlined text-[14px]">event</span>
+                              <span>Per Tahun</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setPeriodDropdownTab('month')}
+                              className={`py-1.5 px-2.5 rounded-lg text-[11px] font-bold flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
+                                periodDropdownTab === 'month'
+                                  ? 'bg-[#012d1d] text-white shadow-xs'
+                                  : 'text-[#414844] hover:text-[#012d1d]'
+                              }`}
+                            >
+                              <span className="material-symbols-outlined text-[14px]">date_range</span>
+                              <span>Per Bulan</span>
+                            </button>
+                          </div>
+                        </div>
+
+                        {/* Options List */}
+                        <div className="max-h-64 overflow-y-auto p-1.5 space-y-1">
+                          {periodDropdownTab === 'year' ? (
+                            availableHistoryYears.map((yr) => {
+                              const filterVal = `year:${yr}` as ScorePeriodFilter;
+                              const isSelected = scorePeriodFilter === filterVal;
+                              const isActiveYear = yr === currentCalendarYear;
+                              const totalYearXp = allEmployees.reduce(
+                                (sum, u) => sum + getUserXpForPeriod(u, filterVal, attendanceSessions),
+                                0
+                              );
+                              return (
+                                <button
+                                  key={yr}
+                                  type="button"
+                                  onClick={() => {
+                                    setScorePeriodFilter(filterVal);
+                                    setIsPeriodDropdownOpen(false);
+                                    onShowToast(`Menampilkan klasemen Arsip Tahun ${yr}`);
+                                  }}
+                                  className={`w-full flex items-center justify-between gap-2.5 px-2.5 py-2 rounded-xl text-left transition-colors cursor-pointer ${
+                                    isSelected
+                                      ? 'bg-[#012d1d] text-white'
+                                      : 'hover:bg-[#f1f4ff] text-[#141b2b]'
+                                  }`}
+                                >
+                                  <div className="flex items-center gap-2.5 min-w-0">
+                                    <span
+                                      className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 text-[11px] font-extrabold tabular-nums ${
+                                        isSelected
+                                          ? 'bg-[#fed488]/20 text-[#fed488]'
+                                          : 'bg-[#012d1d]/8 text-[#012d1d]'
+                                      }`}
+                                    >
+                                      {yr}
+                                    </span>
+                                    <div className="min-w-0">
+                                      <div className="text-xs font-bold truncate">
+                                        Tahun {yr}
+                                      </div>
+                                      <div
+                                        className={`text-[10px] truncate ${
+                                          isSelected ? 'text-[#c1ecd4]' : 'text-[#414844]'
+                                        }`}
+                                      >
+                                        {isActiveYear ? 'Periode berjalan' : 'Arsip tahunan tersimpan'}
+                                      </div>
+                                    </div>
+                                  </div>
+                                  <div className="flex items-center gap-1.5 shrink-0">
+                                    <span
+                                      className={`text-[11px] font-bold tabular-nums ${
+                                        isSelected ? 'text-[#fed488]' : 'text-[#00452c]'
+                                      }`}
+                                    >
+                                      {totalYearXp.toLocaleString('id-ID')} XP
+                                    </span>
+                                    {isSelected && (
+                                      <span className="material-symbols-outlined text-[16px] text-[#fed488]">
+                                        check_circle
+                                      </span>
+                                    )}
+                                  </div>
+                                </button>
+                              );
+                            })
+                          ) : (
+                            availableHistoryMonths.map((mk) => {
+                              const filterVal = `month:${mk}` as ScorePeriodFilter;
+                              const isSelected = scorePeriodFilter === filterVal;
+                              const isCurrentMonth = mk === currentMonthPrefix;
+                              const label = formatMonthKeyIndonesian(mk);
+                              const shortMonth = label.slice(0, 3).toUpperCase();
+                              const totalMonthXp = allEmployees.reduce(
+                                (sum, u) => sum + getUserXpForPeriod(u, filterVal, attendanceSessions),
+                                0
+                              );
+                              return (
+                                <button
+                                  key={mk}
+                                  type="button"
+                                  onClick={() => {
+                                    setScorePeriodFilter(filterVal);
+                                    setIsPeriodDropdownOpen(false);
+                                    onShowToast(`Menampilkan klasemen ${label}`);
+                                  }}
+                                  className={`w-full flex items-center justify-between gap-2.5 px-2.5 py-2 rounded-xl text-left transition-colors cursor-pointer ${
+                                    isSelected
+                                      ? 'bg-[#012d1d] text-white'
+                                      : 'hover:bg-[#f1f4ff] text-[#141b2b]'
+                                  }`}
+                                >
+                                  <div className="flex items-center gap-2.5 min-w-0">
+                                    <span
+                                      className={`w-9 h-9 rounded-xl flex flex-col items-center justify-center shrink-0 text-[10px] font-extrabold leading-tight ${
+                                        isSelected
+                                          ? 'bg-[#fed488]/20 text-[#fed488]'
+                                          : 'bg-[#012d1d]/8 text-[#012d1d]'
+                                      }`}
+                                    >
+                                      <span>{shortMonth}</span>
+                                      <span className="text-[9px] opacity-80">{mk.slice(2, 4)}</span>
+                                    </span>
+                                    <div className="min-w-0">
+                                      <div className="text-xs font-bold truncate">{label}</div>
+                                      <div
+                                        className={`text-[10px] truncate ${
+                                          isSelected ? 'text-[#c1ecd4]' : 'text-[#414844]'
+                                        }`}
+                                      >
+                                        {isCurrentMonth ? 'Bulan berjalan' : 'Rekap bulanan'}
+                                      </div>
+                                    </div>
+                                  </div>
+                                  <div className="flex items-center gap-1.5 shrink-0">
+                                    <span
+                                      className={`text-[11px] font-bold tabular-nums ${
+                                        isSelected ? 'text-[#fed488]' : 'text-[#00452c]'
+                                      }`}
+                                    >
+                                      {totalMonthXp.toLocaleString('id-ID')} XP
+                                    </span>
+                                    {isSelected && (
+                                      <span className="material-symbols-outlined text-[16px] text-[#fed488]">
+                                        check_circle
+                                      </span>
+                                    )}
+                                  </div>
+                                </button>
+                              );
+                            })
+                          )}
+                        </div>
+
+                        {isArchiveSelected && (
+                          <div className="p-2 bg-[#f8f9ff] border-t border-[#1b4332]/10">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setScorePeriodFilter('current-year');
+                                setIsPeriodDropdownOpen(false);
+                                onShowToast(`Kembali ke Tahun ${currentCalendarYear} (Aktif)`);
+                              }}
+                              className="w-full py-1.5 px-3 rounded-xl text-[11px] font-bold text-[#012d1d] hover:bg-[#e9edff] transition-colors flex items-center justify-center gap-1.5 cursor-pointer"
+                            >
+                              <span className="material-symbols-outlined text-[15px]">restart_alt</span>
+                              <span>Kembali ke Tahun {currentCalendarYear} (Aktif)</span>
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </>
+                );
+              })()}
+            </div>
+
+            {/* Download Excel Data Button */}
+            <button
+              type="button"
+              onClick={handleDownloadLeaderboardData}
+              className="w-full sm:w-auto sm:ml-auto px-3.5 py-2 rounded-xl bg-[#e9fbf2] hover:bg-[#d3f6e4] text-[#012d1d] border border-[#00452c]/20 text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-all cursor-pointer shrink-0 whitespace-nowrap shadow-2xs"
+              title={`Unduh rekap peringkat (${scorePeriodLabel}) dalam format Excel (.xlsx)`}
+            >
+              <span className="material-symbols-outlined text-[16px] text-[#00452c]">download</span>
+              <span>Unduh Data</span>
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* SPECIAL DEPT HX FILTER BAR FOR PER-HALAQAH VIEW */}
       {isDeptHX && scope === 'group' && (
@@ -660,14 +1157,18 @@ export const LeaderboardScreen: React.FC<LeaderboardScreenProps> = ({
             <div className="relative z-10 flex items-center justify-between flex-wrap gap-2 pb-4 sm:pb-3">
               <span className="text-[11px] sm:text-xs uppercase tracking-wider text-[#ffdea5] font-bold min-w-0 truncate">
                 {scope === 'global'
-                  ? 'Podium Nasional Pekan Ini'
+                  ? isDeptHX && effectivePeriodFilter !== 'current-year'
+                    ? `Podium Nasional • ${scorePeriodLabel}`
+                    : `Podium Nasional Tahun ${currentCalendarYear}`
                   : `Karyawan Terbaik: ${activeHalaqahTarget}`}
               </span>
               <span className="text-[10px] sm:text-xs bg-white/15 backdrop-blur-md px-2.5 py-0.5 rounded-full text-[#e9c176] font-medium shrink-0 whitespace-nowrap">
-                {`Pekan ke-${Math.ceil(new Date().getDate() / 7)} • ${new Intl.DateTimeFormat('id-ID', {
-                  month: 'short',
-                  year: 'numeric'
-                }).format(new Date())}`}
+                {isDeptHX && effectivePeriodFilter !== 'current-year'
+                  ? scorePeriodLabel
+                  : `Pekan ke-${Math.ceil(new Date().getDate() / 7)} • ${new Intl.DateTimeFormat('id-ID', {
+                      month: 'short',
+                      year: 'numeric'
+                    }).format(new Date())}`}
               </span>
             </div>
 
@@ -675,7 +1176,10 @@ export const LeaderboardScreen: React.FC<LeaderboardScreenProps> = ({
             <div className="relative z-10 grid grid-cols-3 gap-1.5 sm:gap-2 items-end pt-4 sm:pt-3 pb-1 text-center">
               {/* 2nd Place */}
               {top2 ? (
-                <div className="flex flex-col items-center min-w-0">
+                <div
+                  onClick={() => setSelectedLeaderboardUser(top2)}
+                  className="flex flex-col items-center min-w-0 cursor-pointer hover:opacity-95 transition-opacity"
+                >
                   <div className="relative mb-2">
                     <div className="w-12 h-12 sm:w-14 sm:h-14 rounded-full p-0.5 bg-[#dce2f7]/70 shadow-sm flex items-center justify-center">
                       <PremiumInitialAvatar
@@ -701,7 +1205,10 @@ export const LeaderboardScreen: React.FC<LeaderboardScreenProps> = ({
 
               {/* 1st Place */}
               {top1 ? (
-                <div className="flex flex-col items-center -translate-y-1.5 sm:-translate-y-2 min-w-0">
+                <div
+                  onClick={() => setSelectedLeaderboardUser(top1)}
+                  className="flex flex-col items-center -translate-y-1.5 sm:-translate-y-2 min-w-0 cursor-pointer hover:opacity-95 transition-opacity"
+                >
                   <div className="relative mb-2">
                     {/* Crown Icon */}
                     <span
@@ -738,7 +1245,10 @@ export const LeaderboardScreen: React.FC<LeaderboardScreenProps> = ({
 
               {/* 3rd Place */}
               {top3 ? (
-                <div className="flex flex-col items-center min-w-0">
+                <div
+                  onClick={() => setSelectedLeaderboardUser(top3)}
+                  className="flex flex-col items-center min-w-0 cursor-pointer hover:opacity-95 transition-opacity"
+                >
                   <div className="relative mb-2">
                     <div className="w-12 h-12 sm:w-14 sm:h-14 rounded-full p-0.5 bg-[#fed488]/40 shadow-sm flex items-center justify-center">
                       <PremiumInitialAvatar
@@ -842,7 +1352,8 @@ export const LeaderboardScreen: React.FC<LeaderboardScreenProps> = ({
                 remainingReciters.map((user) => (
                   <div
                     key={user.name + user.rank}
-                    className="w-full bg-white rounded-2xl p-3.5 shadow-sm border border-[#1b4332]/5 flex items-center justify-between gap-3 select-none"
+                    onClick={() => setSelectedLeaderboardUser(user)}
+                    className="w-full bg-white rounded-2xl p-3.5 shadow-sm border border-[#1b4332]/5 hover:border-[#012d1d]/25 transition-all flex items-center justify-between gap-3 select-none cursor-pointer"
                   >
                     <div className="flex items-center gap-3 min-w-0">
                       <span className="text-xs font-bold text-[#414844] w-5 text-center shrink-0">
@@ -959,27 +1470,88 @@ export const LeaderboardScreen: React.FC<LeaderboardScreenProps> = ({
               </div>
             </div>
 
-            <div className="grid grid-cols-3 gap-2 text-center">
-              <div className="p-3 rounded-2xl bg-emerald-50 border border-emerald-200">
-                <span className="text-[10px] font-semibold text-emerald-800 uppercase block">Total XP</span>
-                <span className="text-base font-extrabold text-emerald-950 tabular-nums">
-                  {selectedLeaderboardUser.xp.toLocaleString()}
-                </span>
-              </div>
-              <div className="p-3 rounded-2xl bg-amber-50 border border-amber-200">
-                <span className="text-[10px] font-semibold text-amber-800 uppercase block">Istiqamah</span>
-                <span className="text-base font-extrabold text-amber-950">
-                  {selectedLeaderboardUser.streak} Hari
-                </span>
-              </div>
-              <div className="p-3 rounded-2xl bg-slate-50 border border-slate-200">
-                <span className="text-[10px] font-semibold text-slate-600 uppercase block">Tilawah</span>
-                <span className="text-xs font-bold text-slate-600 inline-flex items-center justify-center gap-0.5 mt-1">
-                  <span className="material-symbols-outlined text-[14px]">lock</span>
-                  Dikunci
-                </span>
-              </div>
-            </div>
+            {(() => {
+              const matchedEmp = isDeptHX
+                ? allEmployees.find(
+                    (e) =>
+                      e.name === selectedLeaderboardUser.name &&
+                      (!selectedLeaderboardUser.roleOrCircle || e.halaqah === selectedLeaderboardUser.roleOrCircle)
+                  ) || allEmployees.find((e) => e.name === selectedLeaderboardUser.name)
+                : undefined;
+              const lifetimeXp = matchedEmp
+                ? getUserLifetimeXp(matchedEmp, attendanceSessions)
+                : selectedLeaderboardUser.xp;
+              const yearlyHistoryEntries = matchedEmp
+                ? Object.entries(
+                    matchedEmp.yearlyXpHistory || { [String(currentCalendarYear)]: matchedEmp.totalXp || 0 }
+                  )
+                    .map(([yr, xp]) => ({ year: yr, xp: Number(xp) || 0 }))
+                    .sort((a, b) => Number(b.year) - Number(a.year))
+                : [];
+
+              return (
+                <div className="space-y-3">
+                  <div className="grid grid-cols-3 gap-2 text-center">
+                    <div className="p-3 rounded-2xl bg-emerald-50 border border-emerald-200">
+                      <span className="text-[10px] font-semibold text-emerald-800 uppercase block">
+                        {isDeptHX && effectivePeriodFilter !== 'current-year' ? 'Skor Periode' : 'Total XP'}
+                      </span>
+                      <span className="text-base font-extrabold text-emerald-950 tabular-nums">
+                        {selectedLeaderboardUser.xp.toLocaleString()}
+                      </span>
+                    </div>
+                    {isDeptHX ? (
+                      <div className="p-3 rounded-2xl bg-[#fff8ef] border border-[#fed488]">
+                        <span className="text-[10px] font-semibold text-[#785a1a] uppercase block">
+                          All-Time XP
+                        </span>
+                        <span className="text-base font-extrabold text-[#261900] tabular-nums">
+                          {lifetimeXp.toLocaleString()}
+                        </span>
+                      </div>
+                    ) : (
+                      <div className="p-3 rounded-2xl bg-slate-50 border border-slate-200">
+                        <span className="text-[10px] font-semibold text-slate-600 uppercase block">Tilawah</span>
+                        <span className="text-xs font-bold text-slate-600 inline-flex items-center justify-center gap-0.5 mt-1">
+                          <span className="material-symbols-outlined text-[14px]">lock</span>
+                          Dikunci
+                        </span>
+                      </div>
+                    )}
+                    <div className="p-3 rounded-2xl bg-amber-50 border border-amber-200">
+                      <span className="text-[10px] font-semibold text-amber-800 uppercase block">Istiqamah</span>
+                      <span className="text-base font-extrabold text-amber-950">
+                        {selectedLeaderboardUser.streak} Hari
+                      </span>
+                    </div>
+                  </div>
+
+                  {isDeptHX && yearlyHistoryEntries.length > 0 && (
+                    <div className="p-3 rounded-2xl bg-[#f9f9ff] border border-[#1b4332]/10 space-y-1.5 text-xs">
+                      <span className="text-[10px] font-bold uppercase tracking-wider text-[#717973] block">
+                        Riwayat Skor Per Tahun (Arsip HX)
+                      </span>
+                      <div className="grid grid-cols-2 gap-1.5">
+                        {yearlyHistoryEntries.map((entry) => (
+                          <div
+                            key={entry.year}
+                            className="px-2.5 py-1.5 rounded-xl bg-white border border-[#1b4332]/10 flex items-center justify-between gap-2"
+                          >
+                            <span className="font-semibold text-[#414844]">
+                              Tahun {entry.year}
+                              {Number(entry.year) === currentCalendarYear ? ' (Aktif)' : ''}
+                            </span>
+                            <span className="font-extrabold text-[#012d1d] tabular-nums">
+                              {entry.xp.toLocaleString('id-ID')} XP
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
 
             <button
               type="button"

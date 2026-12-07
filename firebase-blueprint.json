@@ -10,7 +10,11 @@
         "halaqah": { "type": "string" },
         "halaqahCode": { "type": "string" },
         "role": { "type": "string", "enum": ["member", "admin", "dept-hx", "hq-admin"] },
-        "totalXp": { "type": "integer" },
+        "totalXp": { "type": "number" },
+        "scoreYear": { "type": "integer" },
+        "lifetimeXp": { "type": "number" },
+        "yearlyXpHistory": { "type": "object" },
+        "monthlyXpHistory": { "type": "object" },
         "streakDays": { "type": "integer" },
         "lastActiveDate": { "type": "string" },
         "streakResetDate": { "type": "string" },
@@ -70,6 +74,27 @@
         "createdAt": { "type": "string" }
       },
       "required": ["id", "halaqahName", "date", "sessionTitle", "ustadzId", "ustadzName", "ustadzStatus", "totalMembers", "presentCount"]
+    },
+    "RecitationExam": {
+      "title": "Recitation Exam Record",
+      "description": "Lean tilawah evaluation summary storing final percentage score and examiner notes without audio files",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "studentId": { "type": "string" },
+        "studentName": { "type": "string" },
+        "halaqah": { "type": "string" },
+        "examinerName": { "type": "string" },
+        "examinerRole": { "type": "string" },
+        "surah": { "type": "string" },
+        "ayah": { "type": "string" },
+        "totalScore": { "type": "integer" },
+        "predicate": { "type": "string" },
+        "ustadzNotes": { "type": "string" },
+        "evaluatedAt": { "type": "string" },
+        "createdAt": { "type": "string" }
+      },
+      "required": ["id", "studentId", "studentName", "surah", "totalScore", "predicate", "ustadzNotes", "evaluatedAt"]
     }
   },
   "firestore": {
@@ -88,6 +113,10 @@
     "/halaqahAttendanceSessions/{sessionId}": {
       "schema": "HalaqahAttendanceSession",
       "description": "Attendance sessions created by Ustadz, synced with Dept HX"
+    },
+    "/recitationExams/{examId}": {
+      "schema": "RecitationExam",
+      "description": "Tilawah evaluation records storing final percentage score and notes"
     }
   }
 }

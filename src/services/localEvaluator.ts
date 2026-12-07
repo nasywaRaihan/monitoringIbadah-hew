@@ -1911,6 +1911,7 @@ export function runLocalTarteelModel(
 
 export interface AcousticAudioEvalPayload {
   transkripsi_berharakat?: string;
+  sttAnchorText?: string;
   detail_kata?: Array<{
     kata_target: string;
     kata_terbaca: string;
@@ -1934,6 +1935,27 @@ export function buildAcousticEvaluationResult(
   const rawTargetWords = targetWords.map((w) => w.arabic);
   const N = Math.max(1, rawTargetWords.length);
   const detectedSurah = targetAyah.surahName || 'Surah An-Nas';
+
+  // If the AI returned a misaligned detail_kata array (count !== rawTargetWords.length),
+  // fall back to sequential left-to-right alignment using its vocalized transcript / STT anchor.
+  if (
+    !Array.isArray(acousticData.detail_kata) ||
+    acousticData.detail_kata.length !== rawTargetWords.length
+  ) {
+    const anchorTranscript = (
+      acousticData.transkripsi_berharakat ||
+      acousticData.sttAnchorText ||
+      fallbackTranscript ||
+      ''
+    ).trim();
+    return runLocalTarteelModel(
+      targetAyah,
+      Math.max(2, targetAyah.idealDurationMinSec || 6),
+      anchorTranscript,
+      Boolean(anchorTranscript),
+      anchorTranscript ? 55 : 0
+    );
+  }
 
   const detectedTajweedByIndex: DetectedTajweedRule[][] = rawTargetWords.map((wordArabic, idx) => {
     const currentVerseNum = targetWords[idx]?.ayahNumber || 1;

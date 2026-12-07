@@ -16,6 +16,7 @@ import {
 } from '../services/localEvaluator';
 import { pushNotification } from '../services/notificationService';
 import { PremiumInitialAvatar } from './PremiumInitialAvatar';
+import { encodeFloat32ChunksToWav, decodeAudioBlobToWav } from '../services/audioWavEncoder';
 import { getUstadzTitle, formatSupervisorDisplayName } from '../services/ustadzTitle';
 import {
   readUnifiedHalaqahs,
@@ -25,25 +26,17 @@ import {
   isPlaceholderHalaqahName,
   resolveEffectiveUserHalaqah
 } from '../services/halaqahUtils';
+import {
+  RecitationExamRecord,
+  loadLocalRecitationExams,
+  saveLocalRecitationExams,
+  sortRecitationExamsNewestFirst,
+  subscribeRecitationExams,
+  saveRecitationExamToFirestore,
+  deleteRecitationExamFromFirestore
+} from '../services/recitationExamService';
 
-export interface RecitationExamRecord {
-  id: string;
-  studentId: string;
-  studentName: string;
-  halaqah: string;
-  examinerName: string;
-  examinerRole: string;
-  surah: string;
-  ayah: string;
-  totalScore: number;
-  makhrajScore: number;
-  tajweedScore: number;
-  fluencyScore: number;
-  predicate: string;
-  ustadzNotes: string;
-  evaluatedAt: string;
-  audioDurationSec: number;
-}
+export type { RecitationExamRecord };
 
 export const exportRecitationExamToExcel = (
   records: RecitationExamRecord[],
@@ -60,14 +53,11 @@ export const exportRecitationExamToExcel = (
     'Nama Karyawan',
     'Halaqah / Kelompok',
     'Surah & Ayat',
-    'Nilai Akhir (%)',
-    'Nilai Tajwid (%)',
-    'Makharijul Huruf (%)',
-    'Kelancaran / Fashahah (%)',
+    'Persentase Akhir (%)',
     'Predikat Nilai',
     'Penguji',
     'Peran Penguji',
-    'Catatan Evaluasi Ustadz/ah'
+    'Catatan Evaluasi'
   ];
 
   const rows = records.map((r, idx) => [
@@ -78,9 +68,6 @@ export const exportRecitationExamToExcel = (
     r.halaqah,
     `${r.surah} ${r.ayah}`,
     `${r.totalScore}%`,
-    `${r.tajweedScore}%`,
-    `${r.makhrajScore}%`,
-    `${r.fluencyScore}%`,
     r.predicate,
     r.examinerName,
     r.examinerRole,
@@ -91,10 +78,6 @@ export const exportRecitationExamToExcel = (
   const filename = `${fileNamePrefix}_${dateStr}`;
   downloadPerColumnCSV(filename, headers, rows);
 };
-
-const DEFAULT_STUDENTS: ActiveUser[] = [];
-
-const DEFAULT_EXAM_RECORDS: RecitationExamRecord[] = [];
 
 interface RecitationScreenProps {
   onBack: () => void;
@@ -125,27 +108,31 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
   const isExaminer = currentRole === 'admin' || isDeptHX;
   const [deptHxViewMode, setDeptHxViewMode] = useState<'studio' | 'students'>('studio');
 
-  // Exam Records State (saved to localStorage for persistence & Excel export)
-  const [examRecords, setExamRecords] = useState<RecitationExamRecord[]>(() => {
-    try {
-      const saved = localStorage.getItem('noorworship_recitation_exam_records_prod_v1');
-      if (saved) {
-        const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed)) return parsed;
-      }
-    } catch (e) {
-      console.warn('Could not load saved exam records:', e);
-    }
-    return DEFAULT_EXAM_RECORDS;
-  });
+  // Exam Records State (synced with Firestore recitationExams + local cache; stores final % & notes only)
+  const [examRecords, setExamRecords] = useState<RecitationExamRecord[]>(() =>
+    sortRecitationExamsNewestFirst(loadLocalRecitationExams())
+  );
 
   useEffect(() => {
-    try {
-      localStorage.setItem('noorworship_recitation_exam_records_prod_v1', JSON.stringify(examRecords));
-    } catch (e) {
-      console.warn('Failed saving exam records:', e);
-    }
+    saveLocalRecitationExams(examRecords);
   }, [examRecords]);
+
+  useEffect(() => {
+    const unsubscribe = subscribeRecitationExams((cloudRecords) => {
+      setExamRecords((prev) => {
+        const mergedMap = new Map<string, RecitationExamRecord>();
+        cloudRecords.forEach((rec) => mergedMap.set(rec.id, rec));
+        // Keep any unsynced local-only records created in the current session if offline
+        prev.forEach((rec) => {
+          if (!mergedMap.has(rec.id) && rec.id.startsWith('exam-local-')) {
+            mergedMap.set(rec.id, rec);
+          }
+        });
+        return sortRecitationExamsNewestFirst(Array.from(mergedMap.values()));
+      });
+    });
+    return () => unsubscribe();
+  }, []);
 
   // Selected Student for Examiner mode
   const [selectedStudent, setSelectedStudent] = useState<ActiveUser | null>(null);
@@ -171,7 +158,7 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
   const candidateStudents: ActiveUser[] = useMemo(() => {
     const overrides = readUserHalaqahOverrides();
     const deletedIds = readDeletedStudentIds();
-    const list = [...DEFAULT_STUDENTS];
+    const list: ActiveUser[] = [];
     if (registeredUsers && registeredUsers.length > 0) {
       registeredUsers.forEach((reg) => {
         if (
@@ -570,8 +557,10 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
       setStartAyahNum(defaultStart);
       setEndAyahNum(defaultEnd);
       setUstadzFeedback(chosen.ustadzNote);
+      setCustomUstadzNote('');
       setSelectedWord(null);
       setIsEvaluated(false);
+      setAudioEvalError(null);
       setEvaluationJson(null);
       setSpeechTranscript('');
       speechTranscriptRef.current = '';
@@ -600,7 +589,7 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
   const [isRecording, setIsRecording] = useState(false);
   const [recordSeconds, setRecordSeconds] = useState(0);
   const [recordedAudioUrl, setRecordedAudioUrl] = useState<string | null>(null);
-  const [, setRecordedAudioBlob] = useState<Blob | null>(null);
+  const [recordedAudioBlob, setRecordedAudioBlob] = useState<Blob | null>(null);
   const [isPlayingUserAudio, setIsPlayingUserAudio] = useState(false);
   const [userAudioCurrentTime, setUserAudioCurrentTime] = useState(0);
 
@@ -611,9 +600,12 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   const [analysisStep, setAnalysisStep] = useState<string>('');
   const [isEvaluated, setIsEvaluated] = useState(false); // Controls showing evaluation results
+  const [audioEvalError, setAudioEvalError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [isSubmitted, setIsSubmitted] = useState(false);
   const [speedMode, setSpeedMode] = useState<'1.0x (Tartil)' | '1.25x (Hadar)' | '0.8x (Tahqiq)'>('1.0x (Tartil)');
+  const lastAudioDurationRef = useRef<number>(12);
+  const lastBrowserTranscriptRef = useRef<string>('');
 
   useEffect(() => {
     if (!isEvaluated) {
@@ -621,12 +613,12 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
     }
   }, [currentAyah, isEvaluated]);
 
-  // Measured scores (only shown after evaluation)
-  const [overallScore, setOverallScore] = useState<number>(94);
-  const [makhrajScore, setMakhrajScore] = useState<number>(96);
-  const [tajweedScore, setTajweedScore] = useState<number>(92);
-  const [fluencyScore, setFluencyScore] = useState<number>(95);
-  const [ringOffset, setRingOffset] = useState<number>(7.5);
+  // Measured scores (populated after actual evaluation)
+  const [overallScore, setOverallScore] = useState<number>(0);
+  const [makhrajScore, setMakhrajScore] = useState<number>(0);
+  const [tajweedScore, setTajweedScore] = useState<number>(0);
+  const [fluencyScore, setFluencyScore] = useState<number>(0);
+  const [ringOffset, setRingOffset] = useState<number>(125.6);
   const [ustadzFeedback, setUstadzFeedback] = useState<string>(currentAyah.ustadzNote);
 
   // Live Speech Recognition transcript (Web Speech API / Groq transcript input)
@@ -635,9 +627,7 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
   const [evaluationJson, setEvaluationJson] = useState<QuranEvaluationJSON | null>(null);
   const [showRawJsonOutput, setShowRawJsonOutput] = useState<boolean>(true);
 
-  // Single-word Drill Mode
-  const [isDrillRecording, setIsDrillRecording] = useState(false);
-  const [drillSuccessMessage, setDrillSuccessMessage] = useState<string | null>(null);
+  // Single-word phonetic playback
   const [isPlayingPhonetic, setIsPlayingPhonetic] = useState(false);
 
   // Audio Spectrum Bars
@@ -648,11 +638,17 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
   // Voice activity & silence detection
   const maxVolumeRef = useRef<number>(0);
   const voicedFramesCountRef = useRef<number>(0);
+  const [liveVoiceDetected, setLiveVoiceDetected] = useState<boolean>(false);
+  const [micPermissionError, setMicPermissionError] = useState<string | null>(null);
   const [isSilenceDetected, setIsSilenceDetected] = useState<boolean>(false);
 
   // Audio References
   const audioContextRef = useRef<AudioContext | null>(null);
   const analyserRef = useRef<AnalyserNode | null>(null);
+  const scriptProcessorRef = useRef<ScriptProcessorNode | null>(null);
+  const zeroGainRef = useRef<GainNode | null>(null);
+  const pcmChunksRef = useRef<Float32Array[]>([]);
+  const pcmSampleRateRef = useRef<number>(16000);
   const mediaStreamRef = useRef<MediaStream | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const audioChunksRef = useRef<Blob[]>([]);
@@ -685,6 +681,19 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
         speechRecognitionRef.current.stop();
       } catch {}
       speechRecognitionRef.current = null;
+    }
+    if (scriptProcessorRef.current) {
+      try {
+        scriptProcessorRef.current.onaudioprocess = null;
+        scriptProcessorRef.current.disconnect();
+      } catch {}
+      scriptProcessorRef.current = null;
+    }
+    if (zeroGainRef.current) {
+      try {
+        zeroGainRef.current.disconnect();
+      } catch {}
+      zeroGainRef.current = null;
     }
     if (mediaRecorderRef.current) {
       try {
@@ -738,13 +747,7 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
   useEffect(() => {
     if (isRecording) {
       timerRef.current = setInterval(() => {
-        setRecordSeconds((prev) => {
-          if (prev >= 60) {
-            stopRecordingAndAnalyze();
-            return 60;
-          }
-          return prev + 1;
-        });
+        setRecordSeconds((prev) => Math.min(60, prev + 1));
       }, 1000);
     } else {
       if (timerRef.current) clearInterval(timerRef.current);
@@ -753,6 +756,13 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
       if (timerRef.current) clearInterval(timerRef.current);
     };
   }, [isRecording]);
+
+  // Safely auto-stop at 60s outside state updater
+  useEffect(() => {
+    if (isRecording && recordSeconds >= 60 && !isStoppingRecordingRef.current) {
+      stopRecordingAndAnalyze();
+    }
+  }, [isRecording, recordSeconds]);
 
   // Sheikh audio toggle
   const handleToggleSheikh = () => {
@@ -885,12 +895,19 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
       setRecordedAudioBlob(null);
       setSpeechTranscript('');
       speechTranscriptRef.current = '';
+      lastBrowserTranscriptRef.current = '';
       committedSpeechSegmentsRef.current = [];
       currentSessionTranscriptRef.current = '';
       audioChunksRef.current = [];
+      pcmChunksRef.current = [];
       mediaRecorderStopPromiseRef.current = null;
       setEvaluationJson(null);
-      setDrillSuccessMessage(null);
+      setAudioEvalError(null);
+      setMicPermissionError(null);
+      setLiveVoiceDetected(false);
+      setIsEvaluated(false);
+      setIsSubmitted(false);
+      setCustomUstadzNote('');
       setIsSilenceDetected(false);
       maxVolumeRef.current = 0;
       voicedFramesCountRef.current = 0;
@@ -909,12 +926,12 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
       );
 
       // Synchronously create & resume AudioContext inside user-gesture before awaiting getUserMedia
-      // (prevents iOS Safari / Android Chrome from leaving AudioContext suspended with 0-volume readings)
       const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
       let audioCtx: AudioContext | null = null;
       if (AudioCtx && hasGetUserMedia) {
         try {
           audioCtx = new AudioCtx();
+          pcmSampleRateRef.current = audioCtx.sampleRate || 44100;
           if (audioCtx.state === 'suspended') {
             audioCtx.resume().catch(() => {});
           }
@@ -924,8 +941,6 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
         }
       }
 
-      // Always use the primary ASR transcript without biasing towards the target ayah
-      // so mispronunciations or wrong harakat are never auto-corrected to the target word.
       const chooseBestAlternativeText = (resultItem: any): string => {
         return (resultItem[0]?.transcript || '').trim();
       };
@@ -966,6 +981,7 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
           const markVoiceActive = () => {
             maxVolumeRef.current = Math.max(maxVolumeRef.current, 45);
             voicedFramesCountRef.current += 6;
+            setLiveVoiceDetected(true);
           };
 
           recognition.onaudiostart = markVoiceActive;
@@ -1038,8 +1054,9 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
         }
       };
 
-      // Step 1: Acquire hardware microphone via getUserMedia (single primary audio stream)
+      // Step 1: Acquire hardware microphone via getUserMedia
       let stream: MediaStream | null = null;
+      let capturedMicErrName = '';
       if (hasGetUserMedia) {
         try {
           stream = await navigator.mediaDevices.getUserMedia({
@@ -1049,24 +1066,29 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
               autoGainControl: true,
             },
           });
-        } catch (micErr) {
+        } catch (micErr: any) {
+          capturedMicErrName = micErr?.name || '';
           console.warn('Microphone constraint request fallback:', micErr);
           try {
             stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-          } catch (basicMicErr) {
+            capturedMicErrName = '';
+          } catch (basicMicErr: any) {
+            capturedMicErrName = basicMicErr?.name || capturedMicErrName;
             console.warn('Microphone basic permission request:', basicMicErr);
           }
         }
+      } else {
+        capturedMicErrName = 'NotSupportedError';
       }
 
       if (!isRecordingActiveRef.current) {
-        // User tapped stop before mic permission resolved
         if (stream) stream.getTracks().forEach((t) => t.stop());
         if (audioCtx && audioCtx.state !== 'closed') audioCtx.close().catch(() => {});
         return;
       }
 
       let mediaRecorderStarted = false;
+      let pcmCaptureActive = false;
 
       if (stream) {
         mediaStreamRef.current = stream;
@@ -1076,35 +1098,94 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
             if (audioCtx.state === 'suspended') {
               await audioCtx.resume();
             }
+            pcmSampleRateRef.current = audioCtx.sampleRate || 44100;
+
             const analyser = audioCtx.createAnalyser();
-            analyser.fftSize = 64;
+            analyser.fftSize = 256;
+            analyser.smoothingTimeConstant = 0.6;
             analyserRef.current = analyser;
             const source = audioCtx.createMediaStreamSource(stream);
             source.connect(analyser);
 
-            const bufferLength = analyser.frequencyBinCount;
-            const dataArray = new Uint8Array(bufferLength);
+            // Direct Float32 PCM capture routed through a zero-gain node to audioCtx.destination
+            // so Chrome/Safari mobile reliably pumps onaudioprocess with 0 speaker feedback.
+            if (typeof audioCtx.createScriptProcessor === 'function') {
+              try {
+                const processor = audioCtx.createScriptProcessor(4096, 1, 1);
+                const zeroGain = audioCtx.createGain();
+                zeroGain.gain.value = 0;
+
+                processor.onaudioprocess = (audioEvent) => {
+                  if (!isRecordingActiveRef.current) return;
+                  const inputData = audioEvent.inputBuffer.getChannelData(0);
+                  if (!inputData || inputData.length === 0) return;
+
+                  // Copy PCM chunk
+                  pcmChunksRef.current.push(new Float32Array(inputData));
+
+                  // Measure instantaneous time-domain peak amplitude directly from PCM
+                  let blockPeak = 0;
+                  for (let i = 0; i < inputData.length; i += 4) {
+                    const absVal = Math.abs(inputData[i]);
+                    if (absVal > blockPeak) blockPeak = absVal;
+                  }
+                  const scaledVol = Math.round(blockPeak * 100);
+                  if (scaledVol > maxVolumeRef.current) {
+                    maxVolumeRef.current = scaledVol;
+                  }
+                  if (blockPeak >= 0.015) {
+                    voicedFramesCountRef.current += 1;
+                    if (voicedFramesCountRef.current >= 2) {
+                      setLiveVoiceDetected(true);
+                    }
+                  }
+                };
+
+                source.connect(processor);
+                processor.connect(zeroGain);
+                zeroGain.connect(audioCtx.destination);
+                scriptProcessorRef.current = processor;
+                zeroGainRef.current = zeroGain;
+                pcmCaptureActive = true;
+              } catch (procErr) {
+                console.warn('ScriptProcessor PCM setup notice:', procErr);
+              }
+            }
+
+            const freqLength = analyser.frequencyBinCount;
+            const freqData = new Uint8Array(freqLength);
+            const timeData = new Uint8Array(analyser.fftSize);
 
             const updateSpectrum = () => {
               if (!analyserRef.current || !isRecordingActiveRef.current) return;
-              analyserRef.current.getByteFrequencyData(dataArray);
+              analyserRef.current.getByteTimeDomainData(timeData);
+              analyserRef.current.getByteFrequencyData(freqData);
 
-              let sum = 0;
-              const bars: number[] = [];
-              const step = Math.max(1, Math.floor(bufferLength / 24));
-              for (let i = 0; i < 24; i++) {
-                const val = dataArray[i * step] || 0;
-                sum += val;
-                const barHeight = Math.max(6, Math.min(60, Math.round((val / 255) * 60 + 6)));
-                bars.push(barHeight);
+              // Time-domain peak deviation (accurate on phone mics even at moderate distance)
+              let maxDeviation = 0;
+              for (let i = 0; i < timeData.length; i += 2) {
+                const dev = Math.abs(timeData[i] - 128);
+                if (dev > maxDeviation) maxDeviation = dev;
               }
-
-              const avgVolume = sum / 24;
-              if (avgVolume > maxVolumeRef.current) {
-                maxVolumeRef.current = avgVolume;
+              const timeScaled = Math.round((maxDeviation / 128) * 100);
+              if (timeScaled > maxVolumeRef.current) {
+                maxVolumeRef.current = timeScaled;
               }
-              if (avgVolume > 10) {
+              if (maxDeviation >= 4) {
                 voicedFramesCountRef.current += 1;
+                if (voicedFramesCountRef.current >= 3) {
+                  setLiveVoiceDetected(true);
+                }
+              }
+
+              // Animate 24 visual bars combining frequency + time amplitude
+              const bars: number[] = [];
+              const step = Math.max(1, Math.floor(freqLength / 24));
+              const voiceBoost = Math.min(28, Math.round(maxDeviation * 0.9));
+              for (let i = 0; i < 24; i++) {
+                const fVal = freqData[Math.min(freqLength - 1, i * step)] || 0;
+                const barHeight = Math.max(8, Math.min(60, Math.round((fVal / 255) * 44 + voiceBoost * 0.5 + 8)));
+                bars.push(barHeight);
               }
 
               setVisualizerBars(bars);
@@ -1148,8 +1229,6 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
             recorder.ondataavailable = (e) => {
               if (e.data && e.data.size > 0) {
                 audioChunksRef.current.push(e.data);
-                maxVolumeRef.current = Math.max(maxVolumeRef.current, 18);
-                voicedFramesCountRef.current += 1;
               }
             };
 
@@ -1176,11 +1255,8 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
               }
             };
 
-            try {
-              recorder.start(250);
-            } catch {
-              recorder.start();
-            }
+            // Start single-stream recorder without 250ms slices (avoids fragmented MP4/WebM header issues on Android & iOS Safari)
+            recorder.start();
             mediaRecorderRef.current = recorder;
             mediaRecorderStarted = true;
           } catch (recErr) {
@@ -1189,30 +1265,34 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
         }
       }
 
-      // Step 2: NEVER start SpeechRecognition concurrently on mobile if MediaRecorder is active
-      // (prevents OS "2 record" mic lock on Android/iOS).
-      // Only start SpeechRecognition if:
-      // - On desktop (!isMobileDevice) for optional live preview, OR
-      // - As single-recorder fallback if MediaRecorder/getUserMedia failed or is unavailable.
+      // Step 2: Run SpeechRecognition ONLY on desktop for live visual preview, OR as fallback if audio capture failed.
       let speechStarted = false;
-      if (!isMobileDevice || !mediaRecorderStarted) {
+      if ((!isMobileDevice && mediaRecorderStarted) || (!mediaRecorderStarted && !pcmCaptureActive)) {
         speechStarted = startSingleSpeechRecognition();
       }
 
-      if (!mediaRecorderStarted && !speechStarted) {
+      if (!mediaRecorderStarted && !pcmCaptureActive && !speechStarted) {
         isRecordingActiveRef.current = false;
         releaseAudioCaptureResources();
-        onShowToast('⚠️ Izin mikrofon tidak aktif atau tidak didukung browser ini. Pastikan izin mikrofon diaktifkan.');
+        const friendlyMicError =
+          capturedMicErrName === 'NotAllowedError' || capturedMicErrName === 'PermissionDeniedError'
+            ? 'Izin mikrofon ditolak oleh browser HP Anda. Tekan ikon gembok/pengaturan di bilah alamat browser -> Izinkan Mikrofon, lalu coba tekan Rekam Suara lagi.'
+            : capturedMicErrName === 'NotFoundError' || capturedMicErrName === 'DevicesNotFoundError'
+            ? 'Perangkat mikrofon tidak ditemukan atau sedang dipakai oleh aplikasi lain (telepon/rekaman layar).'
+            : 'Browser tidak dapat mengakses mikrofon pada halaman ini. Jika memakai tampilan pratinjau, buka aplikasi di tab baru Chrome (Android) atau Safari (iPhone).';
+        setMicPermissionError(friendlyMicError);
+        onShowToast(`⚠️ ${friendlyMicError}`);
         return;
       }
 
       recordingStartTimeRef.current = Date.now();
       setIsRecording(true);
-      onShowToast(`Mikrofon aktif! Bacalah ${currentAyah.surahName} secara berurutan dengan harakat & tartil yang tepat...`);
+      onShowToast(`Mikrofon aktif! Bacalah ${currentAyah.surahName} secara berurutan dengan suara jelas.`);
     } catch (err: any) {
       console.error('Audio capture error', err);
       isRecordingActiveRef.current = false;
       releaseAudioCaptureResources();
+      setMicPermissionError('Gagal membuka mikrofon. Pastikan izin mikrofon aktif dan tidak ada aplikasi lain yang menggunakan mikrofon.');
       onShowToast('⚠️ Gagal membuka mikrofon. Pastikan tidak ada aplikasi lain yang memakai mikrofon.');
     } finally {
       isStartingRecordingRef.current = false;
@@ -1233,6 +1313,7 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
   };
 
   const applyEvaluationDataToState = (data: ReturnType<typeof runLocalTarteelModel>) => {
+    setAudioEvalError(null);
     setIsSilenceDetected(false);
     setOverallScore(data.overallScore);
     setMakhrajScore(data.makhrajScore);
@@ -1244,6 +1325,7 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
     }
     if (data.evaluationJson) {
       setEvaluationJson(data.evaluationJson);
+      setCustomUstadzNote(data.evaluationJson.ringkasan_saran || '');
     }
     if (data.detectedSurah) {
       setDetectedSurahName(data.detectedSurah);
@@ -1263,7 +1345,7 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
 
     const statusLabel =
       data.evaluationJson?.status_kelulusan || (data.overallScore >= 85 ? 'Lulus' : 'Perlu Perbaikan');
-    onShowToast(`Evaluasi Selesai! Skor Akurasi: ${data.overallScore}% (${statusLabel}).`);
+    onShowToast(`Evaluasi Selesai! Persentase Akhir: ${data.overallScore}% (${statusLabel}).`);
   };
 
   // Evaluate a specific transcript directly (either from microphone speech recognition or manual input)
@@ -1271,6 +1353,127 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
     const cleanText = (transcriptToEvaluate || '').trim();
     const data = runLocalTarteelModel(currentAyah, durationSec, cleanText, true, 60);
     applyEvaluationDataToState(data);
+  };
+
+  // Shared helper to send recorded audio to /api/tilawah/evaluate-audio without losing audio on transient errors
+  const analyzeRecordedAudio = async (
+    base64Audio: string | null,
+    audioMimeType: string,
+    capturedTranscript: string,
+    duration: number
+  ) => {
+    setIsAnalyzing(true);
+    setIsSilenceDetected(false);
+    setAudioEvalError(null);
+    setAnalysisStep('Memeriksa ketepatan harakat (Fathah, Kasrah, Dhammah, Sukun, Tasydid), makhraj & tajwid dari suara Anda...');
+
+    try {
+      let transcriptForEval = capturedTranscript;
+      let audioEndpointUnavailable = false;
+      let serverErrorMessage = '';
+
+      if (base64Audio) {
+        const controller = new AbortController();
+        const fetchTimeout = window.setTimeout(() => controller.abort(), 45000);
+        try {
+          const response = await fetch('/api/tilawah/evaluate-audio', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            signal: controller.signal,
+            body: JSON.stringify({
+              audioBase64: base64Audio,
+              mimeType: audioMimeType,
+              surahName: `${currentAyah.surahName} (${activeAyahRangeLabel})`,
+              targetWords: currentAyah.words.map((w) => w.arabic),
+              browserTranscript: capturedTranscript,
+            }),
+          });
+
+          if (response.ok) {
+            const acousticPayload = await response.json();
+            if (Array.isArray(acousticPayload?.detail_kata) && acousticPayload.detail_kata.length > 0) {
+              const mergedResult = buildAcousticEvaluationResult(
+                currentAyah,
+                acousticPayload,
+                capturedTranscript
+              );
+              applyEvaluationDataToState(mergedResult);
+              return;
+            }
+            if (acousticPayload?.useLocalAlignmentWithTranscript && typeof acousticPayload.transcribedText === 'string') {
+              const serverTranscript = acousticPayload.transcribedText.trim();
+              if (!serverTranscript && !capturedTranscript) {
+                setIsSilenceDetected(true);
+                setOverallScore(0);
+                setMakhrajScore(0);
+                setTajweedScore(0);
+                setFluencyScore(0);
+                setRingOffset(125.6);
+                setEvaluationJson(null);
+                setIsEvaluated(true);
+                onShowToast('⚠️ Suara bacaan Al-Qur\'an belum terdengar jelas pada rekaman. Silakan ulangi dengan suara lebih jelas.');
+                return;
+              }
+              transcriptForEval = serverTranscript || capturedTranscript;
+            }
+          } else {
+            audioEndpointUnavailable = true;
+            try {
+              const errPayload = await response.json();
+              if (typeof errPayload?.error === 'string') {
+                serverErrorMessage = errPayload.error;
+              }
+            } catch {}
+          }
+        } catch (apiErr: any) {
+          audioEndpointUnavailable = true;
+          if (apiErr?.name === 'AbortError') {
+            serverErrorMessage = 'Koneksi analisis suara melebihi batas waktu (timeout).';
+          }
+          console.warn('Acoustic harakat API error:', apiErr);
+        } finally {
+          window.clearTimeout(fetchTimeout);
+        }
+      }
+
+      // CRITICAL FIX: Never grade 0% ("Terlewat semua") when audio WAS recorded but server analysis failed
+      // and there is no browser transcript fallback (especially on mobile where SpeechRecognition is disabled).
+      if (!transcriptForEval && audioEndpointUnavailable && base64Audio) {
+        const errMsg =
+          serverErrorMessage ||
+          'Server analisis suara sedang tidak merespons atau koneksi terputus. Rekaman suara Anda masih tersimpan aman — tekan "Analisis Ulang Rekaman" untuk mencoba lagi tanpa merekam ulang.';
+        setAudioEvalError(errMsg);
+        setIsEvaluated(false);
+        onShowToast('⚠️ Gagal terhubung ke evaluator suara AI. Tekan "Analisis Ulang Rekaman" untuk mengoreksi audio yang sudah terekam.');
+        return;
+      }
+
+      setAnalysisStep('Mengevaluasi kata demi kata dan ketepatan harakat secara berurutan...');
+      await new Promise((r) => setTimeout(r, 250));
+      applyTranscriptEvaluation(transcriptForEval, duration);
+    } finally {
+      setIsAnalyzing(false);
+    }
+  };
+
+  const handleRetryAudioAnalysis = async () => {
+    if (!recordedAudioBlob || isAnalyzing || isRecording) {
+      onShowToast('Rekaman audio belum tersedia. Silakan rekam suara terlebih dahulu.');
+      return;
+    }
+    try {
+      const base64Audio = await blobToBase64(recordedAudioBlob);
+      const mimeType = recordedAudioBlob.type || recordedMimeTypeRef.current || 'audio/webm';
+      await analyzeRecordedAudio(
+        base64Audio,
+        mimeType,
+        lastBrowserTranscriptRef.current || speechTranscriptRef.current || '',
+        lastAudioDurationRef.current || Math.max(1, recordSeconds)
+      );
+    } catch (e) {
+      console.warn('Retry audio analysis failed:', e);
+      onShowToast('Gagal membaca ulang file audio rekaman. Silakan rekam ulang.');
+    }
   };
 
   // Stop Recording and Run Word-by-Word + Harakat Recitation Analyzer
@@ -1309,7 +1512,20 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
       mediaRecorderRef.current = null;
       mediaRecorderStopPromiseRef.current = null;
 
-      // 2. Now safely stop hardware tracks & close AudioContext
+      // 2. Disconnect PCM script processor & safely stop hardware tracks + close AudioContext
+      if (scriptProcessorRef.current) {
+        try {
+          scriptProcessorRef.current.onaudioprocess = null;
+          scriptProcessorRef.current.disconnect();
+        } catch {}
+        scriptProcessorRef.current = null;
+      }
+      if (zeroGainRef.current) {
+        try {
+          zeroGainRef.current.disconnect();
+        } catch {}
+        zeroGainRef.current = null;
+      }
       if (mediaStreamRef.current) {
         mediaStreamRef.current.getTracks().forEach((track) => {
           try {
@@ -1324,7 +1540,7 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
       }
       audioContextRef.current = null;
 
-      // 3. Wait for SpeechRecognition (if running on desktop or fallback) to flush its final event
+      // 3. Wait for SpeechRecognition (if running) to flush its final event
       if (speechRecognitionRef.current) {
         const waitForSpeechEnd = new Promise<void>((resolve) => {
           speechEndedPromiseResolveRef.current = resolve;
@@ -1352,17 +1568,74 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
         ''
       ).trim();
 
-      const totalAudioBytes = audioChunksRef.current.reduce((sum, c) => sum + (c?.size || 0), 0);
-      const hasAudioBlob = totalAudioBytes > 0;
-      const hasVoice =
-        Boolean(capturedTranscript.length > 0) ||
-        peakVolume >= 12 ||
-        voicedFrames >= 5 ||
-        (hasAudioBlob && duration >= 1);
+      lastAudioDurationRef.current = duration;
+      lastBrowserTranscriptRef.current = capturedTranscript;
 
-      // If completely silent or empty, flag silence and score 0
-      if (!hasVoice || (duration < 1 && !capturedTranscript && !hasAudioBlob)) {
+      // 4. Assemble universal 16kHz mono WAV Blob first (works seamlessly on iOS Safari, Android Chrome, and Desktop),
+      //    falling back to MediaRecorder Blob -> decodeAudioBlobToWav -> raw compressed Blob.
+      const totalMediaBytes = audioChunksRef.current.reduce((sum, c) => sum + (c?.size || 0), 0);
+      const rawMediaMime = recordedMimeTypeRef.current || 'audio/webm';
+      const rawMediaBlob =
+        totalMediaBytes > 0 ? new Blob(audioChunksRef.current, { type: rawMediaMime }) : null;
+
+      let uploadBlob: Blob | null = null;
+      let uploadMimeType = rawMediaMime;
+      let measuredPcmPeak = 0;
+      let hasMeasuredPcm = false;
+
+      if (pcmChunksRef.current.length > 0) {
+        const wavRes = encodeFloat32ChunksToWav(pcmChunksRef.current, pcmSampleRateRef.current, 16000);
+        pcmChunksRef.current = [];
+        if (wavRes && wavRes.wavBlob.size > 44) {
+          hasMeasuredPcm = true;
+          measuredPcmPeak = wavRes.peakAmplitude;
+          if (wavRes.peakAmplitude > 0.001) {
+            uploadBlob = wavRes.wavBlob;
+            uploadMimeType = 'audio/wav';
+          }
+        }
+      }
+
+      // If PCM chunks were unavailable or zeroed (e.g., iOS suspended AudioContext during permission prompt),
+      // try decoding the compressed MediaRecorder Blob to 16kHz WAV cleanly!
+      if (!uploadBlob && rawMediaBlob) {
+        const decodedWav = await decodeAudioBlobToWav(rawMediaBlob);
+        if (decodedWav && decodedWav.wavBlob.size > 44) {
+          hasMeasuredPcm = true;
+          measuredPcmPeak = Math.max(measuredPcmPeak, decodedWav.peakAmplitude);
+          if (decodedWav.peakAmplitude > 0.001 || voicedFrames > 0) {
+            uploadBlob = decodedWav.wavBlob;
+            uploadMimeType = 'audio/wav';
+          }
+        } else {
+          // Codec could not be decoded locally; still upload raw compressed audio for Gemini to process
+          uploadBlob = rawMediaBlob;
+          uploadMimeType = rawMediaMime;
+        }
+      }
+
+      // Ensure playback & retry button always have a valid playable Blob (preferring rawMediaBlob or WAV fallback)
+      if (uploadBlob) {
+        setRecordedAudioBlob(uploadBlob);
+        recordedMimeTypeRef.current = uploadMimeType;
+        if (!rawMediaBlob) {
+          const wavUrl = URL.createObjectURL(uploadBlob);
+          setRecordedAudioUrl(wavUrl);
+        }
+      }
+
+      const hardwareCompletelySilent =
+        hasMeasuredPcm &&
+        measuredPcmPeak < 0.002 &&
+        peakVolume < 4 &&
+        voicedFrames === 0 &&
+        capturedTranscript.length === 0;
+
+      const noAudioAtAll = !uploadBlob && !capturedTranscript;
+
+      if (hardwareCompletelySilent || noAudioAtAll) {
         setIsAnalyzing(false);
+        setAudioEvalError(null);
         const silentData = runLocalTarteelModel(currentAyah, 0, '', false, 0);
         setIsSilenceDetected(true);
         setOverallScore(0);
@@ -1375,95 +1648,20 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
         setEvaluatedWords(silentData.words);
         setSelectedWord(null);
         setIsEvaluated(true);
-        onShowToast('⚠️ Suara tidak terdeteksi: Rekaman hening. Silakan melafalkan ayat saat merekam.');
+        onShowToast('⚠️ Suara tidak terdeteksi oleh mikrofon HP. Pastikan mikrofon tidak tertutup/bisu lalu rekam ulang.');
         return;
       }
 
-      setIsAnalyzing(true);
-      setIsSilenceDetected(false);
-      setAnalysisStep('Memeriksa ketepatan harakat (Fathah, Kasrah, Dhammah, Sukun, Tasydid), makhraj & tajwid dari suara Anda...');
-
-      try {
-        let base64Audio: string | null = null;
-        const audioMimeType = recordedMimeTypeRef.current || 'audio/webm';
-
-        if (hasAudioBlob) {
-          const audioBlob = new Blob(audioChunksRef.current, { type: audioMimeType });
-          setRecordedAudioBlob(audioBlob);
-          try {
-            base64Audio = await blobToBase64(audioBlob);
-          } catch (e) {
-            console.warn('Base64 conversion failed', e);
-          }
+      let base64Audio: string | null = null;
+      if (uploadBlob) {
+        try {
+          base64Audio = await blobToBase64(uploadBlob);
+        } catch (e) {
+          console.warn('Base64 conversion failed', e);
         }
-
-        let transcriptForEval = capturedTranscript;
-        let audioEndpointUnavailable = false;
-        let serverErrorMessage = '';
-
-        // Evaluate recorded audio via /api/tilawah/evaluate-audio
-        if (base64Audio) {
-          const controller = new AbortController();
-          const fetchTimeout = window.setTimeout(() => controller.abort(), 45000);
-          try {
-            const response = await fetch('/api/tilawah/evaluate-audio', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              signal: controller.signal,
-              body: JSON.stringify({
-                audioBase64: base64Audio,
-                mimeType: audioMimeType,
-                surahName: `${currentAyah.surahName} (${activeAyahRangeLabel})`,
-                targetWords: currentAyah.words.map((w) => w.arabic),
-                browserTranscript: capturedTranscript,
-              }),
-            });
-
-            if (response.ok) {
-              const acousticPayload = await response.json();
-              if (Array.isArray(acousticPayload?.detail_kata) && acousticPayload.detail_kata.length > 0) {
-                const mergedResult = buildAcousticEvaluationResult(
-                  currentAyah,
-                  acousticPayload,
-                  capturedTranscript
-                );
-                applyEvaluationDataToState(mergedResult);
-                return;
-              }
-              if (acousticPayload?.useLocalAlignmentWithTranscript && typeof acousticPayload.transcribedText === 'string') {
-                transcriptForEval = acousticPayload.transcribedText.trim() || capturedTranscript;
-              }
-            } else {
-              audioEndpointUnavailable = true;
-              try {
-                const errPayload = await response.json();
-                if (typeof errPayload?.error === 'string') {
-                  serverErrorMessage = errPayload.error;
-                }
-              } catch {}
-            }
-          } catch (apiErr) {
-            audioEndpointUnavailable = true;
-            console.warn('Acoustic harakat API fallback to local evaluator:', apiErr);
-          } finally {
-            window.clearTimeout(fetchTimeout);
-          }
-        }
-
-        setAnalysisStep('Mengevaluasi kata demi kata dan ketepatan harakat secara berurutan...');
-        await new Promise((r) => setTimeout(r, 250));
-
-        applyTranscriptEvaluation(transcriptForEval, duration);
-        if (!transcriptForEval && audioEndpointUnavailable) {
-          onShowToast(
-            serverErrorMessage
-              ? `⚠️ Evaluasi audio belum terbaca: ${serverErrorMessage}`
-              : '⚠️ Rekaman audio belum dapat terbaca server analisis suara. Periksa koneksi internet lalu coba rekam ulang.'
-          );
-        }
-      } finally {
-        setIsAnalyzing(false);
       }
+
+      await analyzeRecordedAudio(base64Audio, uploadMimeType, capturedTranscript, duration);
     } finally {
       isStoppingRecordingRef.current = false;
     }
@@ -1489,52 +1687,31 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
       } catch {}
     }
     setIsEvaluated(false);
+    setAudioEvalError(null);
     setIsSilenceDetected(false);
     setSelectedWord(null);
     setRecordedAudioUrl(null);
     setRecordedAudioBlob(null);
     setRecordSeconds(0);
     setRingOffset(125.6);
+    setCustomUstadzNote('');
     onShowToast(`Menyiapkan pengujian ulang untuk ${currentAyah.surahName}...`);
     startRecording();
   };
 
-  // Practice Single Word Drill Mode ("Latih Kata Ini")
-  const handleStartWordDrill = async (word: AyahWord) => {
-    setIsDrillRecording(true);
-    setDrillSuccessMessage(null);
-    onShowToast(`Latihan Khusus: Ucapkan kata "${word.arabic}" (${word.transliteration || ''}) sekarang...`);
-
-    setTimeout(async () => {
-      setIsDrillRecording(false);
-      
-      const passed = true; // Simulating drill success locally
-      setDrillSuccessMessage(
-        `Alhamdulillah! Pelafalan kata "${word.arabic}" berhasil diperbaiki. Makhraj dan ketukan harakat sudah sesuai kaidah.`
-      );
-
-      // Update the word status in evaluated words to correct
-      setEvaluatedWords((prev) =>
-        prev.map((w) =>
-          w.id === word.id
-            ? {
-                ...w,
-                status: 'correct',
-                tag: 'Telah Dibenarkan',
-                title: 'Pelafalan Telah Dibenarkan',
-                body: 'MashaAllah, perbaikan lafaz kata ini telah berhasil diucapkan dengan tartil dan makhraj yang benar.',
-              }
-            : w
-        ) as any
-      );
-
-      onShowToast(`Alhamdulillah! Kata "${word.arabic}" berhasil dibenarkan.`);
-    }, 3000);
+  const handleDeleteExamRecord = async (examId: string) => {
+    setExamRecords((prev) => prev.filter((r) => r.id !== examId));
+    const deletedCloud = await deleteRecitationExamFromFirestore(examId);
+    onShowToast(
+      deletedCloud
+        ? 'Catatan ujian tilawah dihapus dari database.'
+        : 'Catatan ujian dihapus dari tampilan lokal.'
+    );
   };
 
-  // Submit Recitation with XP
+  // Submit Recitation: persists ONLY persentase akhir (totalScore) and catatan (ustadzNotes) to Firestore
   const handleSubmit = async () => {
-    if (!isEvaluated || isSilenceDetected) {
+    if (!isEvaluated || isSilenceDetected || !evaluationJson) {
       onShowToast(
         isExaminer
           ? 'Silakan rekam tilawah karyawan secara jelas terlebih dahulu sebelum menyimpan penilaian.'
@@ -1548,15 +1725,17 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
     }
     setIsSubmitting(true);
 
+    const finalPercent = Math.max(0, Math.min(100, Math.round(evaluationJson.skor_akurasi ?? overallScore)));
     const gradePredicate =
-      overallScore >= 95
+      finalPercent >= 95
         ? 'Mumtaz (Istimewa)'
-        : overallScore >= 88
+        : finalPercent >= 88
         ? 'Jayyid Jiddan (Sangat Baik)'
-        : overallScore >= 75
+        : finalPercent >= 75
         ? 'Jayyid (Baik)'
-        : 'Perlu Latihan';
+        : 'Perlu Perbaikan';
 
+    const finalNotes = (customUstadzNote.trim() || evaluationJson.ringkasan_saran || ustadzFeedback || '').trim();
     const now = new Date();
     const timeFormatted = `${now.toISOString().slice(0, 10)} ${now.toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' })} WIB`;
 
@@ -1575,17 +1754,17 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
           : `${getUstadzTitle(activeUser)} Pembimbing`,
         surah: currentAyah.surahName,
         ayah: activeAyahRangeLabel,
-        totalScore: overallScore,
-        makhrajScore,
-        tajweedScore,
-        fluencyScore,
+        totalScore: finalPercent,
         predicate: gradePredicate,
-        ustadzNotes: customUstadzNote.trim() || ustadzFeedback,
+        ustadzNotes: finalNotes,
         evaluatedAt: timeFormatted,
-        audioDurationSec: recordSeconds || 14
+        createdAt: now.toISOString()
       };
 
-      setExamRecords((prev) => [newExamRecord, ...prev]);
+      const { savedToCloud, sanitized } = await saveRecitationExamToFirestore(newExamRecord);
+      setExamRecords((prev) =>
+        sortRecitationExamsNewestFirst([sanitized, ...prev.filter((r) => r.id !== sanitized.id)])
+      );
 
       if (googleToken && spreadsheetId) {
         try {
@@ -1593,13 +1772,13 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
             googleToken,
             spreadsheetId,
             targetName,
-            currentAyah.surahName,
-            `${overallScore}% (${gradePredicate})`,
-            `${makhrajScore}%`,
-            `${tajweedScore}%`,
-            `${fluencyScore}%`,
+            `${currentAyah.surahName} (${activeAyahRangeLabel})`,
+            `${finalPercent}% (${gradePredicate})`,
+            '-',
+            '-',
+            '-',
             gradePredicate,
-            customUstadzNote.trim() || ustadzFeedback
+            finalNotes
           );
         } catch (e) {
           console.warn('Sheets sync error:', e);
@@ -1610,29 +1789,29 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
       setIsSubmitted(true);
       setShowSavedExamModal(true);
 
-      onSubmitRecitation(150, {
-        ayah: currentAyah.surahName,
-        score: overallScore,
+      onSubmitRecitation(0, {
+        ayah: `${currentAyah.surahName} (${activeAyahRangeLabel})`,
+        score: finalPercent,
         studentId: selectedStudent?.id,
         studentName: targetName
       });
 
-      if (selectedStudent) {
+      if (selectedStudent && !isDeptHX) {
         await pushNotification({
           targetUserId: selectedStudent.id,
           recipientName: selectedStudent.name,
           targetHalaqah: selectedStudent.halaqah,
           senderName: formatSupervisorDisplayName(activeUser?.name, activeUser?.gender),
           title: `Hasil Ujian Tilawah: ${currentAyah.surahName}`,
-          message: `Nilai ujian tilawah Anda: ${overallScore}% (${gradePredicate}). ${
-            customUstadzNote.trim() || ustadzFeedback
-          }`,
+          message: `Nilai ujian tilawah Anda: ${finalPercent}% (${gradePredicate}). ${finalNotes}`,
           type: 'assignment',
         });
       }
 
       onShowToast(
-        `Alhamdulillah! Nilai ujian tilawah ${targetName} (${overallScore}%) berhasil disimpan.`
+        savedToCloud
+          ? `Alhamdulillah! Persentase akhir (${finalPercent}%) & catatan untuk ${targetName} berhasil disimpan ke database.`
+          : `Persentase akhir (${finalPercent}%) & catatan disimpan lokal (menunggu sinkronisasi cloud).`
       );
     } else {
       setTimeout(() => {
@@ -1640,10 +1819,10 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
         setIsSubmitted(true);
         onSubmitRecitation(150, {
           ayah: currentAyah.surahName,
-          score: overallScore
+          score: finalPercent
         });
         onShowToast(
-          `Alhamdulillah! Nilai tilawah ${overallScore}% (${currentAyah.surahName}) tersimpan dan +150 XP ditambahkan!`
+          `Alhamdulillah! Nilai tilawah ${finalPercent}% (${currentAyah.surahName}) tersimpan!`
         );
       }, 700);
     }
@@ -1790,34 +1969,51 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
               <table className="w-full text-left text-xs">
                 <thead className="bg-[#f1f3ff] text-[#012d1d] font-bold border-b border-[#1b4332]/10">
                   <tr>
-                    <th className="py-2.5 px-3">Karyawan</th>
-                    <th className="py-2.5 px-3">Halaqah</th>
+                    <th className="py-2.5 px-3">Karyawan / Peserta</th>
                     <th className="py-2.5 px-3">Ayat</th>
-                    <th className="py-2.5 px-3 text-center">Nilai Akhir</th>
-                    <th className="py-2.5 px-3">Predikat</th>
+                    <th className="py-2.5 px-3 text-center">Persentase Akhir</th>
+                    <th className="py-2.5 px-3">Catatan Evaluasi</th>
                     <th className="py-2.5 px-3">Waktu</th>
+                    {isDeptHX && <th className="py-2.5 px-3 text-center">Aksi</th>}
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#f1f3ff]">
                   {filteredExamRecords.length === 0 ? (
                     <tr>
-                      <td colSpan={6} className="py-8 text-center text-gray-500 text-xs">
+                      <td colSpan={isDeptHX ? 6 : 5} className="py-8 text-center text-gray-500 text-xs">
                         Tidak ada riwayat ujian yang cocok dengan pilihan karyawan dan bulan tersebut.
                       </td>
                     </tr>
                   ) : (
                     filteredExamRecords.map((r, i) => (
-                      <tr key={r.id || i} className="hover:bg-[#f9f9ff] transition-colors">
-                        <td className="py-2.5 px-3 font-bold text-[#141b2b]">{r.studentName}</td>
-                        <td className="py-2.5 px-3 text-[#414844]">{r.halaqah}</td>
-                        <td className="py-2.5 px-3 text-[#414844]">{r.surah} ({r.ayah})</td>
-                        <td className="py-2.5 px-3 text-center font-bold text-[#00452c]">{r.totalScore}%</td>
+                      <tr key={r.id || i} className="hover:bg-[#f9f9ff] transition-colors align-top">
                         <td className="py-2.5 px-3">
-                          <span className="px-2 py-0.5 rounded-full bg-[#c1ecd4] text-[#002114] text-[10px] font-bold">
+                          <div className="font-bold text-[#141b2b]">{r.studentName}</div>
+                          <div className="text-[10px] text-[#717973]">{r.halaqah}</div>
+                        </td>
+                        <td className="py-2.5 px-3 text-[#414844]">{r.surah} ({r.ayah})</td>
+                        <td className="py-2.5 px-3 text-center">
+                          <span className="font-bold text-[#00452c] block">{r.totalScore}%</span>
+                          <span className="px-2 py-0.5 rounded-full bg-[#c1ecd4] text-[#002114] text-[10px] font-bold inline-block mt-0.5">
                             {r.predicate.split(' ')[0]}
                           </span>
                         </td>
-                        <td className="py-2.5 px-3 text-[11px] text-[#717973]">{r.evaluatedAt.split(' ')[0]}</td>
+                        <td className="py-2.5 px-3 text-[11px] text-[#414844] max-w-[220px]">
+                          <p className="line-clamp-2">{r.ustadzNotes || '-'}</p>
+                        </td>
+                        <td className="py-2.5 px-3 text-[11px] text-[#717973] whitespace-nowrap">{r.evaluatedAt.split(' ')[0]}</td>
+                        {isDeptHX && (
+                          <td className="py-2.5 px-3 text-center">
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteExamRecord(r.id)}
+                              className="p-1 rounded-lg text-[#717973] hover:text-[#ba1a1a] hover:bg-red-50 transition-colors cursor-pointer"
+                              title="Hapus catatan ini"
+                            >
+                              <span className="material-symbols-outlined text-[16px]">delete</span>
+                            </button>
+                          </td>
+                        )}
                       </tr>
                     ))
                   )}
@@ -1831,7 +2027,7 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
         {/* Modal Footer */}
         <div className="p-3.5 sm:p-4 border-t border-[#f1f3ff] bg-[#f9f9ff] flex items-center justify-between gap-2 flex-wrap">
           <span className="text-[11px] text-[#414844]">
-            Format CSV UTF-8 kompatibel dengan Microsoft Excel, Google Sheets, dan Numbers.
+            Tersinkron ke database (Persentase Akhir &amp; Catatan) • Kompatibel Excel/Sheets.
           </span>
           <button
             onClick={() => setIsViewingReportModal(false)}
@@ -1853,44 +2049,36 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
               <span className="material-symbols-outlined text-[18px]">verified</span>
             </span>
             <div>
-              <h3 className="font-bold text-sm text-[#141b2b]">Nilai Ujian Berhasil Disimpan</h3>
-              <p className="text-xs text-[#414844]">{selectedStudent?.name} ({selectedStudent?.halaqah})</p>
+              <h3 className="font-bold text-sm text-[#141b2b]">Hasil Ujian Tersimpan ke Database</h3>
+              <p className="text-xs text-[#414844]">
+                {selectedStudent ? `${selectedStudent.name} (${selectedStudent.halaqah})` : 'Uji Coba Mandiri Dept HX'}
+              </p>
             </div>
           </div>
           <button
             onClick={() => setShowSavedExamModal(false)}
-            className="w-7 h-7 rounded-full bg-[#f1f3ff] flex items-center justify-center text-[#414844]"
+            className="w-7 h-7 rounded-full bg-[#f1f3ff] flex items-center justify-center text-[#414844] cursor-pointer"
           >
             <span className="material-symbols-outlined text-[16px]">close</span>
           </button>
         </div>
 
-        {/* Score Card Summary */}
-        <div className="p-3.5 rounded-xl bg-[#f9f9ff] border border-[#1b4332]/8 space-y-2">
+        {/* Score Card Summary: Only Persentase Akhir & Catatan saved */}
+        <div className="p-3.5 rounded-xl bg-[#f9f9ff] border border-[#1b4332]/8 space-y-2.5">
           <div className="flex items-center justify-between">
-            <span className="text-xs text-[#414844] font-medium">Nilai Akhir Tilawah</span>
-            <span className="text-lg font-bold text-[#00452c]">{overallScore}% • {overallScore >= 95 ? 'Mumtaz' : 'Jayyid Jiddan'}</span>
+            <span className="text-xs text-[#414844] font-medium">Persentase Akhir</span>
+            <span className="text-lg font-bold text-[#00452c]">
+              {overallScore}% • {overallScore >= 95 ? 'Mumtaz' : overallScore >= 88 ? 'Jayyid Jiddan' : overallScore >= 75 ? 'Jayyid' : 'Perlu Perbaikan'}
+            </span>
           </div>
-          <div className="grid grid-cols-3 gap-1.5 text-center text-[11px] pt-1 border-t border-[#f1f3ff]">
-            <div className="p-1.5 rounded-lg bg-white">
-              <span className="text-[#717973] block text-[10px]">Tajwid</span>
-              <span className="font-bold text-[#141b2b]">{tajweedScore}%</span>
-            </div>
-            <div className="p-1.5 rounded-lg bg-white">
-              <span className="text-[#717973] block text-[10px]">Makhraj</span>
-              <span className="font-bold text-[#141b2b]">{makhrajScore}%</span>
-            </div>
-            <div className="p-1.5 rounded-lg bg-white">
-              <span className="text-[#717973] block text-[10px]">Kelancaran</span>
-              <span className="font-bold text-[#141b2b]">{fluencyScore}%</span>
-            </div>
+          <div className="pt-2 border-t border-[#f1f3ff] text-left space-y-1">
+            <span className="text-[10px] font-bold text-[#414844] uppercase tracking-wider block">
+              Catatan yang Disimpan:
+            </span>
+            <p className="text-xs text-[#141b2b] leading-relaxed bg-white p-2.5 rounded-lg border border-[#1b4332]/10">
+              {customUstadzNote.trim() || evaluationJson?.ringkasan_saran || ustadzFeedback}
+            </p>
           </div>
-          {(customUstadzNote || ustadzFeedback) && (
-            <div className="pt-1.5 border-t border-[#f1f3ff] text-left">
-              <span className="text-[10px] font-bold text-[#414844] block">Catatan {getUstadzTitle(activeUser)}:</span>
-              <p className="text-[11px] text-[#141b2b] italic">&ldquo;{customUstadzNote || ustadzFeedback}&rdquo;</p>
-            </div>
-          )}
         </div>
 
         <div className="space-y-2">
@@ -2062,11 +2250,6 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
                             <span className="material-symbols-outlined text-[13px]">schedule</span>
                             {record.evaluatedAt}
                           </span>
-                          {record.audioDurationSec > 0 && (
-                            <span className="text-[10px] text-[#414844] bg-[#f1f3ff] px-2 py-0.2 rounded-full">
-                              ⏱ {record.audioDurationSec}s
-                            </span>
-                          )}
                         </div>
                         <p className="text-xs text-[#414844] mt-1 flex items-center gap-1">
                           <span className="material-symbols-outlined text-[14px] text-[#717973]">person</span>
@@ -2081,30 +2264,14 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
                       </div>
                     </div>
 
-                    {/* Breakdown Sub-scores */}
-                    <div className="grid grid-cols-3 gap-2 pt-2 border-t border-[#f1f3ff] text-center text-xs">
-                      <div className="p-2 rounded-xl bg-[#f9f9ff]">
-                        <span className="text-[10px] text-[#717973] block">Tajwid</span>
-                        <span className="font-bold text-[#00452c] text-sm">{record.tajweedScore}%</span>
-                      </div>
-                      <div className="p-2 rounded-xl bg-[#f9f9ff]">
-                        <span className="text-[10px] text-[#717973] block">Makhraj</span>
-                        <span className="font-bold text-[#00452c] text-sm">{record.makhrajScore}%</span>
-                      </div>
-                      <div className="p-2 rounded-xl bg-[#f9f9ff]">
-                        <span className="text-[10px] text-[#717973] block">Kelancaran</span>
-                        <span className="font-bold text-[#00452c] text-sm">{record.fluencyScore}%</span>
-                      </div>
-                    </div>
-
-                    {/* Ustadz Note */}
+                    {/* Ustadz / HX Note */}
                     {record.ustadzNotes && (
                       <div className="p-2.5 rounded-xl bg-[#fff9eb] border border-[#fed488]/40 text-xs text-[#775a19] flex items-start gap-2">
                         <span className="material-symbols-outlined text-[16px] text-[#775a19] shrink-0 mt-0.5">
                           rate_review
                         </span>
                         <p className="leading-relaxed">
-                          <span className="font-bold">Catatan {getUstadzTitle(record.examinerName)}:</span> &ldquo;{record.ustadzNotes}&rdquo;
+                          <span className="font-bold">Catatan Evaluasi:</span> &ldquo;{record.ustadzNotes}&rdquo;
                         </p>
                       </div>
                     )}
@@ -3168,10 +3335,63 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
 
             <span className="text-[11px] text-[#414844]">
               {isRecording
-                ? 'Sedang mendengarkan bacaan Anda...'
+                ? liveVoiceDetected
+                  ? 'Suara Anda terdengar — terus lanjutkan bacaan...'
+                  : 'Menunggu suara... Silakan mulai membaca ayat'
                 : 'Tekan tombol mikrofon lalu bacalah ayat di atas'}
             </span>
           </div>
+
+          {isRecording && (
+            <div className="pt-2 border-t border-[#1b4332]/10 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-1 h-8 flex-1 overflow-hidden">
+                {visualizerBars.map((barH, i) => {
+                  const barHeightClass =
+                    barH >= 50
+                      ? 'h-7'
+                      : barH >= 42
+                      ? 'h-6'
+                      : barH >= 34
+                      ? 'h-5'
+                      : barH >= 26
+                      ? 'h-4'
+                      : barH >= 18
+                      ? 'h-3'
+                      : barH >= 12
+                      ? 'h-2'
+                      : 'h-1';
+                  return (
+                    <span
+                      key={i}
+                      className={`flex-1 rounded-full transition-all duration-75 ${barHeightClass} ${
+                        liveVoiceDetected ? 'bg-[#00452c]' : 'bg-[#707973]/40'
+                      }`}
+                    />
+                  );
+                })}
+              </div>
+              <span
+                className={`text-[11px] font-bold shrink-0 px-2.5 py-1 rounded-lg ${
+                  liveVoiceDetected
+                    ? 'bg-[#c1ecd4] text-[#00452c]'
+                    : 'bg-[#e9edff] text-[#414844]'
+                }`}
+              >
+                {liveVoiceDetected ? 'Suara Masuk' : 'Siap Mendengar'}
+              </span>
+            </div>
+          )}
+
+          {micPermissionError && !isRecording && (
+            <div className="p-3 rounded-xl bg-[#ffdad6]/70 border border-[#ba1a1a]/30 flex items-start gap-2.5">
+              <span className="material-symbols-outlined text-[#ba1a1a] text-[18px] shrink-0 mt-0.5">
+                mic_off
+              </span>
+              <p className="text-xs text-[#73000a] leading-relaxed font-medium">
+                {micPermissionError}
+              </p>
+            </div>
+          )}
 
           {speechTranscript && (
             <div className="pt-2 border-t border-[#1b4332]/10 flex items-baseline justify-between gap-2 flex-wrap">
@@ -3193,8 +3413,47 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
             progress_activity
           </span>
           <span className="text-xs font-bold text-[#012d1d]">
-            Menganalisis bacaan kata demi kata...
+            {analysisStep || 'Menganalisis bacaan kata demi kata...'}
           </span>
+        </section>
+      )}
+
+      {/* Audio Analysis Error Recovery Card (Prevents false 0% on mobile/network failure) */}
+      {!isAnalyzing && audioEvalError && (
+        <section className="bg-[#fff8ec] rounded-2xl p-4 sm:p-5 shadow-sm border border-[#fed488] space-y-3 animate-in fade-in">
+          <div className="flex items-start gap-3">
+            <span className="material-symbols-outlined text-[#785a1a] text-[24px] shrink-0 mt-0.5">
+              cloud_off
+            </span>
+            <div className="space-y-1 flex-1">
+              <h4 className="text-xs sm:text-sm font-bold text-[#785a1a]">
+                Rekaman Tersimpan, Tetapi Analisis Audio Belum Berhasil
+              </h4>
+              <p className="text-xs text-[#414844] leading-relaxed">
+                {audioEvalError}
+              </p>
+            </div>
+          </div>
+          <div className="flex items-center gap-2 flex-wrap">
+            {recordedAudioBlob && (
+              <button
+                type="button"
+                onClick={handleRetryAudioAnalysis}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#012d1d] hover:bg-[#1b4332] text-white text-xs font-bold cursor-pointer shadow-xs"
+              >
+                <span className="material-symbols-outlined text-[16px]">refresh</span>
+                <span>Analisis Ulang Rekaman Ini</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={handleRetest}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-white border border-[#1b4332]/15 text-[#414844] text-xs font-bold hover:bg-[#f1f3ff] cursor-pointer"
+            >
+              <span className="material-symbols-outlined text-[15px]">mic</span>
+              <span>Rekam Ulang</span>
+            </button>
+          </div>
         </section>
       )}
 
@@ -3515,14 +3774,29 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
                   </div>
                 </div>
 
-                {/* Single Ringkasan Saran Box */}
-                <div className="p-3.5 rounded-xl bg-[#f1f3ff] border border-[#00452c]/15 flex items-start gap-2.5">
-                  <span className="material-symbols-outlined text-[18px] text-[#00452c] shrink-0 mt-0.5">
-                    tips_and_updates
-                  </span>
-                  <div className="text-xs text-[#141b2b] leading-relaxed">
-                    <span className="font-bold text-[#012d1d]">Saran Perbaikan Tajwid &amp; Makhraj: </span>
-                    {evaluationJson.ringkasan_saran}
+                {/* Ringkasan Saran AI + Catatan Evaluasi yang Disimpan */}
+                <div className="p-3.5 rounded-xl bg-[#f1f3ff] border border-[#00452c]/15 space-y-2.5">
+                  <div className="flex items-start gap-2.5">
+                    <span className="material-symbols-outlined text-[18px] text-[#00452c] shrink-0 mt-0.5">
+                      tips_and_updates
+                    </span>
+                    <div className="text-xs text-[#141b2b] leading-relaxed">
+                      <span className="font-bold text-[#012d1d]">Saran Perbaikan Tajwid &amp; Makhraj: </span>
+                      {evaluationJson.ringkasan_saran}
+                    </div>
+                  </div>
+                  <div className="pt-2 border-t border-[#00452c]/10 space-y-1.5">
+                    <label className="text-[11px] font-bold text-[#012d1d] block">
+                      Catatan Evaluasi (Disimpan ke Database bersama Persentase Akhir {evaluationJson.skor_akurasi}%):
+                    </label>
+                    <textarea
+                      value={customUstadzNote}
+                      onChange={(e) => setCustomUstadzNote(e.target.value)}
+                      rows={2}
+                      disabled={isSubmitted}
+                      placeholder="Tambahkan atau sesuaikan catatan evaluasi sebelum menekan Simpan ke Rekap..."
+                      className="w-full px-3 py-2 rounded-xl border border-[#1b4332]/15 bg-white text-xs text-[#141b2b] focus:outline-none focus:border-[#00452c] disabled:opacity-70"
+                    />
                   </div>
                 </div>
               </>

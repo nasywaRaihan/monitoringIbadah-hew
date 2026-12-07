@@ -20,6 +20,7 @@ import { findConflictingStandardAmalan } from '../services/amalanPaten';
 import { pushNotification } from '../services/notificationService';
 import { PremiumInitialAvatar } from './PremiumInitialAvatar';
 import { getUstadzTitle, formatSupervisorDisplayName } from '../services/ustadzTitle';
+import { getUserCurrentYearXp } from '../services/scorePeriodService';
 import {
   getHalaqahMembersForSupervisor,
   readUserHalaqahOverrides,
@@ -137,7 +138,7 @@ export default function AdminScreen({
       name: u.name,
       avatar: u.avatar || 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=150',
       halaqah: u.halaqah || resolvedActiveHalaqah,
-      totalXp: u.totalXp || 0,
+      totalXp: getUserCurrentYearXp(u),
       streakDays: u.streakDays || 0,
       tajweedAcc: 0,
       role: 'member',
@@ -164,7 +165,7 @@ export default function AdminScreen({
             userHalaqahOverrides[u.id] !== undefined
               ? userHalaqahOverrides[u.id]
               : u.halaqah || resolvedActiveHalaqah || 'Tanpa Halaqah',
-          totalXp: u.totalXp || 0,
+          totalXp: getUserCurrentYearXp(u),
           streakDays: u.streakDays || 0,
           tajweedAcc: 0,
           role: 'member',

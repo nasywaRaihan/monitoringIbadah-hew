@@ -14,6 +14,7 @@ import {
   isNonMemberUserRecord,
   resolveEffectiveUserHalaqah
 } from '../services/halaqahUtils';
+import { getUserCurrentYearXp } from '../services/scorePeriodService';
 
 interface HalaqahStudentsScreenProps {
   activeUser?: ActiveUser;
@@ -258,13 +259,13 @@ export const HalaqahStudentsScreen: React.FC<HalaqahStudentsScreenProps> = ({
         avatar: u.avatar || existing?.avatar || '',
         halaqah: uHalaqah,
         halaqahCode: u.halaqahCode || existing?.halaqahCode || halaqahCode,
-        xp: u.totalXp ?? existing?.xp ?? 0,
+        xp: getUserCurrentYearXp(u),
         streak: u.streakDays ?? existing?.streak ?? 0,
         masjidAttendance: att.label,
         masjidPercent: att.percent,
         tajweedScore: existing?.tajweedScore ?? 0,
         lastSurah: existing?.lastSurah || '-',
-        status: existing?.status || ((u.totalXp || 0) >= 500 ? 'Mumtaz' : 'Disiplin'),
+        status: existing?.status || (getUserCurrentYearXp(u) >= 500 ? 'Mumtaz' : 'Disiplin'),
         completedDailyTasks: existing?.completedDailyTasks ?? 0,
         totalDailyTasks: existing?.totalDailyTasks ?? 0,
         recentNotes: existing?.recentNotes || `Karyawan resmi ${uHalaqah} terdaftar via Dept HX.`,
