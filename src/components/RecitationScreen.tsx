@@ -662,6 +662,7 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
   const isStoppingRecordingRef = useRef<boolean>(false);
   const recordingStartTimeRef = useRef<number>(0);
   const recordedMimeTypeRef = useRef<string>('audio/webm');
+  const alternateAudioBlobRef = useRef<{ blob: Blob; mimeType: string } | null>(null);
   const mediaRecorderStopPromiseRef = useRef<Promise<void> | null>(null);
   const committedSpeechSegmentsRef = useRef<string[]>([]);
   const currentSessionTranscriptRef = useRef<string>('');
@@ -900,6 +901,7 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
       currentSessionTranscriptRef.current = '';
       audioChunksRef.current = [];
       pcmChunksRef.current = [];
+      alternateAudioBlobRef.current = null;
       mediaRecorderStopPromiseRef.current = null;
       setEvaluationJson(null);
       setAudioEvalError(null);
@@ -1367,77 +1369,145 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
     setAudioEvalError(null);
     setAnalysisStep('Memeriksa ketepatan harakat (Fathah, Kasrah, Dhammah, Sukun, Tasydid), makhraj & tajwid dari suara Anda...');
 
+    const sendSingleEvalRequest = async (b64: string, mime: string) => {
+      const controller = new AbortController();
+      const fetchTimeout = window.setTimeout(() => controller.abort(), 35000);
+      const approxKb = Math.max(1, Math.round((b64.length * 0.75) / 1024));
+      try {
+        const response = await fetch('/api/tilawah/evaluate-audio', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json' },
+          signal: controller.signal,
+          body: JSON.stringify({
+            audioBase64: b64,
+            mimeType: mime,
+            surahName: `${currentAyah.surahName} (${activeAyahRangeLabel})`,
+            targetWords: currentAyah.words.map((w) => w.arabic),
+            browserTranscript: capturedTranscript,
+          }),
+        });
+
+        if (response.redirected && /accounts\.google\.com|login/i.test(response.url || '')) {
+          return {
+            ok: false as const,
+            errorMsg: `Sesi login Google pada browser HP belum aktif/kedaluwarsa. Muat ulang halaman atau buka lewat browser yang sudah login (${mime}, ${approxKb}KB).`,
+          };
+        }
+
+        const contentType = response.headers.get('content-type') || '';
+        if (response.ok) {
+          if (!contentType.includes('application/json')) {
+            return {
+              ok: false as const,
+              errorMsg: `Respon server bukan JSON (${contentType || 'unknown'}, ${mime}, ${approxKb}KB). Kemungkinan sesi login atau halaman preview belum aktif di HP.`,
+            };
+          }
+          const payload = await response.json();
+          return { ok: true as const, payload };
+        }
+
+        let errDetail = '';
+        try {
+          if (contentType.includes('application/json')) {
+            const errJson = await response.json();
+            if (typeof errJson?.error === 'string') errDetail = errJson.error;
+          } else {
+            const txt = (await response.text()).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+            if (txt) errDetail = txt.slice(0, 120);
+          }
+        } catch {}
+
+        if (response.status === 413) {
+          errDetail = 'Ukuran file rekaman terlalu besar untuk jaringan/server.';
+        } else if (response.status === 401 || response.status === 403) {
+          errDetail = 'Akses ke server analisis membutuhkan sesi login aktif di browser HP.';
+        }
+
+        return {
+          ok: false as const,
+          errorMsg: errDetail
+            ? `${errDetail} (HTTP ${response.status} • ${mime} • ${approxKb}KB)`
+            : `Server mengembalikan HTTP ${response.status} (${mime} • ${approxKb}KB).`,
+        };
+      } catch (apiErr: any) {
+        if (apiErr?.name === 'AbortError') {
+          return {
+            ok: false as const,
+            errorMsg: `Koneksi analisis suara melebihi batas waktu (${mime} • ${approxKb}KB). Periksa sinyal internet HP lalu coba lagi.`,
+          };
+        }
+        const rawErr = apiErr?.message ? String(apiErr.message) : 'Koneksi terputus';
+        return {
+          ok: false as const,
+          errorMsg: `Gagal menghubungi server analisis suara (${rawErr} • ${mime} • ${approxKb}KB). Pastikan koneksi stabil dan bukan mode pratinjau tanpa login.`,
+        };
+      } finally {
+        window.clearTimeout(fetchTimeout);
+      }
+    };
+
     try {
       let transcriptForEval = capturedTranscript;
       let audioEndpointUnavailable = false;
       let serverErrorMessage = '';
 
       if (base64Audio) {
-        const controller = new AbortController();
-        const fetchTimeout = window.setTimeout(() => controller.abort(), 45000);
-        try {
-          const response = await fetch('/api/tilawah/evaluate-audio', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            signal: controller.signal,
-            body: JSON.stringify({
-              audioBase64: base64Audio,
-              mimeType: audioMimeType,
-              surahName: `${currentAyah.surahName} (${activeAyahRangeLabel})`,
-              targetWords: currentAyah.words.map((w) => w.arabic),
-              browserTranscript: capturedTranscript,
-            }),
-          });
+        let attemptResult = await sendSingleEvalRequest(base64Audio, audioMimeType);
 
-          if (response.ok) {
-            const acousticPayload = await response.json();
-            if (Array.isArray(acousticPayload?.detail_kata) && acousticPayload.detail_kata.length > 0) {
-              const mergedResult = buildAcousticEvaluationResult(
-                currentAyah,
-                acousticPayload,
-                capturedTranscript
-              );
-              applyEvaluationDataToState(mergedResult);
-              return;
-            }
-            if (acousticPayload?.useLocalAlignmentWithTranscript && typeof acousticPayload.transcribedText === 'string') {
-              const serverTranscript = acousticPayload.transcribedText.trim();
-              if (!serverTranscript && !capturedTranscript) {
-                setIsSilenceDetected(true);
-                setOverallScore(0);
-                setMakhrajScore(0);
-                setTajweedScore(0);
-                setFluencyScore(0);
-                setRingOffset(125.6);
-                setEvaluationJson(null);
-                setIsEvaluated(true);
-                onShowToast('⚠️ Suara bacaan Al-Qur\'an belum terdengar jelas pada rekaman. Silakan ulangi dengan suara lebih jelas.');
-                return;
-              }
-              transcriptForEval = serverTranscript || capturedTranscript;
-            }
-          } else {
-            audioEndpointUnavailable = true;
+        // Automatic alternate-format fallback (e.g., if compressed audio/mp4 or webm failed on HP, retry with compact WAV!)
+        if (!attemptResult.ok && alternateAudioBlobRef.current) {
+          const alt = alternateAudioBlobRef.current;
+          if (alt.mimeType !== audioMimeType && alt.blob.size > 44) {
             try {
-              const errPayload = await response.json();
-              if (typeof errPayload?.error === 'string') {
-                serverErrorMessage = errPayload.error;
+              setAnalysisStep('Mengonversi format audio HP dan mencoba analisis ulang otomatis...');
+              const altB64 = await blobToBase64(alt.blob);
+              const retryRes = await sendSingleEvalRequest(altB64, alt.mimeType);
+              if (retryRes.ok) {
+                attemptResult = retryRes;
+              } else {
+                serverErrorMessage = retryRes.errorMsg;
               }
             } catch {}
           }
-        } catch (apiErr: any) {
-          audioEndpointUnavailable = true;
-          if (apiErr?.name === 'AbortError') {
-            serverErrorMessage = 'Koneksi analisis suara melebihi batas waktu (timeout).';
+        }
+
+        if (attemptResult.ok) {
+          const acousticPayload = attemptResult.payload;
+          if (Array.isArray(acousticPayload?.detail_kata) && acousticPayload.detail_kata.length > 0) {
+            const mergedResult = buildAcousticEvaluationResult(
+              currentAyah,
+              acousticPayload,
+              capturedTranscript
+            );
+            applyEvaluationDataToState(mergedResult);
+            return;
           }
-          console.warn('Acoustic harakat API error:', apiErr);
-        } finally {
-          window.clearTimeout(fetchTimeout);
+          if (acousticPayload?.useLocalAlignmentWithTranscript && typeof acousticPayload.transcribedText === 'string') {
+            const serverTranscript = acousticPayload.transcribedText.trim();
+            if (!serverTranscript && !capturedTranscript) {
+              setIsSilenceDetected(true);
+              setOverallScore(0);
+              setMakhrajScore(0);
+              setTajweedScore(0);
+              setFluencyScore(0);
+              setRingOffset(125.6);
+              setEvaluationJson(null);
+              setIsEvaluated(true);
+              onShowToast('⚠️ Suara bacaan Al-Qur\'an belum terdengar jelas pada rekaman. Silakan ulangi dengan suara lebih jelas.');
+              return;
+            }
+            transcriptForEval = serverTranscript || capturedTranscript;
+          }
+        } else {
+          audioEndpointUnavailable = true;
+          if (!serverErrorMessage) {
+            serverErrorMessage = attemptResult.errorMsg;
+          }
         }
       }
 
-      // CRITICAL FIX: Never grade 0% ("Terlewat semua") when audio WAS recorded but server analysis failed
-      // and there is no browser transcript fallback (especially on mobile where SpeechRecognition is disabled).
+      // Never grade 0% ("Terlewat semua") when audio WAS recorded but server analysis failed
       if (!transcriptForEval && audioEndpointUnavailable && base64Audio) {
         const errMsg =
           serverErrorMessage ||
@@ -1571,50 +1641,65 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
       lastAudioDurationRef.current = duration;
       lastBrowserTranscriptRef.current = capturedTranscript;
 
-      // 4. Assemble universal 16kHz mono WAV Blob first (works seamlessly on iOS Safari, Android Chrome, and Desktop),
-      //    falling back to MediaRecorder Blob -> decodeAudioBlobToWav -> raw compressed Blob.
+      // 4. Assemble BOTH compact compressed MediaRecorder Blob (~40-150KB) AND compact WAV (12kHz or 8kHz).
+      //    Prefer compressed MediaRecorder Blob FIRST on mobile so upload stays <200KB (prevents 413/timeout),
+      //    and store compact WAV in alternateAudioBlobRef for automatic retry if a mobile codec fails!
       const totalMediaBytes = audioChunksRef.current.reduce((sum, c) => sum + (c?.size || 0), 0);
       const rawMediaMime = recordedMimeTypeRef.current || 'audio/webm';
       const rawMediaBlob =
         totalMediaBytes > 0 ? new Blob(audioChunksRef.current, { type: rawMediaMime }) : null;
 
-      let uploadBlob: Blob | null = null;
-      let uploadMimeType = rawMediaMime;
+      const targetWavRate = duration > 25 ? 8000 : 12000;
+      let compactWavBlob: Blob | null = null;
       let measuredPcmPeak = 0;
       let hasMeasuredPcm = false;
 
       if (pcmChunksRef.current.length > 0) {
-        const wavRes = encodeFloat32ChunksToWav(pcmChunksRef.current, pcmSampleRateRef.current, 16000);
+        const wavRes = encodeFloat32ChunksToWav(pcmChunksRef.current, pcmSampleRateRef.current, targetWavRate);
         pcmChunksRef.current = [];
         if (wavRes && wavRes.wavBlob.size > 44) {
           hasMeasuredPcm = true;
           measuredPcmPeak = wavRes.peakAmplitude;
           if (wavRes.peakAmplitude > 0.001) {
-            uploadBlob = wavRes.wavBlob;
-            uploadMimeType = 'audio/wav';
+            compactWavBlob = wavRes.wavBlob;
           }
         }
       }
 
-      // If PCM chunks were unavailable or zeroed (e.g., iOS suspended AudioContext during permission prompt),
-      // try decoding the compressed MediaRecorder Blob to 16kHz WAV cleanly!
-      if (!uploadBlob && rawMediaBlob) {
+      // If PCM capture was skipped/empty (e.g. suspended AudioContext), try decoding MediaRecorder Blob once for silence check + WAV backup
+      if (!compactWavBlob && rawMediaBlob) {
         const decodedWav = await decodeAudioBlobToWav(rawMediaBlob);
         if (decodedWav && decodedWav.wavBlob.size > 44) {
           hasMeasuredPcm = true;
           measuredPcmPeak = Math.max(measuredPcmPeak, decodedWav.peakAmplitude);
           if (decodedWav.peakAmplitude > 0.001 || voicedFrames > 0) {
-            uploadBlob = decodedWav.wavBlob;
-            uploadMimeType = 'audio/wav';
+            compactWavBlob = decodedWav.wavBlob;
           }
-        } else {
-          // Codec could not be decoded locally; still upload raw compressed audio for Gemini to process
-          uploadBlob = rawMediaBlob;
-          uploadMimeType = rawMediaMime;
         }
       }
 
-      // Ensure playback & retry button always have a valid playable Blob (preferring rawMediaBlob or WAV fallback)
+      let uploadBlob: Blob | null = null;
+      let uploadMimeType = rawMediaMime;
+      alternateAudioBlobRef.current = null;
+
+      if (rawMediaBlob && rawMediaBlob.size >= 400 && rawMediaBlob.size <= 900 * 1024) {
+        uploadBlob = rawMediaBlob;
+        uploadMimeType = rawMediaMime;
+        if (compactWavBlob) {
+          alternateAudioBlobRef.current = { blob: compactWavBlob, mimeType: 'audio/wav' };
+        }
+      } else if (compactWavBlob) {
+        uploadBlob = compactWavBlob;
+        uploadMimeType = 'audio/wav';
+        if (rawMediaBlob && rawMediaBlob.size > 0) {
+          alternateAudioBlobRef.current = { blob: rawMediaBlob, mimeType: rawMediaMime };
+        }
+      } else if (rawMediaBlob) {
+        uploadBlob = rawMediaBlob;
+        uploadMimeType = rawMediaMime;
+      }
+
+      // Ensure playback & retry button always have a valid playable Blob
       if (uploadBlob) {
         setRecordedAudioBlob(uploadBlob);
         recordedMimeTypeRef.current = uploadMimeType;
