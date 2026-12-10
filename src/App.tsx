@@ -166,7 +166,7 @@ export default function App() {
         isDeptHXAccount || hasLegacySup
           ? 'Departemen HX (Human Experience)'
           : u.supervisor,
-      ...(hasLegacyInitialBonus ? { totalXp: 0, streakDays: 0 } : {})
+      ...(hasLegacyInitialBonus ? { totalXp: 0, lifetimeXp: 0, streakDays: 0 } : {})
     };
   };
 

@@ -75,6 +75,30 @@ function sumRecordValues(record: Record<string, number>): number {
   return roundXp(Object.values(record).reduce((sum, val) => sum + (Number(val) || 0), 0));
 }
 
+function getPriorYearsXpSum(
+  yearlyRecord: Record<string, number>,
+  currentYear: number
+): number {
+  let sum = 0;
+  Object.entries(yearlyRecord).forEach(([yr, xp]) => {
+    const numYr = Number(yr);
+    if (Number.isFinite(numYr) && numYr < currentYear && Number(xp) > 0) {
+      sum += Number(xp);
+    }
+  });
+  return roundXp(sum);
+}
+
+function hasPriorYearsInMonthlyRecord(
+  monthlyRecord: Record<string, number>,
+  currentYear: number
+): boolean {
+  return Object.entries(monthlyRecord).some(([mk, xp]) => {
+    const yr = Number(mk.slice(0, 4));
+    return Number.isFinite(yr) && yr < currentYear && Number(xp) > 0;
+  });
+}
+
 function inferLegacyScoreYear(user: ActiveUser, currentYear: number): number {
   if (typeof user.scoreYear === 'number' && user.scoreYear >= 2020 && user.scoreYear <= 2100) {
     return user.scoreYear;
@@ -200,11 +224,17 @@ export function ensureUserYearlyScoreCycle(
     [currentYearKey]: resolvedCurrentXp
   };
 
-  const nextLifetime = Math.max(
-    roundXp(Number(user.lifetimeXp) || 0),
-    sumRecordValues(nextYearly),
-    resolvedCurrentXp
-  );
+  const hasPriorArchive =
+    getPriorYearsXpSum(nextYearly, currentYear) > 0 ||
+    hasPriorYearsInMonthlyRecord(existingMonthly, currentYear);
+
+  const nextLifetime = hasPriorArchive
+    ? Math.max(
+        roundXp(Number(user.lifetimeXp) || 0),
+        sumRecordValues(nextYearly),
+        resolvedCurrentXp
+      )
+    : resolvedCurrentXp;
 
   const needsNormalization =
     user.scoreYear !== currentYear ||
@@ -266,10 +296,16 @@ export function applyXpDeltaToUser(
       ? updatedTargetYearXp
       : roundXp(normalized.totalXp || 0);
 
-  const nextLifetime = Math.max(
-    sumRecordValues(nextYearly),
-    roundXp((normalized.lifetimeXp || 0) + deltaXp)
-  );
+  const hasPriorArchive =
+    getPriorYearsXpSum(nextYearly, currentYear) > 0 ||
+    hasPriorYearsInMonthlyRecord(nextMonthly, currentYear);
+
+  const nextLifetime = hasPriorArchive
+    ? Math.max(
+        sumRecordValues(nextYearly),
+        roundXp((normalized.lifetimeXp || 0) + deltaXp)
+      )
+    : nextCurrentTotal;
 
   return {
     ...normalized,
@@ -331,11 +367,17 @@ export function mergeUserScoreFields(
     mergedMonthly[mk] = Math.max(sMonthly[mk] || 0, pMonthly[mk] || 0);
   });
 
-  const resolvedLifetimeXp = Math.max(
-    roundXp(pNorm.lifetimeXp || 0),
-    roundXp(sNorm.lifetimeXp || 0),
-    sumRecordValues(mergedYearly)
-  );
+  const hasPriorArchive =
+    getPriorYearsXpSum(mergedYearly, currentYear) > 0 ||
+    hasPriorYearsInMonthlyRecord(mergedMonthly, currentYear);
+
+  const resolvedLifetimeXp = hasPriorArchive
+    ? Math.max(
+        roundXp(pNorm.lifetimeXp || 0),
+        roundXp(sNorm.lifetimeXp || 0),
+        sumRecordValues(mergedYearly)
+      )
+    : resolvedTotalXp;
 
   return {
     totalXp: resolvedTotalXp,
@@ -396,6 +438,42 @@ function computeUserLogXpForPrefix(
   return roundXp(total);
 }
 
+function computeUserPriorYearsLogXp(
+  user: ActiveUser,
+  currentYear: number,
+  attendanceSessions: HalaqahAttendanceSession[] = []
+): number {
+  let total = 0;
+  if (user.dailyCompletions && typeof user.dailyCompletions === 'object') {
+    Object.entries(user.dailyCompletions).forEach(([dateKey, tasksMap]) => {
+      const yr = Number(dateKey.slice(0, 4));
+      if (!Number.isFinite(yr) || yr >= currentYear || !tasksMap || typeof tasksMap !== 'object') return;
+      Object.values(tasksMap).forEach((rec) => {
+        if (rec?.completed) {
+          total += Number(rec.xp) || 0;
+        }
+      });
+    });
+  }
+
+  const cleanName = (user.name || '').trim().toLowerCase();
+  attendanceSessions.forEach((session) => {
+    if (!session?.date || !Array.isArray(session.members)) return;
+    const yr = Number(session.date.slice(0, 4));
+    if (!Number.isFinite(yr) || yr >= currentYear) return;
+    const matched = session.members.find(
+      (m) =>
+        m.userId === user.id ||
+        (cleanName && (m.userName || '').trim().toLowerCase() === cleanName)
+    );
+    if (matched) {
+      total += getAttendanceMemberXp(matched.status, matched.arrivalCategory, matched.xpAwarded);
+    }
+  });
+
+  return roundXp(total);
+}
+
 export function getUserCurrentYearXp(user: ActiveUser, now: Date = new Date()): number {
   return ensureUserYearlyScoreCycle(user, now).user.totalXp || 0;
 }
@@ -405,11 +483,25 @@ export function getUserLifetimeXp(
   attendanceSessions: HalaqahAttendanceSession[] = [],
   now: Date = new Date()
 ): number {
+  const currentYear = getCurrentCalendarYear(now);
   const { user: norm } = ensureUserYearlyScoreCycle(user, now);
-  const yearlySum = sumRecordValues(sanitizeNumberRecord(norm.yearlyXpHistory));
-  const currentXp = norm.totalXp || 0;
-  const fallbackAllLogs = computeUserLogXpForPrefix(user, '', attendanceSessions);
-  return Math.max(roundXp(norm.lifetimeXp || 0), yearlySum, currentXp, fallbackAllLogs);
+  const cleanYearly = sanitizeNumberRecord(norm.yearlyXpHistory);
+  const cleanMonthly = sanitizeNumberRecord(norm.monthlyXpHistory);
+  const currentXp = roundXp(norm.totalXp || 0);
+  const priorYearsFromHistory = getPriorYearsXpSum(cleanYearly, currentYear);
+  const priorYearsFromLogs = computeUserPriorYearsLogXp(norm, currentYear, attendanceSessions);
+  const priorYearsXp = Math.max(priorYearsFromHistory, priorYearsFromLogs);
+  const hasPriorArchive =
+    priorYearsXp > 0 || hasPriorYearsInMonthlyRecord(cleanMonthly, currentYear);
+
+  if (!hasPriorArchive) {
+    return currentXp;
+  }
+
+  return Math.max(
+    roundXp(norm.lifetimeXp || 0),
+    roundXp(priorYearsXp + currentXp)
+  );
 }
 
 export function getUserXpForPeriod(

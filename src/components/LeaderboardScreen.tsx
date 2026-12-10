@@ -1426,13 +1426,13 @@ export const LeaderboardScreen: React.FC<LeaderboardScreenProps> = ({
       {selectedLeaderboardUser && (
         <div
           onClick={() => setSelectedLeaderboardUser(null)}
-          className="fixed inset-0 z-[65] bg-[#141b2b]/60 backdrop-blur-sm flex items-center justify-center p-4 animate-in fade-in duration-150"
+          className="fixed inset-0 z-[75] bg-[#141b2b]/60 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4 overflow-y-auto animate-in fade-in duration-150"
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-md bg-white rounded-3xl p-5 sm:p-6 shadow-2xl border border-[#1b4332]/15 space-y-4 animate-in zoom-in-95 duration-150"
+            className="w-full max-w-md bg-white rounded-3xl p-4 sm:p-5 shadow-2xl border border-[#1b4332]/15 space-y-3.5 max-h-[calc(100dvh-1.5rem)] sm:max-h-[90dvh] overflow-y-auto my-auto animate-in zoom-in-95 duration-150"
           >
-            <div className="flex items-center justify-between pb-3 border-b border-[#f1f3ff]">
+            <div className="flex items-center justify-between pb-2.5 border-b border-[#f1f3ff]">
               <div>
                 <span className="px-2.5 py-0.5 rounded-full bg-[#c1ecd4] text-[#002114] text-[10px] font-bold">
                   Peringkat #{selectedLeaderboardUser.rank} • {selectedLeaderboardUser.badge || 'Karyawan'}
@@ -1444,27 +1444,27 @@ export const LeaderboardScreen: React.FC<LeaderboardScreenProps> = ({
               <button
                 type="button"
                 onClick={() => setSelectedLeaderboardUser(null)}
-                className="w-8 h-8 rounded-full bg-[#f1f3ff] hover:bg-[#e4e7ff] text-[#414844] flex items-center justify-center cursor-pointer"
+                className="w-8 h-8 rounded-full bg-[#f1f3ff] hover:bg-[#e4e7ff] text-[#414844] flex items-center justify-center cursor-pointer shrink-0"
               >
                 <span className="material-symbols-outlined text-[18px]">close</span>
               </button>
             </div>
 
-            <div className="flex flex-col items-center text-center p-4 rounded-2xl bg-[#f9f9ff] border border-[#1b4332]/10 space-y-2">
+            <div className="flex flex-col items-center text-center p-3.5 rounded-2xl bg-[#f9f9ff] border border-[#1b4332]/10 space-y-2">
               <div className="relative">
                 <PremiumInitialAvatar
                   name={selectedLeaderboardUser.name}
-                  className="w-20 h-20 rounded-full ring-4 ring-white shadow-md"
+                  className="w-16 h-16 sm:w-20 sm:h-20 rounded-full ring-4 ring-white shadow-md"
                 />
                 <span className="absolute -bottom-1 -right-1 px-2 py-0.5 rounded-full bg-[#012d1d] text-[#fed488] text-[11px] font-extrabold shadow">
                   #{selectedLeaderboardUser.rank}
                 </span>
               </div>
-              <div>
-                <h4 className="text-base font-bold text-[#141b2b]">
+              <div className="min-w-0 w-full">
+                <h4 className="text-base font-bold text-[#141b2b] truncate">
                   {selectedLeaderboardUser.name}
                 </h4>
-                <p className="text-xs text-[#414844] mt-0.5">
+                <p className="text-xs text-[#414844] mt-0.5 truncate">
                   {selectedLeaderboardUser.roleOrCircle || activeHalaqahTarget}
                 </p>
               </div>
@@ -1492,60 +1492,78 @@ export const LeaderboardScreen: React.FC<LeaderboardScreenProps> = ({
               return (
                 <div className="space-y-3">
                   <div className="grid grid-cols-3 gap-2 text-center">
-                    <div className="p-3 rounded-2xl bg-emerald-50 border border-emerald-200">
-                      <span className="text-[10px] font-semibold text-emerald-800 uppercase block">
+                    <div className="p-2.5 sm:p-3 rounded-2xl bg-emerald-50 border border-emerald-200">
+                      <span className="text-[10px] font-semibold text-emerald-800 uppercase block leading-tight">
                         {isDeptHX && effectivePeriodFilter !== 'current-year' ? 'Skor Periode' : 'Total XP'}
                       </span>
-                      <span className="text-base font-extrabold text-emerald-950 tabular-nums">
+                      <span className="text-sm sm:text-base font-extrabold text-emerald-950 tabular-nums block mt-0.5">
                         {selectedLeaderboardUser.xp.toLocaleString()}
                       </span>
                     </div>
                     {isDeptHX ? (
-                      <div className="p-3 rounded-2xl bg-[#fff8ef] border border-[#fed488]">
-                        <span className="text-[10px] font-semibold text-[#785a1a] uppercase block">
+                      <div className="p-2.5 sm:p-3 rounded-2xl bg-[#fff8ef] border border-[#fed488]">
+                        <span className="text-[10px] font-semibold text-[#785a1a] uppercase block leading-tight">
                           All-Time XP
                         </span>
-                        <span className="text-base font-extrabold text-[#261900] tabular-nums">
+                        <span className="text-sm sm:text-base font-extrabold text-[#261900] tabular-nums block mt-0.5">
                           {lifetimeXp.toLocaleString()}
                         </span>
                       </div>
                     ) : (
-                      <div className="p-3 rounded-2xl bg-slate-50 border border-slate-200">
-                        <span className="text-[10px] font-semibold text-slate-600 uppercase block">Tilawah</span>
+                      <div className="p-2.5 sm:p-3 rounded-2xl bg-slate-50 border border-slate-200">
+                        <span className="text-[10px] font-semibold text-slate-600 uppercase block leading-tight">Tilawah</span>
                         <span className="text-xs font-bold text-slate-600 inline-flex items-center justify-center gap-0.5 mt-1">
                           <span className="material-symbols-outlined text-[14px]">lock</span>
                           Dikunci
                         </span>
                       </div>
                     )}
-                    <div className="p-3 rounded-2xl bg-amber-50 border border-amber-200">
-                      <span className="text-[10px] font-semibold text-amber-800 uppercase block">Istiqamah</span>
-                      <span className="text-base font-extrabold text-amber-950">
+                    <div className="p-2.5 sm:p-3 rounded-2xl bg-amber-50 border border-amber-200">
+                      <span className="text-[10px] font-semibold text-amber-800 uppercase block leading-tight">Istiqamah</span>
+                      <span className="text-sm sm:text-base font-extrabold text-amber-950 block mt-0.5 whitespace-nowrap">
                         {selectedLeaderboardUser.streak} Hari
                       </span>
                     </div>
                   </div>
 
                   {isDeptHX && yearlyHistoryEntries.length > 0 && (
-                    <div className="p-3 rounded-2xl bg-[#f9f9ff] border border-[#1b4332]/10 space-y-1.5 text-xs">
-                      <span className="text-[10px] font-bold uppercase tracking-wider text-[#717973] block">
-                        Riwayat Skor Per Tahun (Arsip HX)
-                      </span>
-                      <div className="grid grid-cols-2 gap-1.5">
-                        {yearlyHistoryEntries.map((entry) => (
-                          <div
-                            key={entry.year}
-                            className="px-2.5 py-1.5 rounded-xl bg-white border border-[#1b4332]/10 flex items-center justify-between gap-2"
-                          >
-                            <span className="font-semibold text-[#414844]">
-                              Tahun {entry.year}
-                              {Number(entry.year) === currentCalendarYear ? ' (Aktif)' : ''}
-                            </span>
-                            <span className="font-extrabold text-[#012d1d] tabular-nums">
-                              {entry.xp.toLocaleString('id-ID')} XP
-                            </span>
-                          </div>
-                        ))}
+                    <div className="p-3 rounded-2xl bg-[#f9f9ff] border border-[#1b4332]/10 space-y-2 text-xs">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[10px] font-bold uppercase tracking-wider text-[#717973]">
+                          Riwayat Skor Per Tahun
+                        </span>
+                        <span className="text-[10px] font-bold text-[#785a1a] bg-[#fff8ef] px-2 py-0.5 rounded-full border border-[#fed488]">
+                          Arsip HX
+                        </span>
+                      </div>
+                      <div
+                        className={`grid gap-1.5 ${
+                          yearlyHistoryEntries.length === 1 ? 'grid-cols-1' : 'grid-cols-1 sm:grid-cols-2'
+                        }`}
+                      >
+                        {yearlyHistoryEntries.map((entry) => {
+                          const isCurrentYear = Number(entry.year) === currentCalendarYear;
+                          return (
+                            <div
+                              key={entry.year}
+                              className="px-3 py-2 rounded-xl bg-white border border-[#1b4332]/12 flex items-center justify-between gap-2 shadow-2xs min-w-0"
+                            >
+                              <div className="flex items-center gap-1.5 min-w-0">
+                                <span className="font-semibold text-[#414844] whitespace-nowrap">
+                                  Tahun {entry.year}
+                                </span>
+                                {isCurrentYear && (
+                                  <span className="px-1.5 py-0.5 rounded-md bg-[#c1ecd4]/75 text-[#00452c] text-[10px] font-bold leading-none whitespace-nowrap">
+                                    Aktif
+                                  </span>
+                                )}
+                              </div>
+                              <span className="font-extrabold text-[#012d1d] tabular-nums whitespace-nowrap shrink-0">
+                                {entry.xp.toLocaleString('id-ID')} XP
+                              </span>
+                            </div>
+                          );
+                        })}
                       </div>
                     </div>
                   )}
@@ -1558,7 +1576,7 @@ export const LeaderboardScreen: React.FC<LeaderboardScreenProps> = ({
               onClick={() => setSelectedLeaderboardUser(null)}
               className="w-full py-2.5 rounded-2xl bg-[#012d1d] hover:bg-[#1b4332] text-white text-xs font-bold transition-all shadow-xs cursor-pointer"
             >
-              Tutup Profil
+              Tutup
             </button>
           </div>
         </div>
