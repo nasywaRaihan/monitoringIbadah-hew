@@ -15,6 +15,8 @@ export const SplashScreen: React.FC<SplashScreenProps> = ({
   const [progress, setProgress] = useState(15);
   const [loadingText, setLoadingText] = useState('Memulai sistem JejakTaqwa...');
   const [isFadingOut, setIsFadingOut] = useState(false);
+  const onFinishRef = React.useRef(onFinish);
+  onFinishRef.current = onFinish;
 
   useEffect(() => {
     // Step 1: 300ms
@@ -45,7 +47,7 @@ export const SplashScreen: React.FC<SplashScreenProps> = ({
     }, 1750);
 
     const t5 = setTimeout(() => {
-      onFinish();
+      onFinishRef.current();
     }, 2050);
 
     return () => {
@@ -55,7 +57,7 @@ export const SplashScreen: React.FC<SplashScreenProps> = ({
       clearTimeout(t4);
       clearTimeout(t5);
     };
-  }, [onFinish, isLoggedIn, activeUserName]);
+  }, [isLoggedIn, activeUserName]);
 
   const handleSkip = () => {
     setIsFadingOut(true);

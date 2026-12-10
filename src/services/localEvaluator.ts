@@ -1213,14 +1213,29 @@ export function analyzeWordMismatch(
  *   "ringkasan_saran": "..."
  * }
  */
+export interface EvaluationModeOptions {
+  isIqroMode?: boolean;
+  allowEndWaqaf?: boolean;
+}
+
 export function evaluateQuranRecitationJSON(params: {
   surahInfo: string;
   ayatAsli: string;
   hasilTranskripsiGroq: string;
   targetWordsList?: string[];
   targetAyahWords?: AyahWord[];
+  isIqroMode?: boolean;
+  allowEndWaqaf?: boolean;
 }): QuranEvaluationJSON {
-  const { surahInfo, ayatAsli, hasilTranskripsiGroq, targetWordsList, targetAyahWords } = params;
+  const {
+    surahInfo,
+    ayatAsli,
+    hasilTranskripsiGroq,
+    targetWordsList,
+    targetAyahWords,
+    isIqroMode = false,
+    allowEndWaqaf = false,
+  } = params;
 
   // Tokenize target words from targetWordsList or ayatAsli
   const rawTargetWords =
@@ -1237,12 +1252,15 @@ export function evaluateQuranRecitationJSON(params: {
     const currentVerseNum = targetAyahWords?.[idx]?.ayahNumber || 1;
     const nextVerseNum = targetAyahWords?.[idx + 1]?.ayahNumber || currentVerseNum;
     const prevVerseNum = idx > 0 ? targetAyahWords?.[idx - 1]?.ayahNumber || currentVerseNum : -1;
-    const isEndOfVerse =
+    const isLineOrVerseEnd =
       idx === rawTargetWords.length - 1 ||
       (targetAyahWords && idx + 1 < targetAyahWords.length && nextVerseNum !== currentVerseNum);
-    const nextWordArabic = !isEndOfVerse ? rawTargetWords[idx + 1] : undefined;
+    const isEndOfVerse = isIqroMode
+      ? Boolean(allowEndWaqaf && isLineOrVerseEnd)
+      : Boolean(isLineOrVerseEnd);
+    const nextWordArabic = !isLineOrVerseEnd ? rawTargetWords[idx + 1] : undefined;
     const prevWordArabic = idx > 0 && prevVerseNum === currentVerseNum ? rawTargetWords[idx - 1] : undefined;
-    return detectWordTajweedRules(wordArabic, nextWordArabic, Boolean(isEndOfVerse), prevWordArabic);
+    return detectWordTajweedRules(wordArabic, nextWordArabic, isEndOfVerse, prevWordArabic);
   });
 
   // Tokenize spoken transcript words
@@ -1278,13 +1296,16 @@ export function evaluateQuranRecitationJSON(params: {
       skor_akurasi: 0,
       status_kelulusan: 'Perlu Perbaikan',
       detail_kata: emptyDetails,
-      ringkasan_saran: `Belum ada bacaan ${surahInfo} yang terdengar pada transkripsi. Mohon dekatkan mikrofon dan lafalkan ayat dengan suara jelas serta tartil.`
+      ringkasan_saran: isIqroMode
+        ? `Belum ada bacaan ${surahInfo} yang terdengar pada transkripsi. Mohon dekatkan mikrofon dan lafalkan setiap butir bacaan dengan suara jelas.`
+        : `Belum ada bacaan ${surahInfo} yang terdengar pada transkripsi. Mohon dekatkan mikrofon dan lafalkan ayat dengan suara jelas serta tartil.`
     };
   }
 
   // Pre-process spoken tokens:
   // 1) Strip optional leading Isti'adzah (أعوذ بالله من الشيطان الرجيم) if target doesn't start with أعوذ
   // 2) Strip optional leading Basmalah (بسم الله الرحمن الرحيم) if target doesn't start with بسم
+  // (Skipped in Iqro mode so standalone items are never stripped)
   const cleanedSpokenTokens = [...rawSpokenTokens];
   const firstTargetSkel = normalizeArabicSkeleton(rawTargetWords[0]);
 
@@ -1292,6 +1313,7 @@ export function evaluateQuranRecitationJSON(params: {
     normalizeArabicSkeleton(w)
   );
   if (
+    !isIqroMode &&
     cleanedSpokenTokens.length >= 4 &&
     firstTargetSkel !== istiadzahSkeletons[0] &&
     normalizeArabicSkeleton(cleanedSpokenTokens[0]) === istiadzahSkeletons[0] &&
@@ -1312,6 +1334,7 @@ export function evaluateQuranRecitationJSON(params: {
     normalizeArabicSkeleton(w)
   );
   if (
+    !isIqroMode &&
     cleanedSpokenTokens.length >= 3 &&
     firstTargetSkel !== basmalahSkeletons[0] &&
     normalizeArabicSkeleton(cleanedSpokenTokens[0]) === basmalahSkeletons[0] &&
@@ -1383,12 +1406,13 @@ export function evaluateQuranRecitationJSON(params: {
   }
 
   // Merge standalone single-letter proclitics (e.g. "و" + "الناس" -> "والناس", "ب" + "رب" -> "برب")
-  // that mobile Web Speech API often splits into two tokens
+  // that mobile Web Speech API often splits into two tokens (skipped in Iqro mode where وَ/فَ/بَ/لَ/كَ are standalone targets!)
   const spokenWords: string[] = [];
   for (let i = 0; i < muqattaatMergedTokens.length; i++) {
     const tok = muqattaatMergedTokens[i];
     const normTok = normalizeArabic(tok).replace(/\s+/g, '');
     if (
+      !isIqroMode &&
       (normTok === 'و' || normTok === 'ف' || normTok === 'ب' || normTok === 'ل' || normTok === 'ك') &&
       i + 1 < muqattaatMergedTokens.length
     ) {
@@ -1554,9 +1578,12 @@ export function evaluateQuranRecitationJSON(params: {
     const penjelasanTajwidLabel = tajweedList.map((r) => `${r.name}: ${r.description}`).join(' | ');
     const currentVerseNum = targetAyahWords?.[idx]?.ayahNumber || 1;
     const nextVerseNum = targetAyahWords?.[idx + 1]?.ayahNumber || currentVerseNum;
-    const isEndOfVerse =
+    const isLineOrVerseEnd =
       idx === N - 1 ||
       Boolean(targetAyahWords && idx + 1 < targetAyahWords.length && nextVerseNum !== currentVerseNum);
+    const isEndOfVerse = isIqroMode
+      ? Boolean(allowEndWaqaf && isLineOrVerseEnd)
+      : isLineOrVerseEnd;
 
     if (!alignedSpoken) {
       skippedCount++;
@@ -1607,20 +1634,27 @@ export function evaluateQuranRecitationJSON(params: {
   ).slice(0, 4);
   const tajweedSummaryNote =
     distinctTajweedNames.length > 0
-      ? ` Kaidah tajwid utama pada surah ini meliputi ${distinctTajweedNames.join(', ')}.`
+      ? isIqroMode
+        ? ` Fokus kaidah pada materi ini meliputi ${distinctTajweedNames.join(', ')}.`
+        : ` Kaidah tajwid utama pada surah ini meliputi ${distinctTajweedNames.join(', ')}.`
       : '';
 
   // Build concise, polite Indonesian summary advice (ringkasan_saran)
   let ringkasanSaran = '';
+  const unitLabel = isIqroMode ? 'butir bacaan' : 'kata';
   if (skorAkurasi === 100) {
-    ringkasanSaran = `Masya Allah, bacaan ${surahInfo} sudah sangat tepat dan seluruh kata (${N}/${N}) terlafalkan dengan benar.${tajweedSummaryNote} Pertahankan ketepatan makharijul huruf, dengung ghunnah, konsistensi mad, dan kelancaran tartil Anda.`;
+    ringkasanSaran = isIqroMode
+      ? `Masya Allah, bacaan ${surahInfo} sudah sangat tepat dan seluruh ${unitLabel} (${N}/${N}) terlafalkan dengan benar.${tajweedSummaryNote} Pertahankan ketepatan makhraj huruf dan harakat Anda.`
+      : `Masya Allah, bacaan ${surahInfo} sudah sangat tepat dan seluruh kata (${N}/${N}) terlafalkan dengan benar.${tajweedSummaryNote} Pertahankan ketepatan makharijul huruf, dengung ghunnah, konsistensi mad, dan kelancaran tartil Anda.`;
   } else if (statusKelulusan === 'Lulus') {
     const errorExamples = detailKata
       .filter((d) => d.status !== 'benar')
       .slice(0, 2)
       .map((d) => `"${d.kata_target}" (${d.hukum_tajwid || 'Makhraj'})`)
       .join(' dan ');
-    ringkasanSaran = `Alhamdulillah bacaan ${surahInfo} telah memenuhi standar kelulusan (${skorAkurasi}%). Namun mohon perhatikan kembali pelafalan dan kaidah tajwid pada kata ${errorExamples} agar makhraj serta hukum tajwidnya semakin sempurna.`;
+    ringkasanSaran = isIqroMode
+      ? `Alhamdulillah bacaan ${surahInfo} telah memenuhi standar kelulusan (${skorAkurasi}%). Namun mohon perhatikan kembali pelafalan pada ${unitLabel} ${errorExamples} agar makhraj dan panjang-pendeknya semakin tepat.`
+      : `Alhamdulillah bacaan ${surahInfo} telah memenuhi standar kelulusan (${skorAkurasi}%). Namun mohon perhatikan kembali pelafalan dan kaidah tajwid pada kata ${errorExamples} agar makhraj serta hukum tajwidnya semakin sempurna.`;
   } else {
     const issuesSummary: string[] = [];
     if (wrongCount > 0) {
@@ -1629,7 +1663,7 @@ export function evaluateQuranRecitationJSON(params: {
         .slice(0, 3)
         .map((d) => `"${d.kata_target}" [terbaca "${d.kata_terbaca}" — ${d.hukum_tajwid || 'Makhraj'}]`)
         .join(', ');
-      issuesSummary.push(`${wrongCount} kata perlu perbaikan tajwid/makhraj (${wrongList})`);
+      issuesSummary.push(`${wrongCount} ${unitLabel} perlu perbaikan makhraj/harakat (${wrongList})`);
     }
     if (skippedCount > 0) {
       const skippedList = detailKata
@@ -1637,12 +1671,18 @@ export function evaluateQuranRecitationJSON(params: {
         .slice(0, 3)
         .map((d) => `"${d.kata_target}"`)
         .join(', ');
-      issuesSummary.push(`${skippedCount} kata terlewat (${skippedList})`);
+      issuesSummary.push(`${skippedCount} ${unitLabel} terlewat (${skippedList})`);
     }
     if (extraSpokenWords.length > 0) {
-      issuesSummary.push(`terdapat ${extraSpokenWords.length} kelebihan kata di luar teks ayat`);
+      issuesSummary.push(
+        isIqroMode
+          ? `terdapat ${extraSpokenWords.length} kelebihan suara di luar target Iqro`
+          : `terdapat ${extraSpokenWords.length} kelebihan kata di luar teks ayat`
+      );
     }
-    ringkasanSaran = `Bacaan ${surahInfo} memerlukan perbaikan (${skorAkurasi}%): ditemukan ${issuesSummary.join(' serta ')}.${tajweedSummaryNote} Disarankan menyimak panduan audio Qari dan melatih kembali hukum tajwid pada kata yang ditandai secara perlahan (tahqiq).`;
+    ringkasanSaran = isIqroMode
+      ? `Bacaan ${surahInfo} memerlukan perbaikan (${skorAkurasi}%): ditemukan ${issuesSummary.join(' serta ')}.${tajweedSummaryNote} Disarankan menyimak tombol Contoh Bacaan lalu melatih kembali setiap huruf secara perlahan.`
+      : `Bacaan ${surahInfo} memerlukan perbaikan (${skorAkurasi}%): ditemukan ${issuesSummary.join(' serta ')}.${tajweedSummaryNote} Disarankan menyimak panduan audio Qari dan melatih kembali hukum tajwid pada kata yang ditandai secara perlahan (tahqiq).`;
   }
 
   return {
@@ -1724,8 +1764,10 @@ export function runLocalTarteelModel(
   durationSec: number,
   transcript: string,
   voiceDetected: boolean = true,
-  maxVoiceEnergy: number = 50
+  maxVoiceEnergy: number = 50,
+  options: EvaluationModeOptions = {}
 ): LocalEvaluationResult {
+  const { isIqroMode = false, allowEndWaqaf = false } = options;
   const rawTranscript = (transcript || '').trim();
   const effectiveAyah: RecitationAyah = targetAyah;
   const detectedSurah = targetAyah?.surahName || 'Surah An-Nas';
@@ -1742,7 +1784,9 @@ export function runLocalTarteelModel(
       ayatAsli: effectiveAyah.surahArabic,
       hasilTranskripsiGroq: '',
       targetWordsList: (effectiveAyah.words || []).map((w) => w.arabic),
-      targetAyahWords: effectiveAyah.words
+      targetAyahWords: effectiveAyah.words,
+      isIqroMode,
+      allowEndWaqaf,
     });
 
     return {
@@ -1759,16 +1803,16 @@ export function runLocalTarteelModel(
         const detail = emptyEval.detail_kata[idx];
         return {
           ...w,
-          tajweedRuleName: detail?.hukum_tajwid || w.tajweedRuleName,
+          tajweedRuleName: isIqroMode ? (w.tajweedRuleName || detail?.hukum_tajwid) : (detail?.hukum_tajwid || w.tajweedRuleName),
           status: 'error' as const,
           tag: 'Terlewat (-)',
-          title: 'Kata Terlewat / Belum Dilafalkan',
+          title: isIqroMode ? 'Butir Bacaan Terlewat' : 'Kata Terlewat / Belum Dilafalkan',
           icon: 'volume_off',
-          body: `Kata "${w.arabic}" belum terdengar dalam transkripsi rekaman.`,
+          body: `Bacaan "${w.arabic}" belum terdengar dalam transkripsi rekaman.`,
           correctionGuide:
             detail?.penjelasan_tajwid ||
-            'Langkah Membenarkan: Dekatkan mikrofon dan lantunkan kata ini dengan tartil dan artikulasi yang jelas.',
-          audioHint: 'Dengarkan contoh Qari lalu coba rekam kembali.',
+            'Langkah Membenarkan: Dekatkan mikrofon dan lantunkan bacaan ini dengan suara dan artikulasi yang jelas.',
+          audioHint: isIqroMode ? 'Tekan Contoh Bacaan lalu coba rekam kembali.' : 'Dengarkan contoh Qari lalu coba rekam kembali.',
           targetMetric: 'Status: Terlewat',
         };
       }),
@@ -1782,7 +1826,9 @@ export function runLocalTarteelModel(
     ayatAsli: effectiveAyah.surahArabic,
     hasilTranskripsiGroq: rawTranscript,
     targetWordsList,
-    targetAyahWords: effectiveAyah.words
+    targetAyahWords: effectiveAyah.words,
+    isIqroMode,
+    allowEndWaqaf,
   });
 
   const overallScore = evaluationJson.skor_akurasi;
@@ -1827,8 +1873,12 @@ export function runLocalTarteelModel(
       penjelasan_tajwid: w.correctionGuide || ''
     };
 
-    const detectedRuleTitle = detail.hukum_tajwid || w.tajweedRuleName || 'Kaidah Tajwid & Makhraj';
-    const detectedRuleGuide = detail.penjelasan_tajwid || w.correctionGuide || '';
+    const detectedRuleTitle = isIqroMode
+      ? (w.tajweedRuleName || detail.hukum_tajwid || 'Makhraj & Harakat Iqro')
+      : (detail.hukum_tajwid || w.tajweedRuleName || 'Kaidah Tajwid & Makhraj');
+    const detectedRuleGuide = isIqroMode
+      ? (w.correctionGuide || detail.penjelasan_tajwid || '')
+      : (detail.penjelasan_tajwid || w.correctionGuide || '');
 
     if (detail.status === 'benar') {
       fluentsList.push(w.arabic);
@@ -1839,10 +1889,12 @@ export function runLocalTarteelModel(
         tag: `Benar (${detail.kata_terbaca})`,
         title: `${detectedRuleTitle}`,
         icon: 'check_circle',
-        body: `Kata target <strong>"${detail.kata_target}"</strong> terbaca tepat sebagai <strong>"${detail.kata_terbaca}"</strong>. Hukum Tajwid: <strong>${detectedRuleTitle}</strong>.`,
-        correctionGuide: detectedRuleGuide || 'Alhamdulillah pelafalan kata dan hukum tajwid ini sudah tepat.',
-        audioHint: w.audioHint || 'Lafaz sudah tepat sesuai mushaf.',
-        targetMetric: `Tajwid: ${detectedRuleTitle}`
+        body: isIqroMode
+          ? `Butir target <strong>"${detail.kata_target}"</strong> terbaca tepat sebagai <strong>"${detail.kata_terbaca}"</strong>. Kaidah: <strong>${detectedRuleTitle}</strong>.`
+          : `Kata target <strong>"${detail.kata_target}"</strong> terbaca tepat sebagai <strong>"${detail.kata_terbaca}"</strong>. Hukum Tajwid: <strong>${detectedRuleTitle}</strong>.`,
+        correctionGuide: detectedRuleGuide || 'Alhamdulillah pelafalan dan harakat bacaan ini sudah tepat.',
+        audioHint: w.audioHint || (isIqroMode ? 'Pelafalan sudah tepat sesuai panduan Iqro.' : 'Lafaz sudah tepat sesuai mushaf.'),
+        targetMetric: isIqroMode ? `Fokus: ${detectedRuleTitle}` : `Tajwid: ${detectedRuleTitle}`
       };
     }
 
@@ -1851,7 +1903,7 @@ export function runLocalTarteelModel(
         word: w.arabic,
         rule: detectedRuleTitle,
         issue: detail.catatan_kesalahan,
-        tip: detectedRuleGuide || `Pastikan kata "${w.arabic}" tidak terlewat saat membaca ayat.`
+        tip: detectedRuleGuide || `Pastikan bacaan "${w.arabic}" tidak terlewat.`
       });
       return {
         ...w,
@@ -1861,9 +1913,9 @@ export function runLocalTarteelModel(
         title: `Terlewat • ${detectedRuleTitle}`,
         icon: 'priority_high',
         body: `<strong>Terbaca:</strong> "-" (Terlewat). ${detail.catatan_kesalahan}`,
-        correctionGuide: detectedRuleGuide || `Cara Membenarkan: Lafalkan kata "${w.arabic}" dengan jelas dan perhatikan hukum tajwid ${detectedRuleTitle}.`,
-        audioHint: w.audioHint || 'Dengarkan contoh pelafalan kata ini.',
-        targetMetric: `Tajwid: ${detectedRuleTitle}`
+        correctionGuide: detectedRuleGuide || `Cara Membenarkan: Lafalkan "${w.arabic}" dengan jelas dan perhatikan ${detectedRuleTitle}.`,
+        audioHint: w.audioHint || 'Dengarkan contoh pelafalan butir ini.',
+        targetMetric: isIqroMode ? `Fokus: ${detectedRuleTitle}` : `Tajwid: ${detectedRuleTitle}`
       };
     }
 
@@ -1872,7 +1924,7 @@ export function runLocalTarteelModel(
       word: w.arabic,
       rule: detectedRuleTitle,
       issue: detail.catatan_kesalahan,
-      tip: detectedRuleGuide || `Ucapkan "${w.arabic}" secara perlahan sesuai titik makhraj dan kaidah tajwidnya.`
+      tip: detectedRuleGuide || `Ucapkan "${w.arabic}" secara perlahan sesuai titik makhraj dan harakatnya.`
     });
 
     return {
@@ -1882,16 +1934,19 @@ export function runLocalTarteelModel(
       tag: `Salah (Terbaca: ${detail.kata_terbaca})`,
       title: `Perlu Perbaikan • ${detectedRuleTitle}`,
       icon: 'priority_high',
-      body: `<strong>Kata Target:</strong> "${detail.kata_target}" &bull; <strong>Terbaca:</strong> "${detail.kata_terbaca}".<br/>${detail.catatan_kesalahan}`,
+      body: isIqroMode
+        ? `<strong>Target:</strong> "${detail.kata_target}" &bull; <strong>Terbaca:</strong> "${detail.kata_terbaca}".<br/>${detail.catatan_kesalahan}`
+        : `<strong>Kata Target:</strong> "${detail.kata_target}" &bull; <strong>Terbaca:</strong> "${detail.kata_terbaca}".<br/>${detail.catatan_kesalahan}`,
       correctionGuide:
         detectedRuleGuide ||
-        `Cara Membenarkan: Perhatikan hukum tajwid (${detectedRuleTitle}) dan makhraj huruf pada lafaz "${w.arabic}".`,
-      audioHint: w.audioHint || 'Dengarkan contoh Qari dan ulangi perlahan.',
-      targetMetric: `Tajwid: ${detectedRuleTitle}`
+        `Cara Membenarkan: Perhatikan kaidah (${detectedRuleTitle}) dan makhraj huruf pada bacaan "${w.arabic}".`,
+      audioHint: w.audioHint || (isIqroMode ? 'Ketuk butir ini untuk mendengar contoh pelafalan.' : 'Dengarkan contoh Qari dan ulangi perlahan.'),
+      targetMetric: isIqroMode ? `Fokus: ${detectedRuleTitle}` : `Tajwid: ${detectedRuleTitle}`
     };
   });
 
-  const ustadzFeedback = `${evaluationJson.ringkasan_saran}\n\nStatus Kelulusan: ${evaluationJson.status_kelulusan} (Skor Akurasi: ${evaluationJson.skor_akurasi}%, Skor Tajwid: ${tajweedScore}%, Makhraj: ${makhrajScore}% — ${correctWordsCount} benar, ${wrongWordsCount} salah, ${skippedWordsCount} terlewat dari ${totalWords} kata).`;
+  const summaryUnitLabel = isIqroMode ? 'butir' : 'kata';
+  const ustadzFeedback = `${evaluationJson.ringkasan_saran}\n\nStatus Kelulusan: ${evaluationJson.status_kelulusan} (Skor Akurasi: ${evaluationJson.skor_akurasi}%, Skor Kaidah: ${tajweedScore}%, Makhraj: ${makhrajScore}% — ${correctWordsCount} benar, ${wrongWordsCount} salah, ${skippedWordsCount} terlewat dari ${totalWords} ${summaryUnitLabel}).`;
 
   return {
     isSilence: false,
@@ -1929,8 +1984,10 @@ export interface AcousticAudioEvalPayload {
 export function buildAcousticEvaluationResult(
   targetAyah: RecitationAyah,
   acousticData: AcousticAudioEvalPayload,
-  fallbackTranscript: string = ''
+  fallbackTranscript: string = '',
+  options: EvaluationModeOptions = {}
 ): LocalEvaluationResult {
+  const { isIqroMode = false, allowEndWaqaf = false } = options;
   const targetWords = targetAyah.words || [];
   const rawTargetWords = targetWords.map((w) => w.arabic);
   const N = Math.max(1, rawTargetWords.length);
@@ -1953,7 +2010,8 @@ export function buildAcousticEvaluationResult(
       Math.max(2, targetAyah.idealDurationMinSec || 6),
       anchorTranscript,
       Boolean(anchorTranscript),
-      anchorTranscript ? 55 : 0
+      anchorTranscript ? 55 : 0,
+      options
     );
   }
 
@@ -1961,12 +2019,15 @@ export function buildAcousticEvaluationResult(
     const currentVerseNum = targetWords[idx]?.ayahNumber || 1;
     const nextVerseNum = targetWords[idx + 1]?.ayahNumber || currentVerseNum;
     const prevVerseNum = idx > 0 ? targetWords[idx - 1]?.ayahNumber || currentVerseNum : -1;
-    const isEndOfVerse =
+    const isLineOrVerseEnd =
       idx === rawTargetWords.length - 1 ||
       (idx + 1 < targetWords.length && nextVerseNum !== currentVerseNum);
-    const nextWordArabic = !isEndOfVerse ? rawTargetWords[idx + 1] : undefined;
+    const isEndOfVerse = isIqroMode
+      ? Boolean(allowEndWaqaf && isLineOrVerseEnd)
+      : isLineOrVerseEnd;
+    const nextWordArabic = !isLineOrVerseEnd ? rawTargetWords[idx + 1] : undefined;
     const prevWordArabic = idx > 0 && prevVerseNum === currentVerseNum ? rawTargetWords[idx - 1] : undefined;
-    return detectWordTajweedRules(wordArabic, nextWordArabic, Boolean(isEndOfVerse), prevWordArabic);
+    return detectWordTajweedRules(wordArabic, nextWordArabic, isEndOfVerse, prevWordArabic);
   });
 
   const detailKata: DetailKataEvaluasi[] = [];
@@ -1983,9 +2044,12 @@ export function buildAcousticEvaluationResult(
 
     const currentVerseNum = targetWords[idx]?.ayahNumber || 1;
     const nextVerseNum = targetWords[idx + 1]?.ayahNumber || currentVerseNum;
-    const isEndOfVerse =
+    const isLineOrVerseEnd =
       idx === rawTargetWords.length - 1 ||
       (idx + 1 < targetWords.length && nextVerseNum !== currentVerseNum);
+    const isEndOfVerse = isIqroMode
+      ? Boolean(allowEndWaqaf && isLineOrVerseEnd)
+      : isLineOrVerseEnd;
 
     const kataTerbaca = (aiItem?.kata_terbaca || '-').trim();
     const rawStatus = (aiItem?.status || '').toLowerCase();
@@ -2075,7 +2139,11 @@ export function buildAcousticEvaluationResult(
   const ringkasanSaran =
     acousticData.ringkasan_saran?.trim() ||
     (skorAkurasi === 100
-      ? `Masya Allah, bacaan ${detectedSurah} sudah sangat tepat baik dari segi makhraj, harakat, maupun kaidah tajwid.`
+      ? isIqroMode
+        ? `Masya Allah, bacaan ${detectedSurah} sudah sangat tepat baik dari segi makhraj huruf maupun harakatnya.`
+        : `Masya Allah, bacaan ${detectedSurah} sudah sangat tepat baik dari segi makhraj, harakat, maupun kaidah tajwid.`
+      : isIqroMode
+      ? `Bacaan ${detectedSurah} memperoleh skor ${skorAkurasi}%. Mohon perhatikan kembali ketepatan huruf, panjang-pendek, dan harakat pada butir yang ditandai merah.`
       : `Bacaan ${detectedSurah} memperoleh skor ${skorAkurasi}%. Mohon perhatikan kembali ketepatan harakat (fathah, kasrah, dhammah, tasydid) dan makhraj pada kata yang ditandai merah.`);
 
   const evaluationJson: QuranEvaluationJSON = {
@@ -2098,8 +2166,12 @@ export function buildAcousticEvaluationResult(
       penjelasan_tajwid: w.correctionGuide || '',
     };
 
-    const detectedRuleTitle = detail.hukum_tajwid || w.tajweedRuleName || 'Kaidah Tajwid & Harakat';
-    const detectedRuleGuide = detail.penjelasan_tajwid || w.correctionGuide || '';
+    const detectedRuleTitle = isIqroMode
+      ? (w.tajweedRuleName || detail.hukum_tajwid || 'Makhraj & Harakat Iqro')
+      : (detail.hukum_tajwid || w.tajweedRuleName || 'Kaidah Tajwid & Harakat');
+    const detectedRuleGuide = isIqroMode
+      ? (w.correctionGuide || detail.penjelasan_tajwid || '')
+      : (detail.penjelasan_tajwid || w.correctionGuide || '');
 
     if (detail.status === 'benar') {
       fluentsList.push(w.arabic);
@@ -2110,11 +2182,13 @@ export function buildAcousticEvaluationResult(
         tag: `Benar (${detail.kata_terbaca})`,
         title: detectedRuleTitle,
         icon: 'check_circle',
-        body: `Kata target <strong>"${detail.kata_target}"</strong> terbaca tepat sebagai <strong>"${detail.kata_terbaca}"</strong>. Hukum Tajwid: <strong>${detectedRuleTitle}</strong>.`,
+        body: isIqroMode
+          ? `Butir target <strong>"${detail.kata_target}"</strong> terbaca tepat sebagai <strong>"${detail.kata_terbaca}"</strong>. Kaidah: <strong>${detectedRuleTitle}</strong>.`
+          : `Kata target <strong>"${detail.kata_target}"</strong> terbaca tepat sebagai <strong>"${detail.kata_terbaca}"</strong>. Hukum Tajwid: <strong>${detectedRuleTitle}</strong>.`,
         correctionGuide:
-          detectedRuleGuide || 'Alhamdulillah pelafalan harakat, makhraj, dan tajwid kata ini sudah tepat.',
-        audioHint: w.audioHint || 'Lafaz sudah tepat sesuai mushaf.',
-        targetMetric: `Tajwid: ${detectedRuleTitle}`,
+          detectedRuleGuide || 'Alhamdulillah pelafalan harakat, makhraj, dan kaidah bacaan ini sudah tepat.',
+        audioHint: w.audioHint || (isIqroMode ? 'Pelafalan sudah tepat sesuai panduan Iqro.' : 'Lafaz sudah tepat sesuai mushaf.'),
+        targetMetric: isIqroMode ? `Fokus: ${detectedRuleTitle}` : `Tajwid: ${detectedRuleTitle}`,
       };
     }
 
@@ -2123,7 +2197,7 @@ export function buildAcousticEvaluationResult(
         word: w.arabic,
         rule: detectedRuleTitle,
         issue: detail.catatan_kesalahan,
-        tip: detectedRuleGuide || `Pastikan kata "${w.arabic}" tidak terlewat saat membaca ayat.`,
+        tip: detectedRuleGuide || `Pastikan bacaan "${w.arabic}" tidak terlewat.`,
       });
       return {
         ...w,
@@ -2135,9 +2209,9 @@ export function buildAcousticEvaluationResult(
         body: `<strong>Terbaca:</strong> "-" (Terlewat). ${detail.catatan_kesalahan}`,
         correctionGuide:
           detectedRuleGuide ||
-          `Cara Membenarkan: Lafalkan kata "${w.arabic}" dengan jelas dan perhatikan hukum tajwid ${detectedRuleTitle}.`,
-        audioHint: w.audioHint || 'Dengarkan contoh pelafalan kata ini.',
-        targetMetric: `Tajwid: ${detectedRuleTitle}`,
+          `Cara Membenarkan: Lafalkan "${w.arabic}" dengan jelas dan perhatikan ${detectedRuleTitle}.`,
+        audioHint: w.audioHint || 'Dengarkan contoh pelafalan butir ini.',
+        targetMetric: isIqroMode ? `Fokus: ${detectedRuleTitle}` : `Tajwid: ${detectedRuleTitle}`,
       };
     }
 
@@ -2147,7 +2221,7 @@ export function buildAcousticEvaluationResult(
       issue: detail.catatan_kesalahan,
       tip:
         detectedRuleGuide ||
-        `Ucapkan "${w.arabic}" secara perlahan sesuai harakat, titik makhraj, dan kaidah tajwidnya.`,
+        `Ucapkan "${w.arabic}" secara perlahan sesuai harakat dan titik makhrajnya.`,
     });
 
     return {
@@ -2157,12 +2231,14 @@ export function buildAcousticEvaluationResult(
       tag: `Salah (Terbaca: ${detail.kata_terbaca})`,
       title: `Perlu Perbaikan • ${detectedRuleTitle}`,
       icon: 'priority_high',
-      body: `<strong>Kata Target:</strong> "${detail.kata_target}" &bull; <strong>Terbaca:</strong> "${detail.kata_terbaca}".<br/>${detail.catatan_kesalahan}`,
+      body: isIqroMode
+        ? `<strong>Target:</strong> "${detail.kata_target}" &bull; <strong>Terbaca:</strong> "${detail.kata_terbaca}".<br/>${detail.catatan_kesalahan}`
+        : `<strong>Kata Target:</strong> "${detail.kata_target}" &bull; <strong>Terbaca:</strong> "${detail.kata_terbaca}".<br/>${detail.catatan_kesalahan}`,
       correctionGuide:
         detectedRuleGuide ||
-        `Cara Membenarkan: Perhatikan ketepatan harakat dan hukum tajwid (${detectedRuleTitle}) pada lafaz "${w.arabic}".`,
-      audioHint: w.audioHint || 'Dengarkan contoh Qari dan ulangi perlahan.',
-      targetMetric: `Tajwid: ${detectedRuleTitle}`,
+        `Cara Membenarkan: Perhatikan ketepatan harakat dan kaidah (${detectedRuleTitle}) pada bacaan "${w.arabic}".`,
+      audioHint: w.audioHint || (isIqroMode ? 'Ketuk butir ini untuk mendengar contoh pelafalan.' : 'Dengarkan contoh Qari dan ulangi perlahan.'),
+      targetMetric: isIqroMode ? `Fokus: ${detectedRuleTitle}` : `Tajwid: ${detectedRuleTitle}`,
     };
   });
 
@@ -2174,7 +2250,8 @@ export function buildAcousticEvaluationResult(
       .join(' ') ||
     fallbackTranscript;
 
-  const ustadzFeedback = `${evaluationJson.ringkasan_saran}\n\nStatus Kelulusan: ${evaluationJson.status_kelulusan} (Skor Akurasi: ${evaluationJson.skor_akurasi}%, Skor Tajwid: ${tajweedScore}%, Makhraj & Harakat: ${makhrajScore}% — ${correctCount} benar, ${wrongCount} salah, ${skippedCount} terlewat dari ${N} kata).`;
+  const summaryUnitLabel = isIqroMode ? 'butir' : 'kata';
+  const ustadzFeedback = `${evaluationJson.ringkasan_saran}\n\nStatus Kelulusan: ${evaluationJson.status_kelulusan} (Skor Akurasi: ${evaluationJson.skor_akurasi}%, Skor Kaidah: ${tajweedScore}%, Makhraj & Harakat: ${makhrajScore}% — ${correctCount} benar, ${wrongCount} salah, ${skippedCount} terlewat dari ${N} ${summaryUnitLabel}).`;
 
   return {
     isSilence: false,

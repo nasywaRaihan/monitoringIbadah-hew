@@ -41,6 +41,39 @@ async function withTimeout<T>(promise: Promise<T>, ms: number, label: string): P
   }
 }
 
+const modelCooldownUntil = new Map<string, number>();
+
+function isQuotaError(errMsg: string): boolean {
+  return /429|RESOURCE_EXHAUSTED|quota exceeded|rate[- ]?limit/i.test(errMsg);
+}
+
+function parseRetryDelayMs(errMsg: string): number {
+  const secMatch = errMsg.match(/"retryDelay"\s*:\s*"(\d+)s"/i);
+  if (secMatch) {
+    const secs = parseInt(secMatch[1], 10);
+    if (!Number.isNaN(secs) && secs > 0) {
+      return Math.min(secs * 1000, 6 * 60 * 60 * 1000);
+    }
+  }
+  return 15 * 60 * 1000;
+}
+
+function isModelInCooldown(model: string): boolean {
+  const until = modelCooldownUntil.get(model);
+  if (!until) return false;
+  if (Date.now() >= until) {
+    modelCooldownUntil.delete(model);
+    return false;
+  }
+  return true;
+}
+
+function markModelCooldownIfQuota(model: string, errMsg: string): boolean {
+  if (!isQuotaError(errMsg)) return false;
+  modelCooldownUntil.set(model, Date.now() + parseRetryDelayMs(errMsg));
+  return true;
+}
+
 async function startServer() {
   const app = express();
   app.use(express.json({ limit: '25mb' }));
@@ -58,7 +91,18 @@ async function startServer() {
         surahName = '',
         targetWords = [],
         browserTranscript = '',
+        userRole = '',
+        isHxSession,
+        readingMode = 'quran',
+        allowEndWaqaf,
       } = req.body || {};
+
+      const isHxPriority =
+        typeof isHxSession === 'boolean'
+          ? isHxSession
+          : !userRole || userRole === 'dept-hx' || userRole === 'hq-admin';
+      const isIqroMode = isHxPriority && readingMode === 'iqro';
+      const iqroAllowsEndWaqaf = Boolean(allowEndWaqaf);
 
       const aiBeta = getAiClient('v1beta');
       const aiV1 = getAiClient();
@@ -109,88 +153,153 @@ async function startServer() {
         },
       };
 
-      const traceLog: string[] = [`mime=${cleanMimeType}`, `b64=${cleanBase64.length}`];
+      const traceLog: string[] = [
+        `role=${isHxPriority ? 'hx' : String(userRole || 'member')}`,
+        `mode=${isIqroMode ? 'iqro' : 'quran'}`,
+        `mime=${cleanMimeType}`,
+        `b64=${cleanBase64.length}`,
+      ];
 
-      // Stage 1: Blind Speech Transcription using gemini-3.5-transcribe (v1beta) WITHOUT showing target text.
-      // Empirical checks show gemini-3.5-transcribe finishes in ~0.8s-1.2s, returns "" on silence/noise (no Basmalah hallucination),
-      // and never hallucinates skipped target words.
+      // Stage 1: Blind Speech Transcription
+      // - Dept HX prioritizes gemini-3.5-transcribe (25/day), automatically switching to flash-lite -> hydrogen on quota/error
+      // - Non-HX roles (employees/ustadz) go directly to flash-lite -> hydrogen to preserve HX's 3.5-transcribe daily quota
       let sttText = '';
       let sttSucceeded = false;
       let sttErrMsg = '';
+      let sttHitQuota = false;
+      let sttSwitchedDueToDailyLimit = false;
+      const cleanBrowserTranscript = String(browserTranscript || '').trim();
 
-      const tStt = Date.now();
-      try {
-        const blindSttResp = await withTimeout(
-          aiBeta.models.generateContent({
-            model: 'gemini-3.5-transcribe',
-            contents: {
-              parts: [
-                audioInlinePart,
-                {
-                  text: 'Transkripsikan hanya kata-kata bahasa Arab yang benar-benar terdengar diucapkan dalam rekaman audio ini. Dilarang mengoreksi otomatis atau menambah kata yang tidak terdengar. Jika audio hening, hanya noise, atau tidak ada ucapan bahasa Arab yang jelas, kembalikan string kosong.',
-                },
-              ],
-            },
-          }),
-          10000,
-          'v1beta:transcribe'
-        );
-        sttText = (blindSttResp.text ?? '').trim();
-        sttSucceeded = true;
-        traceLog.push(`stt-3.5:ok(${Date.now() - tStt}ms,len=${sttText.length})`);
-      } catch (sttErr: any) {
-        sttErrMsg = sttErr?.message || String(sttErr);
-        traceLog.push(`stt-3.5:err(${Date.now() - tStt}ms):${sttErrMsg.slice(0, 60)}`);
-        console.warn('[Tilawah STT Stage 1 Failed]:', sttErrMsg);
+      const sttPrompt35 = isIqroMode
+        ? 'Audio ini adalah latihan membaca Iqro (bisa berupa huruf hijaiyah tunggal seperti أَ بَ تَ، suku kata pendek, atau kata Arab dasar). Transkripsikan hanya huruf/kata Arab beserta harakat yang benar-benar terdengar diucapkan secara berurutan, pisahkan dengan spasi, tanpa mengubahnya menjadi ayat Al-Qur\'an atau kata lain. Jika hening atau hanya noise, kembalikan string kosong.'
+        : 'Transkripsikan hanya kata-kata bahasa Arab yang benar-benar terdengar diucapkan dalam rekaman audio ini. Dilarang mengoreksi otomatis atau menambah kata yang tidak terdengar. Jika audio hening, hanya noise, atau tidak ada ucapan bahasa Arab yang jelas, kembalikan string kosong.';
+
+      const sttPromptGeneral = isIqroMode
+        ? 'Audio ini berisi latihan bacaan Iqro (huruf hijaiyah tunggal, suku kata berharakat, mad, tanwin, sukun, atau tasydid). Transkripsikan persis huruf atau kata Arab beserta harakatnya yang benar-benar terdengar diucapkan secara berurutan (dipisah spasi) apa adanya tanpa auto-correct atau mengarang menjadi ayat Al-Qur\'an. Jika hening/noise, kembalikan string kosong "". Keluarkan hanya teks Arab.'
+        : 'Transkripsikan kata-kata bahasa Arab yang benar-benar diucapkan dalam audio ini lengkap dengan harakatnya apa adanya tanpa auto-correct. Jika audio hanya hening atau noise tanpa ucapan manusia yang jelas, kembalikan string kosong "". Keluarkan hanya teks Arab.';
+
+      const allSttAttempts: Array<{
+        key: string;
+        client: GoogleGenAI;
+        model: string;
+        useThinking: boolean;
+        timeoutMs: number;
+        promptText: string;
+      }> = [
+        {
+          key: 'stt-3.5',
+          client: aiBeta,
+          model: 'gemini-3.5-transcribe',
+          useThinking: false,
+          timeoutMs: 9000,
+          promptText: sttPrompt35,
+        },
+        {
+          key: 'stt-lite',
+          client: aiV1,
+          model: 'gemini-3.1-flash-lite',
+          useThinking: false,
+          timeoutMs: 11000,
+          promptText: sttPromptGeneral,
+        },
+        {
+          key: 'stt-hydrogen',
+          client: aiV1,
+          model: 'gemini-4-hydrogen',
+          useThinking: true,
+          timeoutMs: 12000,
+          promptText: sttPromptGeneral,
+        },
+      ];
+
+      const sttAttempts = isHxPriority
+        ? allSttAttempts
+        : allSttAttempts.filter((a) => a.model !== 'gemini-3.5-transcribe');
+
+      for (const attempt of sttAttempts) {
+        if (isModelInCooldown(attempt.model)) {
+          if (attempt.model === 'gemini-3.5-transcribe') {
+            sttSwitchedDueToDailyLimit = true;
+          }
+          traceLog.push(`${attempt.key}:cooldown`);
+          continue;
+        }
+        const tAttempt = Date.now();
+        try {
+          const sttResp = await withTimeout(
+            attempt.client.models.generateContent({
+              model: attempt.model,
+              contents: {
+                parts: [audioInlinePart, { text: attempt.promptText }],
+              },
+              ...(attempt.useThinking
+                ? { config: { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } }
+                : {}),
+            }),
+            attempt.timeoutMs,
+            attempt.key
+          );
+          sttText = (sttResp.text ?? '').trim();
+          sttSucceeded = true;
+          traceLog.push(`${attempt.key}:ok(${Date.now() - tAttempt}ms,len=${sttText.length})`);
+          break;
+        } catch (err: any) {
+          const msg = err?.message || String(err);
+          const isQuota = markModelCooldownIfQuota(attempt.model, msg);
+          if (isQuota) {
+            sttHitQuota = true;
+            if (attempt.model === 'gemini-3.5-transcribe') {
+              sttSwitchedDueToDailyLimit = true;
+            }
+          }
+          sttErrMsg = msg;
+          traceLog.push(`${attempt.key}:${isQuota ? '429' : 'err'}(${Date.now() - tAttempt}ms)`);
+          if (!isQuota) {
+            console.warn(`[Tilawah ${attempt.key} Warning]:`, msg);
+          }
+        }
       }
 
-      // If STT succeeded cleanly and returned empty AND browser also captured no transcript,
-      // the audio had no audible Arabic speech (silence / noise only) -> return fast without hallucinating!
-      const cleanBrowserTranscript = String(browserTranscript || '').trim();
+      const modeInfo = sttSwitchedDueToDailyLimit
+        ? {
+            engineTier: 'backup' as const,
+            usedFallbackModel: true,
+            fallbackReason: 'daily_quota_switched' as const,
+            userNotice:
+              'Batas pemakaian mesin pengenal suara utama hari ini (25 kali) sudah tercapai, sehingga bacaan ini otomatis diperiksa menggunakan mesin cadangan. Penilaian harakat, makhraj, dan tajwid tetap berjalan akurat.',
+          }
+        : {
+            engineTier: isHxPriority ? ('primary' as const) : ('standard' as const),
+            usedFallbackModel: false,
+            userNotice: '',
+          };
+
       if (sttSucceeded && !sttText && !cleanBrowserTranscript) {
         res.setHeader('X-Tilawah-Trace', traceLog.join(' | '));
         res.status(200).json({
           transcribedText: '',
           useLocalAlignmentWithTranscript: true,
+          modeInfo,
         });
         return;
       }
 
-      // If STT failed with an error (e.g., unusual mobile codec), try fast blind transcription with gemini-3.1-flash-lite
-      if (!sttSucceeded) {
-        const tLiteStt = Date.now();
-        try {
-          const liteSttResp = await withTimeout(
-            aiV1.models.generateContent({
-              model: 'gemini-3.1-flash-lite',
-              contents: {
-                parts: [
-                  audioInlinePart,
-                  {
-                    text: 'Transkripsikan kata-kata bahasa Arab yang benar-benar diucapkan dalam audio ini lengkap dengan harakatnya apa adanya tanpa auto-correct. Jika audio hanya hening atau noise tanpa ucapan manusia yang jelas, kembalikan string kosong "". Keluarkan hanya teks Arab.',
-                  },
-                ],
-              },
-            }),
-            12000,
-            'v1:flash-lite-stt'
-          );
-          sttText = (liteSttResp.text ?? '').trim();
-          sttSucceeded = true;
-          traceLog.push(`stt-lite:ok(${Date.now() - tLiteStt}ms,len=${sttText.length})`);
-        } catch (liteErr: any) {
-          const liteMsg = liteErr?.message || String(liteErr);
-          traceLog.push(`stt-lite:err(${Date.now() - tLiteStt}ms):${liteMsg.slice(0, 60)}`);
-          console.warn('[Tilawah STT Fallback Failed]:', liteMsg);
-          if (!cleanBrowserTranscript) {
-            res.setHeader('X-Tilawah-Trace', traceLog.join(' | '));
-            res.status(500).json({
-              error: liteMsg || sttErrMsg || 'Gagal memproses rekaman audio di server.',
-              fallbackToLocal: true,
-            });
-            return;
-          }
+      if (!sttSucceeded && !cleanBrowserTranscript) {
+        res.setHeader('X-Tilawah-Trace', traceLog.join(' | '));
+        if (sttHitQuota) {
+          res.status(429).json({
+            error:
+              'Batas pemakaian pemeriksaan suara otomatis untuk hari ini sudah penuh. Rekaman suara Anda masih tersimpan aman—silakan coba tekan tombol "Analisis Ulang Rekaman Ini" beberapa saat lagi atau lanjutkan kembali esok hari saat batas harian pulih.',
+            fallbackToLocal: true,
+            isQuotaExhausted: true,
+          });
+          return;
         }
+        res.status(500).json({
+          error: sttErrMsg || 'Gagal memproses rekaman audio di server.',
+          fallbackToLocal: true,
+        });
+        return;
       }
 
       const effectiveSpokenAnchor = sttText || cleanBrowserTranscript;
@@ -200,16 +309,18 @@ async function startServer() {
         res.status(200).json({
           transcribedText: '',
           useLocalAlignmentWithTranscript: true,
+          modeInfo,
         });
         return;
       }
 
       // For long surah ranges (>120 words), return verified transcript directly for deterministic sequential word-by-word evaluation
-      if (targetWords.length > 120) {
+      if (!isIqroMode && targetWords.length > 120) {
         res.setHeader('X-Tilawah-Trace', traceLog.join(' | '));
         res.status(200).json({
           transcribedText: effectiveSpokenAnchor,
           useLocalAlignmentWithTranscript: true,
+          modeInfo,
         });
         return;
       }
@@ -220,7 +331,27 @@ async function startServer() {
         .map((w: string, i: number) => `${i + 1}. "${w}"`)
         .join('\n');
 
-      const prompt = `Anda adalah sistem evaluator bacaan Al-Qur'an (Tartil, Makhraj & Harakat) yang sangat teliti dan objektif.
+      const prompt = isIqroMode
+        ? `Anda adalah evaluator bacaan Iqro (huruf hijaiyah, makhraj dasar, harakat, mad pendek/panjang, tanwin, sukun, dan tasydid) yang sangat teliti, sabar, dan objektif.
+Dengarkan rekaman suara peserta ini butir demi butir dan harakat demi harakat (Fathah َ = a, Kasrah ِ = i, Dhammah ُ = u, Fathatain ً = an, Kasratain ٍ = in, Dhammatain ٌ = un, Sukun ْ, Tasydid ّ, serta panjang/mad 2 harakat).
+
+Target Materi Iqro (${surahName}):
+${targetIndexedList}
+
+Transkripsi Suara Aktual dari Mesin Pengenal Suara (Jangkar Bunyi yang Terdengar):
+"${effectiveSpokenAnchor}"
+
+ATURAN KETAT EVALUASI IQRO:
+1. Bandingkan suara audio secara langsung (bersama jangkar transkripsi aktual) secara berurutan terhadap ${targetWords.length} butir target Iqro di atas.
+2. JIKA ada butir target yang TIDAK diucapkan dalam rekaman audio (terutama butir di tengah/akhir yang dilewati), WAJIB isi "kata_terbaca": "-" dan "status": "terlewat"! DILARANG KERAS menebak atau menganggap butir terlewat sebagai "benar".
+3. Untuk butir yang terdengar diucapkan, dengarkan pelafalan huruf hijaiyah & harakatnya pada audio secara langsung:
+   - Perhatikan ketepatan makhraj huruf yang sering tertukar (misalnya أ vs ع, ح vs خ vs هـ, س vs ش vs ص, ذ vs ز vs ظ, ت vs ط, د vs ض, ق vs ك).
+   - Perhatikan ketepatan harakat (misal fathah vs kasrah vs dhammah, tanwin, sukun, tasydid, atau panjang 2 harakat).
+   - ${iqroAllowsEndWaqaf ? 'Materi ini melatih waqaf: jika butir terakhir diakhiri sukun waqaf yang tepat, nilai "benar".' : 'Pada latihan Iqro ini, semua butir (termasuk butir terakhir) harus dibaca sesuai harakat tertulisnya (jangan disukunkan jika berharakat hidup).'}
+   - Tulis "kata_terbaca" dengan huruf & harakat Arab persis sesuai bunyi yang terdengar (jangan auto-correct).
+4. Berikan "catatan_kesalahan" dalam bahasa Indonesia yang santun, ringkas, dan mudah dipahami pemula jika status "salah" atau "terlewat" (kosongkan "" jika "benar").
+5. Array "detail_kata" HARUS memiliki tepat ${targetWords.length} item berurutan dari nomor 1 hingga ${targetWords.length}.`
+        : `Anda adalah sistem evaluator bacaan Al-Qur'an (Tartil, Makhraj & Harakat) yang sangat teliti dan objektif.
 Dengarkan rekaman suara pengguna ini kata demi kata dan harakat demi harakat (Fathah َ, Kasrah ِ, Dhammah ُ, Fathatain ً, Kasratain ٍ, Dhammatain ٌ, Sukun ْ, Tasydid ّ).
 
 Target Bacaan (${surahName}):
@@ -272,6 +403,10 @@ ATURAN KETAT ANTI-HALUSINASI & ANTI-AUTO-CORRECT:
       ];
 
       for (const attempt of evalAttempts) {
+        if (isModelInCooldown(attempt.model)) {
+          traceLog.push(`${attempt.label}:cooldown`);
+          continue;
+        }
         const tEval = Date.now();
         try {
           const response = await withTimeout(
@@ -298,14 +433,18 @@ ATURAN KETAT ANTI-HALUSINASI & ANTI-AUTO-CORRECT:
             res.status(200).json({
               ...parsed,
               sttAnchorText: effectiveSpokenAnchor,
+              modeInfo,
             });
             return;
           }
           traceLog.push(`${attempt.label}:empty(${Date.now() - tEval}ms)`);
         } catch (evalErr: any) {
           const msg = evalErr?.message || String(evalErr);
-          traceLog.push(`${attempt.label}:err(${Date.now() - tEval}ms):${msg.slice(0, 60)}`);
-          console.warn(`[Tilawah Eval Attempt Failed (${attempt.label})]:`, msg);
+          const isQuota = markModelCooldownIfQuota(attempt.model, msg);
+          traceLog.push(`${attempt.label}:${isQuota ? '429' : 'err'}(${Date.now() - tEval}ms)`);
+          if (!isQuota) {
+            console.warn(`[Tilawah Eval Attempt Warning (${attempt.label})]:`, msg);
+          }
         }
       }
 
@@ -315,6 +454,7 @@ ATURAN KETAT ANTI-HALUSINASI & ANTI-AUTO-CORRECT:
       res.status(200).json({
         transcribedText: effectiveSpokenAnchor,
         useLocalAlignmentWithTranscript: true,
+        modeInfo,
       });
     } catch (err: any) {
       console.error('[Tilawah Audio Evaluation Outer Error]:', err?.message || err);

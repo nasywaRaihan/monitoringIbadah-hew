@@ -134,6 +134,13 @@ export function ensureUserYearlyScoreCycle(
   const isHxMonitoring = user.role === 'dept-hx' || user.role === 'hq-admin';
 
   if (isHxMonitoring) {
+    if (
+      user.totalXp === 0 &&
+      user.scoreYear === currentYear &&
+      user.lifetimeXp === 0
+    ) {
+      return { user, didRollover: false };
+    }
     return {
       user: {
         ...user,

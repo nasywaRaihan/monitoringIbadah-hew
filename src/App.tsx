@@ -540,6 +540,12 @@ export default function App() {
             });
           }
 
+          if (
+            prev.length === unique.length &&
+            JSON.stringify(prev) === JSON.stringify(unique)
+          ) {
+            return prev;
+          }
           return unique;
         });
       },
@@ -910,14 +916,26 @@ export default function App() {
           submissions.push(d.data() as StudentTaskSubmission);
         });
 
-        setIbadahDirectives(prev => prev.map(d => {
-          if (d.id === directive.id) {
-            const completedCount = submissions.filter(s => s.isCompleted).length;
-            const compliancePercent = Math.round((completedCount / (submissions.length || 1)) * 100);
-            return { ...d, submissions, compliancePercent };
-          }
-          return d;
-        }));
+        setIbadahDirectives((prev) => {
+          const completedCount = submissions.filter((s) => s.isCompleted).length;
+          const compliancePercent = Math.round((completedCount / (submissions.length || 1)) * 100);
+          const nextSubJson = JSON.stringify(submissions);
+          let changed = false;
+          const next = prev.map((d) => {
+            if (d.id === directive.id) {
+              if (
+                d.compliancePercent === compliancePercent &&
+                JSON.stringify(d.submissions || []) === nextSubJson
+              ) {
+                return d;
+              }
+              changed = true;
+              return { ...d, submissions, compliancePercent };
+            }
+            return d;
+          });
+          return changed ? next : prev;
+        });
       });
     });
 
@@ -1091,25 +1109,28 @@ export default function App() {
       }
     }
 
+    const syncedCandidate: ActiveUser = ensureUserYearlyScoreCycle(
+      {
+        ...mergedUser,
+        ...(nextDailyCompletions ? { dailyCompletions: nextDailyCompletions } : {})
+      },
+      new Date(directiveClockMs)
+    ).user;
     const prevCompJson = JSON.stringify(activeUser.dailyCompletions || {});
-    const nextCompJson = JSON.stringify(nextDailyCompletions || {});
+    const nextCompJson = JSON.stringify(syncedCandidate.dailyCompletions || {});
     if (
-      mergedUser.id !== activeUser.id ||
-      mergedUser.totalXp !== activeUser.totalXp ||
-      mergedUser.scoreYear !== activeUser.scoreYear ||
-      mergedUser.lifetimeXp !== activeUser.lifetimeXp ||
-      mergedUser.streakDays !== activeUser.streakDays ||
-      (mergedUser.streakResetDate || '') !== (activeUser.streakResetDate || '') ||
-      mergedUser.halaqah !== activeUser.halaqah ||
+      syncedCandidate.id !== activeUser.id ||
+      syncedCandidate.totalXp !== activeUser.totalXp ||
+      syncedCandidate.scoreYear !== activeUser.scoreYear ||
+      syncedCandidate.lifetimeXp !== activeUser.lifetimeXp ||
+      syncedCandidate.streakDays !== activeUser.streakDays ||
+      (syncedCandidate.streakResetDate || '') !== (activeUser.streakResetDate || '') ||
+      syncedCandidate.halaqah !== activeUser.halaqah ||
       prevCompJson !== nextCompJson
     ) {
-      const syncedActiveUser: ActiveUser = {
-        ...mergedUser,
-        dailyCompletions: nextDailyCompletions
-      };
-      setActiveUser(syncedActiveUser);
-      if (syncedActiveUser.totalXp !== totalXp) setTotalXp(syncedActiveUser.totalXp);
-      if (syncedActiveUser.streakDays !== streakDays) setStreakDays(syncedActiveUser.streakDays);
+      setActiveUser(syncedCandidate);
+      if (syncedCandidate.totalXp !== totalXp) setTotalXp(syncedCandidate.totalXp);
+      if (syncedCandidate.streakDays !== streakDays) setStreakDays(syncedCandidate.streakDays);
     }
   }, [
     registeredUsers,
@@ -1480,13 +1501,29 @@ export default function App() {
 
     if (cycle.didRollover || cycle.user !== activeUser) {
       const rolledUser = cycle.user;
-      setActiveUser(rolledUser);
+      if (
+        cycle.didRollover ||
+        rolledUser.totalXp !== activeUser.totalXp ||
+        rolledUser.scoreYear !== activeUser.scoreYear ||
+        rolledUser.lifetimeXp !== activeUser.lifetimeXp ||
+        JSON.stringify(rolledUser.yearlyXpHistory || {}) !== JSON.stringify(activeUser.yearlyXpHistory || {})
+      ) {
+        setActiveUser(rolledUser);
+      }
       if (rolledUser.totalXp !== totalXp) {
         setTotalXp(rolledUser.totalXp);
       }
-      setRegisteredUsers((prev) =>
-        prev.map((u) => (u.id === rolledUser.id ? rolledUser : u))
-      );
+      setRegisteredUsers((prev) => {
+        let changed = false;
+        const next = prev.map((u) => {
+          if (u.id === rolledUser.id && JSON.stringify(u) !== JSON.stringify(rolledUser)) {
+            changed = true;
+            return rolledUser;
+          }
+          return u;
+        });
+        return changed ? next : prev;
+      });
       if (rolledUser.role === 'member') {
         safeFirestoreWrite(() =>
           setDoc(
@@ -1554,13 +1591,33 @@ export default function App() {
         streakDays: evaluated.currentStreak,
         ...(nextResetDate ? { streakResetDate: nextResetDate } : {})
       };
-      setActiveUser((prev) => ({
-        ...prev,
-        ...streakPatch
-      }));
-      setRegisteredUsers((prev) =>
-        prev.map((u) => (u.id === activeUser.id ? { ...u, ...streakPatch } : u))
-      );
+      setActiveUser((prev) => {
+        if (
+          prev.streakDays === evaluated.currentStreak &&
+          (prev.streakResetDate || '') === nextResetDate
+        ) {
+          return prev;
+        }
+        return {
+          ...prev,
+          ...streakPatch
+        };
+      });
+      setRegisteredUsers((prev) => {
+        let changed = false;
+        const next = prev.map((u) => {
+          if (
+            u.id === activeUser.id &&
+            (u.streakDays !== evaluated.currentStreak ||
+              (u.streakResetDate || '') !== nextResetDate)
+          ) {
+            changed = true;
+            return { ...u, ...streakPatch };
+          }
+          return u;
+        });
+        return changed ? next : prev;
+      });
       if (activeUser.role === 'member') {
         safeFirestoreWrite(() =>
           setDoc(doc(db, 'users', activeUser.id), sanitizeFirestoreData(streakPatch), { merge: true })

@@ -315,8 +315,11 @@ export const HalaqahAnalyticsChart: React.FC<HalaqahAnalyticsChartProps> = ({
       if (selectedUserId) setSelectedUserId('');
       return;
     }
-    if (!selectedUserId || !memberPool.some((u) => u.id === selectedUserId)) {
-      setSelectedUserId(memberPool[0].id);
+    const firstId = memberPool[0]?.id;
+    if (firstId && (!selectedUserId || !memberPool.some((u) => u.id === selectedUserId))) {
+      if (selectedUserId !== firstId) {
+        setSelectedUserId(firstId);
+      }
     }
   }, [memberPool, selectedUserId]);
 

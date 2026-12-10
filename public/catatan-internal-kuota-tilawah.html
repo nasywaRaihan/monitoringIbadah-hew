@@ -1,0 +1,265 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Catatan Internal — Mesin Tilawah, Pembagian Kuota & Kapasitas 250 Karyawan</title>
+  <style>
+    :root {
+      --bg: #f6f8fb;
+      --card: #ffffff;
+      --ink: #141b2b;
+      --muted: #4b5563;
+      --brand: #012d1d;
+      --accent: #00452c;
+      --mint: #e8f7ef;
+      --amber-bg: #fff8ec;
+      --amber-border: #f3c677;
+      --amber-ink: #785a1a;
+      --border: #e5e7eb;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 28px 16px 48px;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+      line-height: 1.65;
+    }
+    .container {
+      max-width: 860px;
+      margin: 0 auto;
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 18px;
+      box-shadow: 0 12px 32px rgba(1, 45, 29, 0.06);
+      overflow: hidden;
+    }
+    .header {
+      background: linear-gradient(135deg, #012d1d 0%, #1b4332 100%);
+      color: #ffffff;
+      padding: 26px 28px;
+    }
+    .badge {
+      display: inline-block;
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      padding: 4px 10px;
+      border-radius: 6px;
+      background: rgba(193, 236, 212, 0.18);
+      color: #c1ecd4;
+      margin-bottom: 10px;
+    }
+    .header h1 {
+      margin: 0 0 6px;
+      font-size: 22px;
+      line-height: 1.3;
+    }
+    .header p {
+      margin: 0;
+      font-size: 13.5px;
+      color: #d1fae5;
+    }
+    .actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      padding: 16px 28px;
+      background: #f9fafb;
+      border-bottom: 1px solid var(--border);
+    }
+    .btn {
+      appearance: none;
+      border: 1px solid transparent;
+      border-radius: 10px;
+      padding: 9px 15px;
+      font-size: 13px;
+      font-weight: 700;
+      cursor: pointer;
+      text-decoration: none;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      transition: opacity 0.15s ease;
+    }
+    .btn:hover { opacity: 0.9; }
+    .btn-primary { background: var(--brand); color: #ffffff; }
+    .btn-secondary { background: #ffffff; color: var(--brand); border-color: #cbd5e1; }
+    .btn-amber { background: #fed488; color: #5b4310; }
+    .content {
+      padding: 26px 28px 34px;
+    }
+    h2 {
+      font-size: 17px;
+      color: var(--brand);
+      margin: 26px 0 10px;
+      padding-bottom: 6px;
+      border-bottom: 2px solid var(--mint);
+    }
+    h2:first-child { margin-top: 0; }
+    ul, ol {
+      margin: 8px 0 14px;
+      padding-left: 20px;
+    }
+    li { margin-bottom: 7px; font-size: 14px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 5px;
+      font-size: 12.5px;
+      color: #0f172a;
+    }
+    .quote {
+      background: var(--amber-bg);
+      border-left: 4px solid var(--amber-border);
+      padding: 12px 14px;
+      border-radius: 8px;
+      color: var(--amber-ink);
+      font-size: 13.5px;
+      margin: 10px 0 14px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 12px 0 18px;
+      font-size: 13.5px;
+    }
+    th, td {
+      border: 1px solid var(--border);
+      padding: 10px 12px;
+      text-align: left;
+      vertical-align: top;
+    }
+    th {
+      background: #f1f5f9;
+      color: var(--brand);
+      font-weight: 700;
+    }
+    .status-ok {
+      color: #065f46;
+      font-weight: 700;
+    }
+    .status-warn {
+      color: #92400e;
+      font-weight: 700;
+    }
+    @media print {
+      body { background: #ffffff; padding: 0; }
+      .container { border: none; box-shadow: none; }
+      .actions { display: none; }
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div class="header">
+      <div class="badge">Dokumen Internal (Tidak Ditampilkan di Aplikasi)</div>
+      <h1>Catatan Mesin Tilawah, Pembagian Kuota &amp; Kapasitas ±250 Karyawan</h1>
+      <p>Panduan ringkas pengaturan mesin pengenal suara, pesan pengguna, dan daya tampung sistem.</p>
+    </div>
+
+    <div class="actions">
+      <button type="button" class="btn btn-primary" onclick="downloadThisHtml()">Download File HTML</button>
+      <a class="btn btn-amber" href="/catatan-internal-kuota-tilawah.md" download="catatan-internal-kuota-tilawah.md">Download File Markdown (.md)</a>
+      <button type="button" class="btn btn-secondary" onclick="window.print()">Cetak / Simpan PDF</button>
+    </div>
+
+    <div class="content">
+      <h2>1. Pembagian Mesin Suara (Dept HX vs Karyawan)</h2>
+      <ul>
+        <li>
+          <strong>Halaman Dept HX (Prioritas Utama):</strong>
+          <ul>
+            <li><strong>Tahap 1 (Transkrip Awal):</strong> Mendahulukan <code>gemini-3.5-transcribe</code> (kuota gratis <strong>25 request/hari</strong>). Jika batas 25/hari habis atau sedang masa jeda, sistem otomatis beralih ke <code>gemini-3.1-flash-lite</code>, lalu ke <code>gemini-4-hydrogen</code>.</li>
+            <li><strong>Tahap 2 (Koreksi Harakat, Makhraj &amp; Tajwid):</strong> Menggunakan <code>gemini-3.1-flash-lite</code> (cadangan <code>gemini-4-hydrogen</code>).</li>
+          </ul>
+        </li>
+        <li>
+          <strong>Halaman Karyawan &amp; Ustadz (Saat Nanti Dibuka):</strong>
+          <ul>
+            <li><strong>Tahap 1:</strong> Langsung memakai <code>gemini-3.1-flash-lite</code> (cadangan <code>gemini-4-hydrogen</code>) tanpa menyentuh <code>gemini-3.5-transcribe</code>, sehingga kuota 25/hari tetap khusus untuk Dept HX.</li>
+            <li><strong>Tahap 2:</strong> Tetap memakai <code>gemini-3.1-flash-lite</code> (cadangan <code>gemini-4-hydrogen</code>).</li>
+          </ul>
+        </li>
+      </ul>
+
+      <h2>2. Pemberitahuan Ramah Non-IT ke Pengguna</h2>
+      <ul>
+        <li>
+          <strong>Saat kuota 25/hari mesin utama habis &amp; pindah ke cadangan (di Dept HX):</strong>
+          <div class="quote">
+            "Batas pemakaian mesin pengenal suara utama hari ini (25 kali) sudah tercapai, sehingga bacaan ini otomatis diperiksa menggunakan mesin cadangan. Penilaian harakat, makhraj, dan tajwid tetap berjalan akurat."
+          </div>
+          <small style="color: var(--muted);">(Pesan ini tidak muncul di akun karyawan karena karyawan memang langsung menggunakan mode standar).</small>
+        </li>
+        <li>
+          <strong>Saat seluruh kuota harian AI habis:</strong> Rekaman suara tetap tersimpan aman di layar (tidak diberi nilai 0% palsu) dan pengguna diminta menekan tombol <strong>"Analisis Ulang Rekaman Ini"</strong> beberapa saat lagi atau mencoba kembali esok hari saat kuota pulih.
+        </li>
+      </ul>
+
+      <h2>3. Analisis Keamanan Penyimpanan &amp; Limit (±250 Karyawan)</h2>
+      <table>
+        <thead>
+          <tr>
+            <th>Komponen</th>
+            <th>Batas Free Tier</th>
+            <th>Kondisi untuk ±250 Karyawan</th>
+            <th>Status</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Penyimpanan Database (Firestore)</strong></td>
+            <td>±1 GiB (~1.000 MB)</td>
+            <td>File audio <strong>tidak disimpan</strong> ke database. Yang disimpan hanya profil user (~1–3 KB/orang) serta persentase akhir &amp; catatan evaluasi (~1 KB/tes). Total 250 karyawan + ribuan riwayat ujian hanya beberapa MB (&lt;1% batas).</td>
+            <td class="status-ok">Sangat Aman</td>
+          </tr>
+          <tr>
+            <td><strong>Limit Tulis Database (Firestore)</strong></td>
+            <td>40.000 unit tulis/hari</td>
+            <td>Menyimpan nilai ujian 250 karyawan/hari hanya memakai ratusan unit tulis.</td>
+            <td class="status-ok">Sangat Aman</td>
+          </tr>
+          <tr>
+            <td><strong>Limit Baca &amp; Real-Time Database</strong></td>
+            <td>50.000 unit baca/hari &amp; 50.000 update real-time/hari</td>
+            <td>Untuk <strong>uji coba HX saja sangat aman</strong>. Namun jika <strong>250 karyawan membuka aplikasi berulang kali secara bersamaan</strong>, daftar user &amp; riwayat yang termuat otomatis berpotensi mendekati kuota baca harian.</td>
+            <td class="status-warn">Aman untuk HX; perlu dipantau saat 250 karyawan aktif serentak</td>
+          </tr>
+          <tr>
+            <td><strong>Kuota AI Tilawah (<code>gemini-3.1-flash-lite</code>)</strong></td>
+            <td>~500 request/hari (reset harian)</td>
+            <td>1 kali tes tilawah memakai 2 tahap = <strong>2 request</strong> &rarr; efektif cukup untuk <strong>±250 kali rekam tes/hari</strong> (total semua user termasuk tes ulang).</td>
+            <td class="status-warn">Cukup untuk 1x tes/karyawan/hari; penuh jika banyak tes ulang di hari yang sama</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <h2>4. Rekomendasi Operasional Saat Halaman Karyawan Dibuka</h2>
+      <ol>
+        <li><strong>Jadwalkan setoran bergilir per halaqah/hari</strong> jika masih memakai Free Tier, agar total tes harian tidak melebihi ±250 rekaman/hari.</li>
+        <li><strong>Aktifkan paket berbayar (Pay-as-you-go) pada Gemini API Key</strong> jika nanti butuh lebih dari 250 tes/hari atau ingin semua user memakai <code>gemini-3.5-transcribe</code> tanpa batas 25/hari.</li>
+        <li><strong>Pantau kuota baca Firestore</strong> saat 250 karyawan mulai aktif serentak; bila akses harian padat, siapkan upgrade paket Firestore atau sederhanakan pembacaan real-time pada daftar besar.</li>
+      </ol>
+    </div>
+  </div>
+
+  <script>
+    function downloadThisHtml() {
+      const html = '<!DOCTYPE html>\n' + document.documentElement.outerHTML;
+      const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'catatan-internal-kuota-tilawah.html';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
+  </script>
+</body>
+</html>

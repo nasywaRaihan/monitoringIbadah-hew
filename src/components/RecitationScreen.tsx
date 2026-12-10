@@ -1,5 +1,12 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { RECITATION_AYAHS, RecitationAyah, AyahWord } from '../data/recitationVerses';
+import {
+  IQRO_VOLUMES,
+  IQRO_LESSONS,
+  IqroLesson,
+  getIqroLessonMaxLine,
+  iqroLessonToRecitationAyah
+} from '../data/iqroData';
 import { ALL_QURAN_SURAHS, SurahCatalogItem } from '../data/surahCatalog';
 import { getCachedSurahSync, loadSurahById } from '../services/quranSurahLoader';
 import { ActiveUser } from '../types';
@@ -228,6 +235,8 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
     setSelectedStudent(student);
     setDeptHxViewMode('studio');
     setIsEvaluated(false);
+    setAudioEvalError(null);
+    setEvalModeNotice(null);
     setIsSilenceDetected(false);
     setSelectedWord(null);
     setRecordedAudioUrl(null);
@@ -245,6 +254,24 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
     });
     return initialMap;
   });
+
+  // Dept HX-exclusive Study Mode: Tilawah Al-Qur'an vs Iqro (Jilid 1–6)
+  const [studyMode, setStudyMode] = useState<'quran' | 'iqro'>('quran');
+  const activeStudyMode: 'quran' | 'iqro' = isDeptHX ? studyMode : 'quran';
+  const [selectedIqroVolume, setSelectedIqroVolume] = useState<1 | 2 | 3 | 4 | 5 | 6>(1);
+  const [selectedIqroLessonId, setSelectedIqroLessonId] = useState<string>(IQRO_LESSONS[0].id);
+  const [startIqroLine, setStartIqroLine] = useState<number>(1);
+  const [endIqroLine, setEndIqroLine] = useState<number>(() => getIqroLessonMaxLine(IQRO_LESSONS[0]));
+  const [isIqroVolumeDropdownOpen, setIsIqroVolumeDropdownOpen] = useState<boolean>(false);
+  const [isIqroLessonDropdownOpen, setIsIqroLessonDropdownOpen] = useState<boolean>(false);
+  const [iqroLessonSearchQuery, setIqroLessonSearchQuery] = useState<string>('');
+  const [openIqroLineDropdown, setOpenIqroLineDropdown] = useState<'start' | 'end' | null>(null);
+
+  const iqroVolumeDropdownRef = useRef<HTMLDivElement | null>(null);
+  const iqroLessonDropdownRef = useRef<HTMLDivElement | null>(null);
+  const iqroLessonSearchInputRef = useRef<HTMLInputElement | null>(null);
+  const activeIqroLessonItemRef = useRef<HTMLButtonElement | null>(null);
+  const iqroLineRangeDropdownRef = useRef<HTMLDivElement | null>(null);
 
   // Target Ayah selection state (sorted 1..114, defaults to Surah 1 Al-Fatihah)
   const [selectedAyahId, setSelectedAyahId] = useState<string>(ALL_QURAN_SURAHS[0].id);
@@ -311,6 +338,50 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
       document.removeEventListener('keydown', handleKeyDown);
     };
   }, [openAyahDropdown]);
+
+  // Close Iqro dropdowns (Jilid, Halaman, Baris) on outside click or Escape key
+  useEffect(() => {
+    if (!isIqroVolumeDropdownOpen && !isIqroLessonDropdownOpen && !openIqroLineDropdown) return;
+
+    const handleClickOutside = (event: MouseEvent) => {
+      const target = event.target as Node;
+      if (isIqroVolumeDropdownOpen && iqroVolumeDropdownRef.current && !iqroVolumeDropdownRef.current.contains(target)) {
+        setIsIqroVolumeDropdownOpen(false);
+      }
+      if (isIqroLessonDropdownOpen && iqroLessonDropdownRef.current && !iqroLessonDropdownRef.current.contains(target)) {
+        setIsIqroLessonDropdownOpen(false);
+        setIqroLessonSearchQuery('');
+      }
+      if (openIqroLineDropdown && iqroLineRangeDropdownRef.current && !iqroLineRangeDropdownRef.current.contains(target)) {
+        setOpenIqroLineDropdown(null);
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setIsIqroVolumeDropdownOpen(false);
+        setIsIqroLessonDropdownOpen(false);
+        setIqroLessonSearchQuery('');
+        setOpenIqroLineDropdown(null);
+      }
+    };
+
+    document.addEventListener('mousedown', handleClickOutside);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handleClickOutside);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [isIqroVolumeDropdownOpen, isIqroLessonDropdownOpen, openIqroLineDropdown]);
+
+  // Focus search input & scroll active Iqro page into view when Halaman dropdown opens
+  useEffect(() => {
+    if (!isIqroLessonDropdownOpen) return;
+    const timer = window.setTimeout(() => {
+      iqroLessonSearchInputRef.current?.focus();
+      activeIqroLessonItemRef.current?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    }, 35);
+    return () => window.clearTimeout(timer);
+  }, [isIqroLessonDropdownOpen]);
 
   // Focus search input & scroll active surah into view when dropdown opens
   useEffect(() => {
@@ -408,7 +479,7 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
   const effectiveStartAyah = Math.max(1, Math.min(startAyahNum, baseSurah.ayahNumber));
   const effectiveEndAyah = Math.max(effectiveStartAyah, Math.min(endAyahNum, baseSurah.ayahNumber));
 
-  const currentAyah: RecitationAyah = useMemo(() => {
+  const quranTargetAyah: RecitationAyah = useMemo(() => {
     const cleanName = formatCleanSurahName(baseSurah.surahName);
     const filteredWords = baseSurah.words.filter((w) => {
       const aNum = w.ayahNumber || 1;
@@ -439,12 +510,75 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
     };
   }, [baseSurah, effectiveStartAyah, effectiveEndAyah]);
 
+  const iqroLessonsForVolume: IqroLesson[] = useMemo(() => {
+    return IQRO_LESSONS.filter((lesson) => lesson.volume === selectedIqroVolume);
+  }, [selectedIqroVolume]);
+
+  const filteredIqroLessons: IqroLesson[] = useMemo(() => {
+    const q = iqroLessonSearchQuery.trim().toLowerCase();
+    if (!q) return iqroLessonsForVolume;
+    const cleanNum = q.replace(/^(hal\.?|halaman)\s*/i, '').trim();
+    const numericOnly = /^\d+$/.test(cleanNum) ? parseInt(cleanNum, 10) : null;
+    return iqroLessonsForVolume.filter((lesson) => {
+      const pageNumMatch = lesson.pageLabel.match(/\d+/);
+      const pageNum = pageNumMatch ? parseInt(pageNumMatch[0], 10) : null;
+      if (numericOnly !== null && pageNum !== null) {
+        return pageNum === numericOnly || String(pageNum).startsWith(cleanNum);
+      }
+      return (
+        lesson.pageLabel.toLowerCase().includes(q) ||
+        lesson.title.toLowerCase().includes(q) ||
+        lesson.focusRule.toLowerCase().includes(q)
+      );
+    });
+  }, [iqroLessonsForVolume, iqroLessonSearchQuery]);
+
+  const currentIqroVolumeMeta = useMemo(() => {
+    return IQRO_VOLUMES.find((v) => v.volume === selectedIqroVolume) || IQRO_VOLUMES[0];
+  }, [selectedIqroVolume]);
+
+  const currentIqroLesson: IqroLesson = useMemo(() => {
+    return (
+      IQRO_LESSONS.find((lesson) => lesson.id === selectedIqroLessonId) ||
+      iqroLessonsForVolume[0] ||
+      IQRO_LESSONS[0]
+    );
+  }, [selectedIqroLessonId, iqroLessonsForVolume]);
+
+  const iqroMaxLine = useMemo(() => getIqroLessonMaxLine(currentIqroLesson), [currentIqroLesson]);
+  const effectiveStartIqroLine = Math.max(1, Math.min(startIqroLine, iqroMaxLine));
+  const effectiveEndIqroLine = Math.max(effectiveStartIqroLine, Math.min(endIqroLine, iqroMaxLine));
+
+  const iqroTargetAyah: RecitationAyah = useMemo(() => {
+    return iqroLessonToRecitationAyah(
+      currentIqroLesson,
+      effectiveStartIqroLine,
+      effectiveEndIqroLine
+    );
+  }, [currentIqroLesson, effectiveStartIqroLine, effectiveEndIqroLine]);
+
+  const currentAyah: RecitationAyah = activeStudyMode === 'iqro' ? iqroTargetAyah : quranTargetAyah;
+
   const activeAyahRangeLabel = useMemo(() => {
+    if (activeStudyMode === 'iqro') {
+      const barisLabel =
+        effectiveStartIqroLine === effectiveEndIqroLine
+          ? `Baris ${effectiveStartIqroLine}`
+          : `Baris ${effectiveStartIqroLine}–${effectiveEndIqroLine}`;
+      return `${currentIqroLesson.pageLabel} · ${barisLabel} · ${currentIqroLesson.title}`;
+    }
     if (effectiveStartAyah === effectiveEndAyah) {
       return `Ayat ${effectiveStartAyah}`;
     }
     return `Ayat ${effectiveStartAyah}–${effectiveEndAyah} (${effectiveEndAyah - effectiveStartAyah + 1} Ayat)`;
-  }, [effectiveStartAyah, effectiveEndAyah]);
+  }, [
+    activeStudyMode,
+    currentIqroLesson,
+    effectiveStartIqroLine,
+    effectiveEndIqroLine,
+    effectiveStartAyah,
+    effectiveEndAyah
+  ]);
 
   // AI-detected surah name (populated if audio/speech matches a different surah)
   const [detectedSurahName, setDetectedSurahName] = useState<string | null>(null);
@@ -452,19 +586,23 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
   // Dynamic Ayah Words (populated with evaluation results only after recording)
   const [evaluatedWords, setEvaluatedWords] = useState<AyahWord[]>(currentAyah.words);
 
-  // Automatic Tajwid detection per word for the active Surah (intra-word, cross-word, and waqaf)
+  // Automatic Tajwid detection per word for the active Surah / Iqro target
   const surahTajweedByWord: DetectedTajweedRule[][] = useMemo(() => {
     return currentAyah.words.map((w, idx) => {
       const currentVerseNum = w.ayahNumber || 1;
       const nextWord = currentAyah.words[idx + 1];
       const prevWord = idx > 0 ? currentAyah.words[idx - 1] : undefined;
-      const isEndOfVerse = !nextWord || (nextWord.ayahNumber || 1) !== currentVerseNum;
+      const isLineOrVerseEnd = !nextWord || (nextWord.ayahNumber || 1) !== currentVerseNum;
+      const isEndOfVerse =
+        activeStudyMode === 'iqro'
+          ? Boolean(currentIqroLesson.allowEndWaqaf && isLineOrVerseEnd)
+          : isLineOrVerseEnd;
       const sameAyahPrevWord =
         prevWord && (prevWord.ayahNumber || 1) === currentVerseNum ? prevWord.arabic : undefined;
-      const sameAyahNextWord = !isEndOfVerse ? nextWord?.arabic : undefined;
+      const sameAyahNextWord = !isLineOrVerseEnd ? nextWord?.arabic : undefined;
       return detectWordTajweedRules(w.arabic, sameAyahNextWord, isEndOfVerse, sameAyahPrevWord);
     });
-  }, [currentAyah]);
+  }, [currentAyah, activeStudyMode, currentIqroLesson.allowEndWaqaf]);
 
   // Distinct detected Tajwid rules summary across the entire active Surah
   const surahDistinctTajweedRules: DetectedTajweedRule[] = useMemo(() => {
@@ -477,6 +615,111 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
     return Array.from(map.values());
   }, [surahTajweedByWord]);
 
+  const resetCurrentTargetSession = () => {
+    if (isPlayingSheikh) {
+      if (sheikhAudioRef.current) {
+        sheikhAudioRef.current.pause();
+      }
+      if ('speechSynthesis' in window) {
+        try {
+          window.speechSynthesis.cancel();
+        } catch {}
+      }
+      setIsPlayingSheikh(false);
+    }
+    if (isPlayingUserAudio && userAudioRef.current) {
+      userAudioRef.current.pause();
+      setIsPlayingUserAudio(false);
+    }
+    setSelectedWord(null);
+    setIsEvaluated(false);
+    setAudioEvalError(null);
+    setEvalModeNotice(null);
+    setEvaluationJson(null);
+    setSpeechTranscript('');
+    speechTranscriptRef.current = '';
+    setIsSilenceDetected(false);
+    setDetectedSurahName(null);
+    setRecordedAudioUrl(null);
+    setRecordedAudioBlob(null);
+    setRecordSeconds(0);
+    setIsSubmitted(false);
+    setCustomUstadzNote('');
+  };
+
+  const handleSwitchStudyMode = (nextMode: 'quran' | 'iqro') => {
+    if (!isDeptHX || nextMode === activeStudyMode) return;
+    if (isRecording) {
+      onShowToast('Hentikan rekaman terlebih dahulu sebelum mengganti mode latihan.');
+      return;
+    }
+    resetCurrentTargetSession();
+    setStudyMode(nextMode);
+    setIsSurahDropdownOpen(false);
+    setOpenAyahDropdown(null);
+    setIsIqroVolumeDropdownOpen(false);
+    setIsIqroLessonDropdownOpen(false);
+    setOpenIqroLineDropdown(null);
+    if (nextMode === 'iqro') {
+      setUstadzFeedback(currentIqroLesson.guideSummary);
+      onShowToast(`Mode Iqro aktif: ${currentIqroLesson.volumeTitle} (${currentIqroLesson.pageLabel}).`);
+    } else {
+      setUstadzFeedback(quranTargetAyah.ustadzNote);
+      onShowToast(`Mode Tilawah Al-Qur'an aktif: ${quranTargetAyah.surahName}.`);
+    }
+  };
+
+  const handleSelectIqroVolume = (vol: 1 | 2 | 3 | 4 | 5 | 6) => {
+    if (isRecording) {
+      onShowToast('Hentikan rekaman terlebih dahulu sebelum mengganti jilid Iqro.');
+      return;
+    }
+    const firstLessonInVol = IQRO_LESSONS.find((l) => l.volume === vol) || IQRO_LESSONS[0];
+    const maxLine = getIqroLessonMaxLine(firstLessonInVol);
+    resetCurrentTargetSession();
+    setSelectedIqroVolume(vol);
+    setSelectedIqroLessonId(firstLessonInVol.id);
+    setStartIqroLine(1);
+    setEndIqroLine(maxLine);
+    setIsIqroVolumeDropdownOpen(false);
+    setIsIqroLessonDropdownOpen(false);
+    setIqroLessonSearchQuery('');
+    setOpenIqroLineDropdown(null);
+    setUstadzFeedback(firstLessonInVol.guideSummary);
+    onShowToast(`Target: ${firstLessonInVol.volumeTitle} (${firstLessonInVol.pageLabel} · Baris 1–${maxLine}).`);
+  };
+
+  const handleSelectIqroLesson = (lesson: IqroLesson) => {
+    if (isRecording) {
+      onShowToast('Hentikan rekaman terlebih dahulu sebelum mengganti halaman Iqro.');
+      return;
+    }
+    const maxLine = getIqroLessonMaxLine(lesson);
+    resetCurrentTargetSession();
+    setSelectedIqroVolume(lesson.volume);
+    setSelectedIqroLessonId(lesson.id);
+    setStartIqroLine(1);
+    setEndIqroLine(maxLine);
+    setIsIqroLessonDropdownOpen(false);
+    setIqroLessonSearchQuery('');
+    setOpenIqroLineDropdown(null);
+    setUstadzFeedback(lesson.guideSummary);
+    onShowToast(`Target: ${lesson.volumeTitle} (${lesson.pageLabel} · Baris 1–${maxLine}).`);
+  };
+
+  const handleChangeIqroLineRange = (newStart: number, newEnd: number) => {
+    if (isRecording) {
+      onShowToast('Hentikan rekaman terlebih dahulu sebelum mengubah rentang baris.');
+      return;
+    }
+    const clampedStart = Math.max(1, Math.min(newStart, iqroMaxLine));
+    const clampedEnd = Math.max(clampedStart, Math.min(newEnd, iqroMaxLine));
+    resetCurrentTargetSession();
+    setStartIqroLine(clampedStart);
+    setEndIqroLine(clampedEnd);
+    setUstadzFeedback(currentIqroLesson.guideSummary);
+  };
+
   const handleChangeAyahRange = (newStart: number, newEnd: number) => {
     if (isRecording) {
       onShowToast('Hentikan rekaman terlebih dahulu sebelum mengubah rentang ayat.');
@@ -488,6 +731,8 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
     setEndAyahNum(clampedEnd);
     setSelectedWord(null);
     setIsEvaluated(false);
+    setAudioEvalError(null);
+    setEvalModeNotice(null);
     setEvaluationJson(null);
     setSpeechTranscript('');
     speechTranscriptRef.current = '';
@@ -561,6 +806,7 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
       setSelectedWord(null);
       setIsEvaluated(false);
       setAudioEvalError(null);
+      setEvalModeNotice(null);
       setEvaluationJson(null);
       setSpeechTranscript('');
       speechTranscriptRef.current = '';
@@ -601,6 +847,7 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
   const [analysisStep, setAnalysisStep] = useState<string>('');
   const [isEvaluated, setIsEvaluated] = useState(false); // Controls showing evaluation results
   const [audioEvalError, setAudioEvalError] = useState<string | null>(null);
+  const [evalModeNotice, setEvalModeNotice] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [isSubmitted, setIsSubmitted] = useState(false);
   const [speedMode, setSpeedMode] = useState<'1.0x (Tartil)' | '1.25x (Hadar)' | '0.8x (Tahqiq)'>('1.0x (Tartil)');
@@ -609,7 +856,7 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
 
   useEffect(() => {
     if (!isEvaluated) {
-      setEvaluatedWords(currentAyah.words);
+      setEvaluatedWords((prev) => (prev === currentAyah.words ? prev : currentAyah.words));
     }
   }, [currentAyah, isEvaluated]);
 
@@ -719,8 +966,25 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
     audioContextRef.current = null;
   };
 
-  // Initialize Sheikh Audio Element
+  // Initialize Sheikh Audio Element (only when target has MP3 audio URL, e.g. Al-Qur'an mode)
   useEffect(() => {
+    if (!currentAyah.sheikhAudioUrl) {
+      sheikhAudioRef.current = null;
+      return () => {
+        if ('speechSynthesis' in window) {
+          try {
+            window.speechSynthesis.cancel();
+          } catch {}
+        }
+        isRecordingActiveRef.current = false;
+        if (timerRef.current) clearInterval(timerRef.current);
+        if (userAudioRef.current) {
+          userAudioRef.current.pause();
+        }
+        releaseAudioCaptureResources();
+      };
+    }
+
     const audio = new Audio(currentAyah.sheikhAudioUrl);
     audio.onended = () => setIsPlayingSheikh(false);
     audio.onerror = () => setIsPlayingSheikh(false);
@@ -741,7 +1005,7 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
   useEffect(() => {
     const circumference = 125.6;
     const offset = circumference - (circumference * overallScore) / 100;
-    setRingOffset(offset);
+    setRingOffset((prev) => (prev === offset ? prev : offset));
   }, [overallScore]);
 
   // Recording Timer
@@ -765,8 +1029,53 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
     }
   }, [isRecording, recordSeconds]);
 
-  // Sheikh audio toggle
+  // Sheikh / Iqro Example audio toggle
   const handleToggleSheikh = () => {
+    if (activeStudyMode === 'iqro' || !currentAyah.sheikhAudioUrl) {
+      if (isPlayingSheikh) {
+        if ('speechSynthesis' in window) {
+          try {
+            window.speechSynthesis.cancel();
+          } catch {}
+        }
+        setIsPlayingSheikh(false);
+        onShowToast('Contoh bacaan Iqro dijeda');
+        return;
+      }
+
+      if (userAudioRef.current && isPlayingUserAudio) {
+        userAudioRef.current.pause();
+        setIsPlayingUserAudio(false);
+      }
+
+      if ('speechSynthesis' in window) {
+        try {
+          window.speechSynthesis.cancel();
+          const iqroText = currentAyah.words.map((item) => item.arabic).join(' ، ');
+          const utterance = new SpeechSynthesisUtterance(iqroText);
+          utterance.lang = 'ar-SA';
+          utterance.rate = 0.72;
+          utterance.onend = () => setIsPlayingSheikh(false);
+          utterance.onerror = () => setIsPlayingSheikh(false);
+          setIsPlayingSheikh(true);
+          window.speechSynthesis.speak(utterance);
+          onShowToast(
+            `Memutar contoh bacaan ${currentIqroLesson.volumeTitle} (${currentIqroLesson.pageLabel} · Baris ${
+              effectiveStartIqroLine === effectiveEndIqroLine
+                ? effectiveStartIqroLine
+                : `${effectiveStartIqroLine}–${effectiveEndIqroLine}`
+            })...`
+          );
+        } catch {
+          setIsPlayingSheikh(false);
+          onShowToast('Perangkat ini tidak mendukung pemutaran suara otomatis. Ketuk tiap huruf untuk mendengar.');
+        }
+      } else {
+        onShowToast('Browser belum mendukung suara contoh otomatis.');
+      }
+      return;
+    }
+
     if (!sheikhAudioRef.current) return;
 
     if (isPlayingSheikh) {
@@ -905,6 +1214,7 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
       mediaRecorderStopPromiseRef.current = null;
       setEvaluationJson(null);
       setAudioEvalError(null);
+      setEvalModeNotice(null);
       setMicPermissionError(null);
       setLiveVoiceDetected(false);
       setIsEvaluated(false);
@@ -1353,7 +1663,10 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
   // Evaluate a specific transcript directly (either from microphone speech recognition or manual input)
   const applyTranscriptEvaluation = (transcriptToEvaluate: string, durationSec: number = 12) => {
     const cleanText = (transcriptToEvaluate || '').trim();
-    const data = runLocalTarteelModel(currentAyah, durationSec, cleanText, true, 60);
+    const data = runLocalTarteelModel(currentAyah, durationSec, cleanText, true, 60, {
+      isIqroMode: activeStudyMode === 'iqro',
+      allowEndWaqaf: activeStudyMode === 'iqro' ? Boolean(currentIqroLesson.allowEndWaqaf) : false,
+    });
     applyEvaluationDataToState(data);
   };
 
@@ -1367,7 +1680,12 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
     setIsAnalyzing(true);
     setIsSilenceDetected(false);
     setAudioEvalError(null);
-    setAnalysisStep('Memeriksa ketepatan harakat (Fathah, Kasrah, Dhammah, Sukun, Tasydid), makhraj & tajwid dari suara Anda...');
+    setEvalModeNotice(null);
+    setAnalysisStep(
+      activeStudyMode === 'iqro'
+        ? 'Memeriksa makhraj huruf, harakat (Fathah, Kasrah, Dhammah, Tanwin, Sukun, Tasydid), dan panjang-pendek bacaan Iqro...'
+        : 'Memeriksa ketepatan harakat (Fathah, Kasrah, Dhammah, Sukun, Tasydid), makhraj & tajwid dari suara Anda...'
+    );
 
     const sendSingleEvalRequest = async (b64: string, mime: string) => {
       const controller = new AbortController();
@@ -1382,16 +1700,23 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
           body: JSON.stringify({
             audioBase64: b64,
             mimeType: mime,
-            surahName: `${currentAyah.surahName} (${activeAyahRangeLabel})`,
+            surahName:
+              activeStudyMode === 'iqro'
+                ? currentAyah.surahName
+                : `${currentAyah.surahName} (${activeAyahRangeLabel})`,
             targetWords: currentAyah.words.map((w) => w.arabic),
             browserTranscript: capturedTranscript,
+            userRole: currentRole,
+            isHxSession: isDeptHX,
+            readingMode: activeStudyMode,
+            allowEndWaqaf: activeStudyMode === 'iqro' ? Boolean(currentIqroLesson.allowEndWaqaf) : false,
           }),
         });
 
         if (response.redirected && /accounts\.google\.com|login/i.test(response.url || '')) {
           return {
             ok: false as const,
-            errorMsg: `Sesi login Google pada browser HP belum aktif/kedaluwarsa. Muat ulang halaman atau buka lewat browser yang sudah login (${mime}, ${approxKb}KB).`,
+            errorMsg: 'Sesi masuk Anda belum aktif atau sudah habis. Silakan muat ulang halaman lalu coba kembali.',
           };
         }
 
@@ -1400,7 +1725,7 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
           if (!contentType.includes('application/json')) {
             return {
               ok: false as const,
-              errorMsg: `Respon server bukan JSON (${contentType || 'unknown'}, ${mime}, ${approxKb}KB). Kemungkinan sesi login atau halaman preview belum aktif di HP.`,
+              errorMsg: 'Halaman pemeriksaan suara perlu dimuat ulang agar terhubung kembali dengan lancar.',
             };
           }
           const payload = await response.json();
@@ -1408,39 +1733,51 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
         }
 
         let errDetail = '';
+        let isQuotaExhausted = response.status === 429;
         try {
           if (contentType.includes('application/json')) {
             const errJson = await response.json();
             if (typeof errJson?.error === 'string') errDetail = errJson.error;
+            if (errJson?.isQuotaExhausted) isQuotaExhausted = true;
           } else {
             const txt = (await response.text()).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
             if (txt) errDetail = txt.slice(0, 120);
           }
         } catch {}
 
+        if (isQuotaExhausted) {
+          return {
+            ok: false as const,
+            errorMsg:
+              errDetail ||
+              'Batas pemakaian pemeriksaan suara otomatis untuk hari ini sudah penuh. Rekaman suara Anda masih tersimpan aman—silakan coba tekan tombol "Analisis Ulang Rekaman Ini" beberapa saat lagi atau lanjutkan kembali esok hari.',
+          };
+        }
+
         if (response.status === 413) {
-          errDetail = 'Ukuran file rekaman terlalu besar untuk jaringan/server.';
+          errDetail = 'Ukuran rekaman suara terlalu panjang atau besar. Coba rekam ayat lebih singkat lalu ulangi.';
         } else if (response.status === 401 || response.status === 403) {
-          errDetail = 'Akses ke server analisis membutuhkan sesi login aktif di browser HP.';
+          errDetail = 'Akses pemeriksaan suara memerlukan sesi masuk yang masih aktif. Muat ulang halaman lalu coba lagi.';
+        } else if (response.status === 503) {
+          errDetail = 'Layanan pemeriksa bacaan sedang dalam penyiapan sementara. Silakan coba lagi sebentar lagi.';
         }
 
         return {
           ok: false as const,
           errorMsg: errDetail
-            ? `${errDetail} (HTTP ${response.status} • ${mime} • ${approxKb}KB)`
-            : `Server mengembalikan HTTP ${response.status} (${mime} • ${approxKb}KB).`,
+            ? errDetail
+            : `Pemeriksaan suara belum dapat diselesaikan saat ini (${mime}, ${approxKb}KB). Silakan coba analisis ulang.`,
         };
       } catch (apiErr: any) {
         if (apiErr?.name === 'AbortError') {
           return {
             ok: false as const,
-            errorMsg: `Koneksi analisis suara melebihi batas waktu (${mime} • ${approxKb}KB). Periksa sinyal internet HP lalu coba lagi.`,
+            errorMsg: 'Waktu pemeriksaan suara melebihi batas tunggu karena sinyal kurang stabil. Rekaman Anda aman—silakan tekan "Analisis Ulang Rekaman Ini".',
           };
         }
-        const rawErr = apiErr?.message ? String(apiErr.message) : 'Koneksi terputus';
         return {
           ok: false as const,
-          errorMsg: `Gagal menghubungi server analisis suara (${rawErr} • ${mime} • ${approxKb}KB). Pastikan koneksi stabil dan bukan mode pratinjau tanpa login.`,
+          errorMsg: 'Koneksi ke server pemeriksa suara terputus sementara. Periksa jaringan internet Anda lalu tekan "Analisis Ulang Rekaman Ini".',
         };
       } finally {
         window.clearTimeout(fetchTimeout);
@@ -1474,13 +1811,26 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
 
         if (attemptResult.ok) {
           const acousticPayload = attemptResult.payload;
+          const fallbackNotice =
+            acousticPayload?.modeInfo?.usedFallbackModel &&
+            typeof acousticPayload?.modeInfo?.userNotice === 'string'
+              ? acousticPayload.modeInfo.userNotice.trim()
+              : '';
+
           if (Array.isArray(acousticPayload?.detail_kata) && acousticPayload.detail_kata.length > 0) {
             const mergedResult = buildAcousticEvaluationResult(
               currentAyah,
               acousticPayload,
-              capturedTranscript
+              capturedTranscript,
+              {
+                isIqroMode: activeStudyMode === 'iqro',
+                allowEndWaqaf: activeStudyMode === 'iqro' ? Boolean(currentIqroLesson.allowEndWaqaf) : false,
+              }
             );
             applyEvaluationDataToState(mergedResult);
+            if (fallbackNotice) {
+              setEvalModeNotice(fallbackNotice);
+            }
             return;
           }
           if (acousticPayload?.useLocalAlignmentWithTranscript && typeof acousticPayload.transcribedText === 'string') {
@@ -1497,6 +1847,9 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
               onShowToast('⚠️ Suara bacaan Al-Qur\'an belum terdengar jelas pada rekaman. Silakan ulangi dengan suara lebih jelas.');
               return;
             }
+            if (fallbackNotice) {
+              setEvalModeNotice(fallbackNotice);
+            }
             transcriptForEval = serverTranscript || capturedTranscript;
           }
         } else {
@@ -1511,10 +1864,10 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
       if (!transcriptForEval && audioEndpointUnavailable && base64Audio) {
         const errMsg =
           serverErrorMessage ||
-          'Server analisis suara sedang tidak merespons atau koneksi terputus. Rekaman suara Anda masih tersimpan aman — tekan "Analisis Ulang Rekaman" untuk mencoba lagi tanpa merekam ulang.';
+          'Server analisis suara sedang tidak merespons atau koneksi terputus. Rekaman suara Anda masih tersimpan aman — tekan "Analisis Ulang Rekaman Ini" untuk mencoba lagi tanpa merekam ulang.';
         setAudioEvalError(errMsg);
         setIsEvaluated(false);
-        onShowToast('⚠️ Gagal terhubung ke evaluator suara AI. Tekan "Analisis Ulang Rekaman" untuk mengoreksi audio yang sudah terekam.');
+        onShowToast('⚠️ Pemeriksaan suara belum selesai. Rekaman Anda aman—tekan "Analisis Ulang Rekaman Ini".');
         return;
       }
 
@@ -1721,7 +2074,10 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
       if (hardwareCompletelySilent || noAudioAtAll) {
         setIsAnalyzing(false);
         setAudioEvalError(null);
-        const silentData = runLocalTarteelModel(currentAyah, 0, '', false, 0);
+        const silentData = runLocalTarteelModel(currentAyah, 0, '', false, 0, {
+          isIqroMode: activeStudyMode === 'iqro',
+          allowEndWaqaf: activeStudyMode === 'iqro' ? Boolean(currentIqroLesson.allowEndWaqaf) : false,
+        });
         setIsSilenceDetected(true);
         setOverallScore(0);
         setMakhrajScore(0);
@@ -1773,6 +2129,7 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
     }
     setIsEvaluated(false);
     setAudioEvalError(null);
+    setEvalModeNotice(null);
     setIsSilenceDetected(false);
     setSelectedWord(null);
     setRecordedAudioUrl(null);
@@ -1828,6 +2185,10 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
       const targetId = selectedStudent?.id || activeUser?.id || 'user-dept-hx';
       const targetName = selectedStudent?.name || 'Uji Coba Mandiri Dept HX';
       const targetHalaqah = selectedStudent?.halaqah || 'Dept HX Pusat';
+      const targetMaterialTitle =
+        activeStudyMode === 'iqro' ? currentIqroLesson.volumeTitle : currentAyah.surahName;
+      const targetMaterialDetail = activeAyahRangeLabel;
+
       const newExamRecord: RecitationExamRecord = {
         id: `exam-${Date.now()}`,
         studentId: targetId,
@@ -1837,8 +2198,8 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
         examinerRole: isDeptHX
           ? 'Dept HX Pusat'
           : `${getUstadzTitle(activeUser)} Pembimbing`,
-        surah: currentAyah.surahName,
-        ayah: activeAyahRangeLabel,
+        surah: targetMaterialTitle,
+        ayah: targetMaterialDetail,
         totalScore: finalPercent,
         predicate: gradePredicate,
         ustadzNotes: finalNotes,
@@ -1857,7 +2218,7 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
             googleToken,
             spreadsheetId,
             targetName,
-            `${currentAyah.surahName} (${activeAyahRangeLabel})`,
+            `${targetMaterialTitle} (${targetMaterialDetail})`,
             `${finalPercent}% (${gradePredicate})`,
             '-',
             '-',
@@ -1875,7 +2236,7 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
       setShowSavedExamModal(true);
 
       onSubmitRecitation(0, {
-        ayah: `${currentAyah.surahName} (${activeAyahRangeLabel})`,
+        ayah: `${targetMaterialTitle} (${targetMaterialDetail})`,
         score: finalPercent,
         studentId: selectedStudent?.id,
         studentName: targetName
@@ -2779,8 +3140,487 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
         </div>
       )}
 
-      {/* Compact Surah & Ayah Range Selection Bar */}
-      <div className="bg-white rounded-2xl p-3.5 sm:p-4 shadow-sm border border-[#1b4332]/10 space-y-3">
+      {/* Dept HX Exclusive Study Mode Switcher: Tilawah Al-Qur'an vs Iqro (Jilid 1–6) */}
+      {isDeptHX && (
+        <div className="bg-white rounded-2xl p-1.5 shadow-sm border border-[#1b4332]/12 flex items-center justify-between gap-1.5 flex-wrap">
+          <div className="grid grid-cols-2 gap-1.5 w-full sm:w-auto sm:flex-1">
+            <button
+              type="button"
+              onClick={() => handleSwitchStudyMode('quran')}
+              className={`flex items-center justify-center gap-2 px-3.5 py-2.5 rounded-xl text-xs font-bold transition-all cursor-pointer ${
+                activeStudyMode === 'quran'
+                  ? 'bg-[#012d1d] text-[#fed488] shadow-xs'
+                  : 'bg-[#f8f9ff] text-[#414844] hover:bg-[#eff7f3] hover:text-[#012d1d]'
+              }`}
+            >
+              <span className="material-symbols-outlined text-[17px]">menu_book</span>
+              <span>Tilawah Al-Qur&apos;an</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => handleSwitchStudyMode('iqro')}
+              className={`flex items-center justify-center gap-2 px-3.5 py-2.5 rounded-xl text-xs font-bold transition-all cursor-pointer ${
+                activeStudyMode === 'iqro'
+                  ? 'bg-[#012d1d] text-[#fed488] shadow-xs'
+                  : 'bg-[#f8f9ff] text-[#414844] hover:bg-[#eff7f3] hover:text-[#012d1d]'
+              }`}
+            >
+              <span className="material-symbols-outlined text-[17px]">auto_stories</span>
+              <span>Iqro (Jilid 1–6)</span>
+            </button>
+          </div>
+          <span className="hidden md:inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-[#00452c]">
+            <span className="material-symbols-outlined text-[14px]">verified_user</span>
+            <span>Khusus Dept HX</span>
+          </span>
+        </div>
+      )}
+
+      {/* Target Selector Card: Either Iqro Jilid 1-6 (Dept HX only) OR 114 Surah Al-Qur'an */}
+      {activeStudyMode === 'iqro' && isDeptHX ? (
+        <div className="bg-white rounded-2xl p-3.5 sm:p-4 shadow-sm border border-[#1b4332]/10 space-y-3">
+          {/* Dropdown 1: Pilih Jilid Iqro (1–6) — gaya serupa Pemilih Surah */}
+          <div className="relative" ref={iqroVolumeDropdownRef}>
+            <button
+              type="button"
+              onClick={() => {
+                setIsIqroLessonDropdownOpen(false);
+                setOpenIqroLineDropdown(null);
+                setIsIqroVolumeDropdownOpen((prev) => !prev);
+              }}
+              aria-expanded={isIqroVolumeDropdownOpen}
+              aria-haspopup="listbox"
+              className="w-full flex items-center justify-between gap-3 px-4 py-3 bg-[#012d1d] hover:bg-[#053825] border border-[#1b4332]/30 rounded-2xl text-left transition-all cursor-pointer group focus:outline-none focus:ring-2 focus:ring-[#00452c]/50"
+            >
+              <div className="flex items-center gap-3.5 min-w-0">
+                <div className="w-10 h-10 rounded-xl bg-[#fed488]/12 border border-[#fed488]/25 flex items-center justify-center shrink-0">
+                  <span className="text-sm font-bold text-[#fed488] tabular-nums">
+                    {String(currentIqroVolumeMeta.volume).padStart(2, '0')}
+                  </span>
+                </div>
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2">
+                    <span className="text-[15px] font-bold text-[#fed488] truncate tracking-tight">
+                      {currentIqroVolumeMeta.title}
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-[#c1ecd4]/85 font-medium truncate mt-0.5">
+                    {currentIqroVolumeMeta.subtitle} · {iqroLessonsForVolume.length} Halaman Materi
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-3 shrink-0">
+                <span
+                  className="font-amiri text-xl sm:text-2xl text-[#fed488]/95 leading-none hidden xs:inline"
+                  dir="rtl"
+                >
+                  {currentIqroVolumeMeta.arabicSample}
+                </span>
+                <span
+                  className={`material-symbols-outlined text-[22px] text-[#fed488] transition-transform duration-200 ${
+                    isIqroVolumeDropdownOpen ? 'rotate-180' : ''
+                  }`}
+                >
+                  expand_more
+                </span>
+              </div>
+            </button>
+
+            {isIqroVolumeDropdownOpen && (
+              <div
+                role="listbox"
+                aria-label="Daftar Jilid Iqro 1–6"
+                className="absolute left-0 right-0 top-[calc(100%+8px)] z-50 bg-white rounded-2xl border border-[#1b4332]/15 shadow-[0_20px_50px_-14px_rgba(1,45,29,0.22)] overflow-hidden"
+              >
+                <div className="px-4 py-2.5 bg-[#f8f9ff] border-b border-[#1b4332]/10 flex items-center justify-between">
+                  <span className="text-xs font-bold text-[#012d1d]">Pilih Jilid Iqro (1–6)</span>
+                  <span className="text-[11px] text-[#414844]">Klik untuk memilih jilid</span>
+                </div>
+                <div className="max-h-[320px] overflow-y-auto divide-y divide-[#f1f3ff]">
+                  {IQRO_VOLUMES.map((vol) => {
+                    const isSelectedVol = vol.volume === selectedIqroVolume;
+                    const volLessonCount = IQRO_LESSONS.filter((l) => l.volume === vol.volume).length;
+                    return (
+                      <button
+                        key={`iqro-vol-opt-${vol.volume}`}
+                        type="button"
+                        role="option"
+                        aria-selected={isSelectedVol}
+                        onClick={() => handleSelectIqroVolume(vol.volume)}
+                        className={`w-full px-4 py-3 flex items-center justify-between gap-3 text-left transition-colors cursor-pointer ${
+                          isSelectedVol
+                            ? 'bg-[#eff7f3] border-l-[3px] border-l-[#00452c]'
+                            : 'hover:bg-[#f8f9ff] border-l-[3px] border-l-transparent'
+                        }`}
+                      >
+                        <div className="flex items-center gap-3 min-w-0">
+                          <span
+                            className={`w-7 text-center text-xs font-bold tabular-nums shrink-0 ${
+                              isSelectedVol ? 'text-[#00452c]' : 'text-[#414844]/70'
+                            }`}
+                          >
+                            {vol.volume}.
+                          </span>
+                          <div className="min-w-0">
+                            <span
+                              className={`text-[13px] font-bold block truncate ${
+                                isSelectedVol ? 'text-[#012d1d]' : 'text-[#141b2b]'
+                              }`}
+                            >
+                              {vol.title}
+                            </span>
+                            <p className="text-[11px] text-[#414844]/85 truncate mt-0.5">
+                              {vol.subtitle} · {volLessonCount} Halaman
+                            </p>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-2.5 shrink-0">
+                          <span
+                            className={`font-amiri text-xl leading-none ${
+                              isSelectedVol ? 'text-[#00452c]' : 'text-[#141b2b]/85'
+                            }`}
+                            dir="rtl"
+                          >
+                            {vol.arabicSample}
+                          </span>
+                          {isSelectedVol && (
+                            <span className="material-symbols-outlined text-[18px] text-[#00452c]">
+                              check_circle
+                            </span>
+                          )}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Row 2: Dropdown Halaman + Dropdown Rentang Baris + Summary Badge (serupa baris Pilih Ayat) */}
+          <div className="pt-2 border-t border-[#f1f3ff] flex items-center justify-between gap-2 flex-wrap">
+            <div className="flex items-center gap-2 flex-wrap">
+              <span className="text-[11px] font-bold text-[#012d1d] inline-flex items-center gap-1">
+                <span className="material-symbols-outlined text-[15px] text-[#00452c]">tune</span>
+                Pilih Halaman &amp; Baris:
+              </span>
+
+              {/* Dropdown 2: Halaman / Materi */}
+              <div className="relative" ref={iqroLessonDropdownRef}>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsIqroVolumeDropdownOpen(false);
+                    setOpenIqroLineDropdown(null);
+                    setIsIqroLessonDropdownOpen((prev) => !prev);
+                  }}
+                  aria-expanded={isIqroLessonDropdownOpen}
+                  aria-haspopup="listbox"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#012d1d] hover:bg-[#053825] border border-[#1b4332]/30 text-xs font-bold text-[#fed488] shadow-xs transition-all cursor-pointer focus:outline-none focus:ring-2 focus:ring-[#00452c]/40 max-w-[235px] sm:max-w-[290px]"
+                >
+                  <span className="text-[10px] font-medium text-[#c1ecd4]/85 shrink-0">
+                    {currentIqroLesson.pageLabel}
+                  </span>
+                  <span className="text-[#fed488]/60 shrink-0">·</span>
+                  <span className="truncate">{currentIqroLesson.title}</span>
+                  <span
+                    className={`material-symbols-outlined text-[15px] text-[#fed488]/90 shrink-0 transition-transform duration-150 ${
+                      isIqroLessonDropdownOpen ? 'rotate-180' : ''
+                    }`}
+                  >
+                    expand_more
+                  </span>
+                </button>
+
+                {isIqroLessonDropdownOpen && (
+                  <div
+                    role="listbox"
+                    aria-label={`Daftar Halaman ${currentIqroLesson.volumeTitle}`}
+                    className="absolute left-0 top-[calc(100%+6px)] z-50 w-72 sm:w-88 bg-white rounded-2xl border border-[#1b4332]/15 shadow-[0_18px_42px_-12px_rgba(1,45,29,0.24)] overflow-hidden"
+                  >
+                    <div className="p-2.5 bg-[#f8f9ff] border-b border-[#1b4332]/10 space-y-2">
+                      <div className="flex items-center justify-between gap-2 px-0.5">
+                        <span className="text-[11px] font-bold text-[#012d1d]">
+                          Pilih Halaman ({currentIqroLesson.volumeTitle})
+                        </span>
+                        <span className="text-[10px] font-semibold text-[#00452c]">
+                          {iqroLessonsForVolume.length} Halaman · 6 Baris/Hal
+                        </span>
+                      </div>
+                      <div className="relative">
+                        <span className="material-symbols-outlined absolute left-2.5 top-1/2 -translate-y-1/2 text-[15px] text-[#414844]">
+                          search
+                        </span>
+                        <input
+                          ref={iqroLessonSearchInputRef}
+                          type="text"
+                          value={iqroLessonSearchQuery}
+                          onChange={(e) => setIqroLessonSearchQuery(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' && filteredIqroLessons.length > 0) {
+                              e.preventDefault();
+                              handleSelectIqroLesson(filteredIqroLessons[0]);
+                            }
+                          }}
+                          placeholder="Cari halaman 1–30 atau topik (cth: 15, Qalqalah)..."
+                          className="w-full pl-8 pr-7 py-1.5 bg-white border border-[#1b4332]/15 rounded-lg text-[11px] text-[#141b2b] placeholder-[#414844]/60 focus:outline-none focus:ring-2 focus:ring-[#00452c]"
+                        />
+                        {iqroLessonSearchQuery && (
+                          <button
+                            type="button"
+                            onClick={() => setIqroLessonSearchQuery('')}
+                            className="absolute right-2 top-1/2 -translate-y-1/2 text-[#414844] hover:text-[#141b2b] cursor-pointer"
+                            aria-label="Hapus pencarian halaman"
+                          >
+                            <span className="material-symbols-outlined text-[14px]">close</span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    <div className="max-h-72 overflow-y-auto divide-y divide-[#f1f3ff]">
+                      {filteredIqroLessons.length === 0 ? (
+                        <div className="py-6 px-3 text-center text-[11px] text-[#414844]">
+                          Halaman tidak ditemukan. Ketik angka 1–{iqroLessonsForVolume.length} atau topik materi.
+                        </div>
+                      ) : (
+                        filteredIqroLessons.map((lesson) => {
+                          const isSelectedLesson = lesson.id === currentIqroLesson.id;
+                          const lessonMaxLine = getIqroLessonMaxLine(lesson);
+                          return (
+                            <button
+                              key={lesson.id}
+                              ref={isSelectedLesson ? activeIqroLessonItemRef : undefined}
+                              type="button"
+                              role="option"
+                              aria-selected={isSelectedLesson}
+                              onClick={() => handleSelectIqroLesson(lesson)}
+                              className={`w-full px-3.5 py-2.5 flex items-center justify-between gap-2 text-left transition-colors cursor-pointer ${
+                                isSelectedLesson
+                                  ? 'bg-[#eff7f3] border-l-[3px] border-l-[#00452c]'
+                                  : 'hover:bg-[#f8f9ff] border-l-[3px] border-l-transparent'
+                              }`}
+                            >
+                              <div className="min-w-0">
+                                <div className="flex items-center gap-1.5">
+                                  <span className="text-[11px] font-bold text-[#00452c]">
+                                    {lesson.pageLabel}
+                                  </span>
+                                  <span className="text-[10px] text-[#414844]">
+                                    · {lessonMaxLine} Baris ({lesson.items.length} butir)
+                                  </span>
+                                </div>
+                                <p
+                                  className={`text-xs font-semibold truncate mt-0.5 ${
+                                    isSelectedLesson ? 'text-[#012d1d]' : 'text-[#141b2b]'
+                                  }`}
+                                >
+                                  {lesson.title}
+                                </p>
+                                <p className="text-[10px] text-[#414844]/85 truncate mt-0.5">
+                                  {lesson.focusRule}
+                                </p>
+                              </div>
+                              {isSelectedLesson && (
+                                <span className="material-symbols-outlined text-[18px] text-[#00452c] shrink-0">
+                                  check_circle
+                                </span>
+                              )}
+                            </button>
+                          );
+                        })
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Dropdown 3: Rentang Baris (Start Baris s/d End Baris) */}
+              <div
+                ref={iqroLineRangeDropdownRef}
+                className="relative inline-flex items-center gap-1.5 bg-[#f8f9ff] p-1 rounded-xl border border-[#1b4332]/15 shadow-2xs"
+              >
+                {/* Baris Mulai Dropdown */}
+                <div className="relative">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsIqroVolumeDropdownOpen(false);
+                      setIsIqroLessonDropdownOpen(false);
+                      setOpenIqroLineDropdown((prev) => (prev === 'start' ? null : 'start'));
+                    }}
+                    aria-expanded={openIqroLineDropdown === 'start'}
+                    aria-haspopup="listbox"
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#012d1d] hover:bg-[#053825] border border-[#1b4332]/30 text-xs font-bold text-[#fed488] shadow-xs transition-all cursor-pointer focus:outline-none focus:ring-2 focus:ring-[#00452c]/40"
+                  >
+                    <span className="text-[10px] font-medium text-[#c1ecd4]/80">Baris</span>
+                    <span className="tabular-nums">{effectiveStartIqroLine}</span>
+                    <span
+                      className={`material-symbols-outlined text-[15px] text-[#fed488]/90 transition-transform duration-150 ${
+                        openIqroLineDropdown === 'start' ? 'rotate-180' : ''
+                      }`}
+                    >
+                      expand_more
+                    </span>
+                  </button>
+
+                  {openIqroLineDropdown === 'start' && (
+                    <div
+                      role="listbox"
+                      aria-label="Pilih Baris Awal"
+                      className="absolute left-0 top-[calc(100%+6px)] z-50 w-56 bg-white rounded-2xl border border-[#1b4332]/15 shadow-[0_18px_42px_-12px_rgba(1,45,29,0.24)] overflow-hidden"
+                    >
+                      <div className="px-3 py-2 bg-[#f8f9ff] border-b border-[#1b4332]/10 flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-bold text-[#012d1d]">Baris Mulai</span>
+                        <span className="text-[10px] font-medium text-[#414844]">
+                          1–{iqroMaxLine}
+                        </span>
+                      </div>
+                      <div className="p-2 grid grid-cols-3 gap-1.5">
+                        {Array.from({ length: iqroMaxLine }, (_, i) => i + 1).map((lineNum) => {
+                          const isActive = lineNum === effectiveStartIqroLine;
+                          return (
+                            <button
+                              key={`iqro-start-line-${lineNum}`}
+                              type="button"
+                              role="option"
+                              aria-selected={isActive}
+                              onClick={() => {
+                                handleChangeIqroLineRange(
+                                  lineNum,
+                                  Math.max(lineNum, effectiveEndIqroLine)
+                                );
+                                setOpenIqroLineDropdown(null);
+                              }}
+                              className={`py-1.5 rounded-lg text-xs font-bold tabular-nums transition-colors cursor-pointer ${
+                                isActive
+                                  ? 'bg-[#012d1d] text-[#fed488] shadow-xs'
+                                  : 'bg-[#f8f9ff] text-[#141b2b] hover:bg-[#eff7f3] hover:text-[#00452c]'
+                              }`}
+                            >
+                              Baris {lineNum}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                <span className="text-[11px] text-[#414844] font-semibold px-0.5 select-none">s/d</span>
+
+                {/* Baris Akhir Dropdown */}
+                <div className="relative">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsIqroVolumeDropdownOpen(false);
+                      setIsIqroLessonDropdownOpen(false);
+                      setOpenIqroLineDropdown((prev) => (prev === 'end' ? null : 'end'));
+                    }}
+                    aria-expanded={openIqroLineDropdown === 'end'}
+                    aria-haspopup="listbox"
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#012d1d] hover:bg-[#053825] border border-[#1b4332]/30 text-xs font-bold text-[#fed488] shadow-xs transition-all cursor-pointer focus:outline-none focus:ring-2 focus:ring-[#00452c]/40"
+                  >
+                    <span className="text-[10px] font-medium text-[#c1ecd4]/80">Baris</span>
+                    <span className="tabular-nums">{effectiveEndIqroLine}</span>
+                    <span
+                      className={`material-symbols-outlined text-[15px] text-[#fed488]/90 transition-transform duration-150 ${
+                        openIqroLineDropdown === 'end' ? 'rotate-180' : ''
+                      }`}
+                    >
+                      expand_more
+                    </span>
+                  </button>
+
+                  {openIqroLineDropdown === 'end' && (
+                    <div
+                      role="listbox"
+                      aria-label="Pilih Baris Akhir"
+                      className="absolute left-0 sm:left-auto sm:right-0 top-[calc(100%+6px)] z-50 w-56 bg-white rounded-2xl border border-[#1b4332]/15 shadow-[0_18px_42px_-12px_rgba(1,45,29,0.24)] overflow-hidden"
+                    >
+                      <div className="px-3 py-2 bg-[#f8f9ff] border-b border-[#1b4332]/10 flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-bold text-[#012d1d]">Baris Akhir</span>
+                        <span className="text-[10px] font-medium text-[#414844]">
+                          {effectiveStartIqroLine}–{iqroMaxLine}
+                        </span>
+                      </div>
+                      <div className="p-2 grid grid-cols-3 gap-1.5">
+                        {Array.from(
+                          { length: iqroMaxLine - effectiveStartIqroLine + 1 },
+                          (_, i) => effectiveStartIqroLine + i
+                        ).map((lineNum) => {
+                          const isActive = lineNum === effectiveEndIqroLine;
+                          return (
+                            <button
+                              key={`iqro-end-line-${lineNum}`}
+                              type="button"
+                              role="option"
+                              aria-selected={isActive}
+                              onClick={() => {
+                                handleChangeIqroLineRange(effectiveStartIqroLine, lineNum);
+                                setOpenIqroLineDropdown(null);
+                              }}
+                              className={`py-1.5 rounded-lg text-xs font-bold tabular-nums transition-colors cursor-pointer ${
+                                isActive
+                                  ? 'bg-[#012d1d] text-[#fed488] shadow-xs'
+                                  : 'bg-[#f8f9ff] text-[#141b2b] hover:bg-[#eff7f3] hover:text-[#00452c]'
+                              }`}
+                            >
+                              Baris {lineNum}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {/* Quick Baris Presets + Panduan Latin Toggle */}
+              <div className="flex items-center gap-1 flex-wrap">
+                {iqroMaxLine >= 6 && (
+                  <button
+                    type="button"
+                    onClick={() => handleChangeIqroLineRange(1, 3)}
+                    className={`px-2 py-1 rounded-lg text-[11px] font-bold transition-colors cursor-pointer ${
+                      effectiveStartIqroLine === 1 && effectiveEndIqroLine === 3
+                        ? 'bg-[#00452c] text-white'
+                        : 'bg-[#f1f3ff] text-[#012d1d] hover:bg-[#e9edff]'
+                    }`}
+                  >
+                    Baris 1–3
+                  </button>
+                )}
+                {iqroMaxLine > 1 && (
+                  <button
+                    type="button"
+                    onClick={() => handleChangeIqroLineRange(1, iqroMaxLine)}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition-colors cursor-pointer ${
+                      effectiveStartIqroLine === 1 && effectiveEndIqroLine === iqroMaxLine
+                        ? 'bg-[#00452c] text-white'
+                        : 'bg-[#f1f3ff] text-[#012d1d] hover:bg-[#e9edff]'
+                    }`}
+                  >
+                    Semua ({iqroMaxLine} Baris)
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <span className="text-[11px] font-bold text-[#00452c] bg-[#c1ecd4]/60 px-2.5 py-1 rounded-full">
+              {currentIqroLesson.volumeTitle} · {currentIqroLesson.pageLabel} ·{' '}
+              {effectiveStartIqroLine === effectiveEndIqroLine
+                ? `Baris ${effectiveStartIqroLine}`
+                : `Baris ${effectiveStartIqroLine}–${effectiveEndIqroLine}`}{' '}
+              · {currentAyah.words.length} butir
+            </span>
+          </div>
+        </div>
+      ) : (
+        /* Compact Surah & Ayah Range Selection Bar */
+        <div className="bg-white rounded-2xl p-3.5 sm:p-4 shadow-sm border border-[#1b4332]/10 space-y-3">
         {/* Custom Elegant 114-Surah Selector Dropdown */}
         <div className="relative" ref={surahDropdownRef}>
           <button
@@ -3288,86 +4128,165 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
           </span>
         </div>
       </div>
+      )}
 
-      {/* Main Target Ayah & Recitation Input Card */}
+      {/* Main Target Ayah / Iqro & Recitation Input Card */}
       <section className="bg-white rounded-2xl p-4 sm:p-5 shadow-sm border border-[#1b4332]/10 space-y-4">
-        {/* Header: Audio Qari Reference */}
-        <div className="flex items-center justify-end gap-2 flex-wrap pb-3 border-b border-[#f1f3ff]">
-
-          <button
-            type="button"
-            onClick={handleToggleSheikh}
-            className={`inline-flex items-center gap-1.5 text-xs font-semibold px-3 py-1.5 rounded-full transition-all cursor-pointer ${
-              isPlayingSheikh
-                ? 'bg-[#00452c] text-white shadow-xs'
-                : 'bg-[#f1f3ff] text-[#012d1d] hover:bg-[#e9edff]'
-            }`}
-          >
-            <span className="material-symbols-outlined text-[16px]">
-              {isPlayingSheikh ? 'pause_circle' : 'volume_up'}
-            </span>
-            <span>{isPlayingSheikh ? 'Jeda Qari' : 'Contoh Qari'}</span>
-          </button>
-        </div>
-
-        {/* Target Ayah Arabic Text */}
-        <div className="py-2 text-right space-y-3" dir="rtl">
-          {currentAyah.surahNumber !== 1 && currentAyah.surahNumber !== 9 && effectiveStartAyah === 1 && (
-            <div className="text-center pb-2 border-b border-[#f1f3ff]">
-              <span className="font-amiri text-xl sm:text-2xl text-[#00452c]">
-                بِسْمِ ٱللَّهِ ٱلرَّحْمَٰنِ ٱلرَّحِيمِ
-              </span>
+        {/* Header: Audio Reference */}
+        <div className="flex items-center justify-between gap-2 flex-wrap pb-3 border-b border-[#f1f3ff]">
+          {activeStudyMode === 'iqro' ? (
+            <div className="text-xs font-bold text-[#012d1d]">
+              {currentIqroLesson.volumeTitle} · {currentIqroLesson.pageLabel}
             </div>
+          ) : (
+            <div />
           )}
 
-          <p className="font-amiri text-2xl sm:text-3xl text-[#141b2b] tracking-wide flex flex-wrap justify-start items-center gap-y-3.5 gap-x-2 leading-[56px]">
-            {currentAyah.words.map((w, idx) => {
-              const evalItem = isEvaluated && evaluationJson ? evaluationJson.detail_kata[idx] : null;
-              const isSelected = isEvaluated && selectedWord?.id === w.id;
-
-              const statusStyle = !evalItem
-                ? 'text-[#141b2b]'
-                : evalItem.status === 'benar'
-                ? 'bg-[#c1ecd4]/60 text-[#00452c] px-2 py-0.5 rounded-xl border border-[#00452c]/20 cursor-pointer'
-                : evalItem.status === 'terlewat'
-                ? 'bg-[#fed488]/70 text-[#785a1a] px-2 py-0.5 rounded-xl border border-[#775a19]/30 cursor-pointer'
-                : 'bg-[#ffdad6]/80 text-[#ba1a1a] px-2 py-0.5 rounded-xl border border-[#ba1a1a]/30 cursor-pointer';
-
-              const currentVerseNum = w.ayahNumber || 1;
-              const nextWord = currentAyah.words[idx + 1];
-              const isEndOfVerse = !nextWord || (nextWord.ayahNumber || 1) !== currentVerseNum;
-
-              return (
-                <React.Fragment key={w.id}>
-                  <span
-                    onClick={() => {
-                      if (isEvaluated) {
-                        setSelectedWord((prev) =>
-                          prev?.id === w.id ? null : evaluatedWords[idx] || w
-                        );
-                      }
-                    }}
-                    className={`inline-block transition-all font-amiri ${statusStyle} ${
-                      isSelected ? 'ring-2 ring-[#00452c] scale-105' : ''
-                    }`}
-                  >
-                    {w.arabic}
-                  </span>
-                  {isEndOfVerse && (
-                    <span className="inline-flex items-center justify-center min-w-8 h-8 px-1.5 rounded-full bg-[#e9edff] text-[#012d1d] font-bold text-xs select-none mx-0.5">
-                      ۝{currentVerseNum}
-                    </span>
-                  )}
-                </React.Fragment>
-              );
-            })}
-          </p>
+          {activeStudyMode !== 'iqro' && (
+            <button
+              type="button"
+              onClick={handleToggleSheikh}
+              className={`inline-flex items-center gap-1.5 text-xs font-semibold px-3 py-1.5 rounded-full transition-all cursor-pointer ${
+                isPlayingSheikh
+                  ? 'bg-[#00452c] text-white shadow-xs'
+                  : 'bg-[#f1f3ff] text-[#012d1d] hover:bg-[#e9edff]'
+              }`}
+            >
+              <span className="material-symbols-outlined text-[16px]">
+                {isPlayingSheikh ? 'pause_circle' : 'volume_up'}
+              </span>
+              <span>
+                {isPlayingSheikh ? 'Jeda Qari' : 'Contoh Qari'}
+              </span>
+            </button>
+          )}
         </div>
 
-        {/* Translation */}
-        <p className="text-xs text-[#414844] italic border-t border-[#f1f3ff] pt-2.5 leading-relaxed max-h-28 overflow-y-auto">
-          &quot;{currentAyah.translation}&quot;
-        </p>
+        {/* Target Arabic Text (Iqro Baris-grouped Tiles OR Quran Ayah Flow) */}
+        {activeStudyMode === 'iqro' ? (
+          <div className="py-1 space-y-3">
+            {(currentAyah.ayahs || []).map((lineGroup) => {
+              const lineWords = currentAyah.words
+                .map((word, globalIdx) => ({ word, globalIdx }))
+                .filter(({ word }) => (word.ayahNumber || 1) === lineGroup.numberInSurah);
+
+              return (
+                <div
+                  key={`iqro-line-${currentIqroLesson.id}-${lineGroup.numberInSurah}`}
+                  className="p-3 rounded-2xl bg-[#f8f9ff] border border-[#1b4332]/10 space-y-2"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-bold text-[#00452c] bg-[#c1ecd4]/60 px-2 py-0.5 rounded-md">
+                      Baris {lineGroup.numberInSurah}
+                    </span>
+                    <span className="text-[10px] text-[#414844]">
+                      Baca berurutan dari kanan ke kiri →
+                    </span>
+                  </div>
+
+                  <div className="flex flex-wrap justify-start gap-2.5 sm:gap-3 pt-1" dir="rtl">
+                    {lineWords.map(({ word: w, globalIdx }) => {
+                      const evalItem =
+                        isEvaluated && evaluationJson ? evaluationJson.detail_kata[globalIdx] : null;
+                      const isSelected = isEvaluated && selectedWord?.id === w.id;
+
+                      const tileStyle = !evalItem
+                        ? 'bg-white border-[#1b4332]/15 text-[#141b2b] hover:border-[#00452c]/50 hover:bg-[#eff7f3]'
+                        : evalItem.status === 'benar'
+                        ? 'bg-[#c1ecd4]/65 border-[#00452c]/30 text-[#00452c]'
+                        : evalItem.status === 'terlewat'
+                        ? 'bg-[#fed488]/65 border-[#775a19]/35 text-[#785a1a]'
+                        : 'bg-[#ffdad6]/80 border-[#ba1a1a]/35 text-[#ba1a1a]';
+
+                      return (
+                        <button
+                          key={w.id}
+                          type="button"
+                          onClick={() => {
+                            handlePlayIsolatedPhonetic(w);
+                            if (isEvaluated) {
+                              setSelectedWord((prev) =>
+                                prev?.id === w.id ? null : evaluatedWords[globalIdx] || w
+                              );
+                            }
+                          }}
+                          className={`min-w-[68px] sm:min-w-[82px] px-3 py-2.5 rounded-xl border transition-all flex flex-col items-center justify-center gap-1 cursor-pointer ${tileStyle} ${
+                            isSelected ? 'ring-2 ring-[#00452c] scale-105' : ''
+                          }`}
+                          title={w.audioHint || w.transliteration}
+                        >
+                          <span className="font-amiri text-3xl sm:text-4xl leading-snug">
+                            {w.arabic}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        ) : (
+          <div className="py-2 text-right space-y-3" dir="rtl">
+            {currentAyah.surahNumber !== 1 && currentAyah.surahNumber !== 9 && effectiveStartAyah === 1 && (
+              <div className="text-center pb-2 border-b border-[#f1f3ff]">
+                <span className="font-amiri text-xl sm:text-2xl text-[#00452c]">
+                  بِسْمِ ٱللَّهِ ٱلرَّحْمَٰنِ ٱلرَّحِيمِ
+                </span>
+              </div>
+            )}
+
+            <p className="font-amiri text-2xl sm:text-3xl text-[#141b2b] tracking-wide flex flex-wrap justify-start items-center gap-y-3.5 gap-x-2 leading-[56px]">
+              {currentAyah.words.map((w, idx) => {
+                const evalItem = isEvaluated && evaluationJson ? evaluationJson.detail_kata[idx] : null;
+                const isSelected = isEvaluated && selectedWord?.id === w.id;
+
+                const statusStyle = !evalItem
+                  ? 'text-[#141b2b]'
+                  : evalItem.status === 'benar'
+                  ? 'bg-[#c1ecd4]/60 text-[#00452c] px-2 py-0.5 rounded-xl border border-[#00452c]/20 cursor-pointer'
+                  : evalItem.status === 'terlewat'
+                  ? 'bg-[#fed488]/70 text-[#785a1a] px-2 py-0.5 rounded-xl border border-[#775a19]/30 cursor-pointer'
+                  : 'bg-[#ffdad6]/80 text-[#ba1a1a] px-2 py-0.5 rounded-xl border border-[#ba1a1a]/30 cursor-pointer';
+
+                const currentVerseNum = w.ayahNumber || 1;
+                const nextWord = currentAyah.words[idx + 1];
+                const isEndOfVerse = !nextWord || (nextWord.ayahNumber || 1) !== currentVerseNum;
+
+                return (
+                  <React.Fragment key={w.id}>
+                    <span
+                      onClick={() => {
+                        if (isEvaluated) {
+                          setSelectedWord((prev) =>
+                            prev?.id === w.id ? null : evaluatedWords[idx] || w
+                          );
+                        }
+                      }}
+                      className={`inline-block transition-all font-amiri ${statusStyle} ${
+                        isSelected ? 'ring-2 ring-[#00452c] scale-105' : ''
+                      }`}
+                    >
+                      {w.arabic}
+                    </span>
+                    {isEndOfVerse && (
+                      <span className="inline-flex items-center justify-center min-w-8 h-8 px-1.5 rounded-full bg-[#e9edff] text-[#012d1d] font-bold text-xs select-none mx-0.5">
+                        ۝{currentVerseNum}
+                      </span>
+                    )}
+                  </React.Fragment>
+                );
+              })}
+            </p>
+          </div>
+        )}
+
+        {/* Translation (Quran mode only) */}
+        {activeStudyMode !== 'iqro' && (
+          <p className="text-xs text-[#414844] italic border-t border-[#f1f3ff] pt-2.5 leading-relaxed max-h-28 overflow-y-auto">
+            {`"${currentAyah.translation}"`}
+          </p>
+        )}
 
         {/* Microphone Recording Bar */}
         <div className="p-3.5 sm:p-4 rounded-2xl bg-[#f8f9ff] border border-[#00452c]/15 space-y-2.5">
@@ -3422,7 +4341,11 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
               {isRecording
                 ? liveVoiceDetected
                   ? 'Suara Anda terdengar — terus lanjutkan bacaan...'
+                  : activeStudyMode === 'iqro'
+                  ? 'Menunggu suara... Silakan mulai membaca materi Iqro'
                   : 'Menunggu suara... Silakan mulai membaca ayat'
+                : activeStudyMode === 'iqro'
+                ? 'Tekan tombol mikrofon lalu bacalah butir Iqro di atas secara berurutan'
                 : 'Tekan tombol mikrofon lalu bacalah ayat di atas'}
             </span>
           </div>
@@ -3571,6 +4494,20 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
           ) : (
             evaluationJson && (
               <>
+                {evalModeNotice && (
+                  <div className="p-3 rounded-xl bg-[#fff8ec] border border-[#fed488] flex items-start gap-2.5">
+                    <span className="material-symbols-outlined text-[18px] text-[#785a1a] shrink-0 mt-0.5">
+                      info
+                    </span>
+                    <div className="text-xs text-[#414844] leading-relaxed">
+                      <span className="font-bold text-[#785a1a] block">
+                        Menggunakan Mesin Suara Cadangan Otomatis
+                      </span>
+                      <span>{evalModeNotice}</span>
+                    </div>
+                  </div>
+                )}
+
                 {/* Top Summary Bar: Skor Akurasi & Status Kelulusan */}
                 <div className="flex items-center justify-between gap-3 flex-wrap pb-3 border-b border-[#f1f3ff]">
                   <div className="flex items-center gap-3">
@@ -3603,7 +4540,8 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
                         {
                           evaluationJson.detail_kata.filter((d) => d.status === 'benar').length
                         }{' '}
-                        dari {evaluationJson.detail_kata.length} kata sesuai target (Batas kelulusan: 85%)
+                        dari {evaluationJson.detail_kata.length}{' '}
+                        {activeStudyMode === 'iqro' ? 'butir Iqro' : 'kata'} sesuai target (Batas kelulusan: 85%)
                       </p>
                     </div>
                   </div>
@@ -3627,11 +4565,11 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
                   </div>
                 </div>
 
-                {/* 4-Metric Score Breakdown: Skor Akurasi, Skor Tajwid, Makharijul Huruf, Kelancaran */}
+                {/* 4-Metric Score Breakdown: Skor Akurasi, Skor Tajwid/Kaidah, Makharijul Huruf, Kelancaran */}
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
                   <div className="p-2.5 rounded-xl bg-[#f8f9ff] border border-[#1b4332]/10">
                     <span className="text-[10px] font-bold text-[#414844] uppercase">
-                      Akurasi Kata
+                      {activeStudyMode === 'iqro' ? 'Akurasi Butir' : 'Akurasi Kata'}
                     </span>
                     <div className="text-base font-bold text-[#012d1d] mt-0.5">
                       {evaluationJson.skor_akurasi}%
@@ -3639,7 +4577,7 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
                   </div>
                   <div className="p-2.5 rounded-xl bg-[#c1ecd4]/35 border border-[#00452c]/20">
                     <span className="text-[10px] font-bold text-[#00452c] uppercase">
-                      Kaidah Tajwid
+                      {activeStudyMode === 'iqro' ? 'Kaidah & Harakat' : 'Kaidah Tajwid'}
                     </span>
                     <div className="text-base font-bold text-[#00452c] mt-0.5">
                       {tajweedScore}%
@@ -3655,7 +4593,7 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
                   </div>
                   <div className="p-2.5 rounded-xl bg-[#f8f9ff] border border-[#1b4332]/10">
                     <span className="text-[10px] font-bold text-[#414844] uppercase">
-                      Kelancaran (Tartil)
+                      {activeStudyMode === 'iqro' ? 'Kelancaran' : 'Kelancaran (Tartil)'}
                     </span>
                     <div className="text-base font-bold text-[#012d1d] mt-0.5">
                       {fluencyScore}%
@@ -3667,7 +4605,10 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
                 <div className="flex items-center justify-between gap-2 flex-wrap">
                   <div className="flex items-center gap-1.5">
                     {[
-                      { key: 'all' as const, label: `Semua Kata (${evaluationJson.detail_kata.length})` },
+                      {
+                        key: 'all' as const,
+                        label: `Semua ${activeStudyMode === 'iqro' ? 'Butir' : 'Kata'} (${evaluationJson.detail_kata.length})`
+                      },
                       {
                         key: 'needs-correction' as const,
                         label: `Perlu Koreksi (${evaluationJson.detail_kata.filter((d) => d.status !== 'benar').length})`
@@ -3692,7 +4633,7 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
                     ))}
                   </div>
                   <span className="text-[11px] text-[#414844]">
-                    Klik kata untuk mendengar &amp; melihat detail koreksi
+                    Klik {activeStudyMode === 'iqro' ? 'butir' : 'kata'} untuk mendengar &amp; melihat detail koreksi
                   </span>
                 </div>
 
@@ -3715,10 +4656,10 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
                               task_alt
                             </span>
                             <p className="text-xs font-semibold text-[#141b2b]">
-                              Tidak ada kata pada kategori filter ini
+                              Tidak ada {activeStudyMode === 'iqro' ? 'butir' : 'kata'} pada kategori filter ini
                             </p>
                             <p className="text-[11px] text-[#414844]">
-                              Pilih filter &quot;Semua Kata&quot; untuk melihat seluruh rincian ayat.
+                              Pilih filter &quot;Semua {activeStudyMode === 'iqro' ? 'Butir' : 'Kata'}&quot; untuk melihat seluruh rincian.
                             </p>
                           </div>
                         );
@@ -3764,6 +4705,7 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
                                   type="button"
                                   onClick={() => {
                                     if (targetWordObj) {
+                                      handlePlayIsolatedPhonetic(targetWordObj);
                                       setSelectedWord((prev) =>
                                         prev?.id === targetWordObj.id ? null : targetWordObj
                                       );
@@ -3798,11 +4740,11 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
                                     </span>
                                   </div>
 
-                                  {/* Kata Target vs Kata Terbaca */}
+                                  {/* Kata / Butir Target vs Terbaca */}
                                   <div className="grid grid-cols-2 gap-2">
                                     <div className="rounded-lg bg-[#f8f9ff] border border-[#1b4332]/10 px-2.5 py-2">
                                       <span className="block text-[10px] font-semibold uppercase tracking-wide text-[#414844]">
-                                        Kata Target
+                                        {activeStudyMode === 'iqro' ? 'Butir Target' : 'Kata Target'}
                                       </span>
                                       <p
                                         className="font-amiri text-xl leading-relaxed text-[#012d1d] text-right mt-0.5"
@@ -3813,7 +4755,7 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
                                     </div>
                                     <div className={`rounded-lg border px-2.5 py-2 ${statusMeta.readBoxClass}`}>
                                       <span className="block text-[10px] font-semibold uppercase tracking-wide text-[#414844]">
-                                        Kata Terbaca
+                                        {activeStudyMode === 'iqro' ? 'Suara Terbaca' : 'Kata Terbaca'}
                                       </span>
                                       {item.kata_terbaca === '-' ? (
                                         <p className="text-xs font-semibold text-[#785a1a] mt-2 text-right">
@@ -3833,7 +4775,7 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
                                   {/* Deteksi Hukum Tajwid */}
                                   <div className="space-y-1">
                                     <span className="block text-[10px] font-bold uppercase tracking-wide text-[#414844]">
-                                      Deteksi Hukum Tajwid
+                                      {activeStudyMode === 'iqro' ? 'Fokus Kaidah Iqro' : 'Deteksi Hukum Tajwid'}
                                     </span>
                                     {tajwidRules.length > 0 ? (
                                       <div className="flex flex-wrap gap-1.5">
@@ -3849,7 +4791,7 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
                                       </div>
                                     ) : (
                                       <p className="text-xs text-[#414844]">
-                                        {item.hukum_tajwid || 'Makhraj & Tartil Dasar'}
+                                        {targetWordObj?.tajweedRuleName || item.hukum_tajwid || 'Makhraj & Tartil Dasar'}
                                       </p>
                                     )}
                                   </div>
@@ -3865,7 +4807,7 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
                                       </p>
                                     ) : (
                                       <p className="text-xs text-[#00452c] font-medium leading-relaxed">
-                                        Lafaz &amp; kaidah {item.hukum_tajwid || 'tajwid'} sudah tepat
+                                        Pelafalan &amp; kaidah {targetWordObj?.tajweedRuleName || item.hukum_tajwid || 'bacaan'} sudah tepat
                                       </p>
                                     )}
                                   </div>
@@ -3880,9 +4822,15 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
                               <thead className="sticky top-0 z-10">
                                 <tr className="bg-[#f8f9ff] text-[#414844] border-b border-[#1b4332]/10 text-[11px]">
                                   <th className="py-2.5 px-3 font-bold w-10">#</th>
-                                  <th className="py-2.5 px-3 font-bold text-right">Kata Target</th>
-                                  <th className="py-2.5 px-3 font-bold text-right">Kata Terbaca</th>
-                                  <th className="py-2.5 px-3 font-bold">Deteksi Hukum Tajwid</th>
+                                  <th className="py-2.5 px-3 font-bold text-right">
+                                    {activeStudyMode === 'iqro' ? 'Butir Target' : 'Kata Target'}
+                                  </th>
+                                  <th className="py-2.5 px-3 font-bold text-right">
+                                    {activeStudyMode === 'iqro' ? 'Suara Terbaca' : 'Kata Terbaca'}
+                                  </th>
+                                  <th className="py-2.5 px-3 font-bold">
+                                    {activeStudyMode === 'iqro' ? 'Fokus Kaidah Iqro' : 'Deteksi Hukum Tajwid'}
+                                  </th>
                                   <th className="py-2.5 px-3 font-bold">Status</th>
                                   <th className="py-2.5 px-3 font-bold">Evaluasi Tajwid &amp; Makhraj</th>
                                 </tr>
@@ -3898,6 +4846,7 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
                                       key={`${item.kata_target}-${idx}`}
                                       onClick={() => {
                                         if (targetWordObj) {
+                                          handlePlayIsolatedPhonetic(targetWordObj);
                                           setSelectedWord((prev) =>
                                             prev?.id === targetWordObj.id ? null : targetWordObj
                                           );
