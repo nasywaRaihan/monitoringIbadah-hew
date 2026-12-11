@@ -150,6 +150,11 @@ export interface ReciterProfile {
   monthlyXpHistory?: Record<string, number>;
   currentActivity: string;
   lastActive: string;
+  phone?: string;
+  gender?: 'L' | 'P';
+  halaqah?: string;
+  halaqahCode?: string;
+  role?: 'member' | 'admin';
 }
 
 export interface DailyTaskCompletionRecord {
@@ -179,6 +184,7 @@ export interface ActiveUser {
   lifetimeXp?: number;
   yearlyXpHistory?: Record<string, number>;
   monthlyXpHistory?: Record<string, number>;
+  lastScoreDecrementAt?: string;
   streakDays: number;
   lastActiveDate?: string;
   streakResetDate?: string;

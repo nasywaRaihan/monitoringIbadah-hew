@@ -99,6 +99,20 @@ function hasPriorYearsInMonthlyRecord(
   });
 }
 
+function getCurrentYearMonthlyXpSum(
+  monthlyRecord: Record<string, number>,
+  currentYear: number
+): number {
+  const prefix = `${currentYear}-`;
+  let sum = 0;
+  Object.entries(monthlyRecord).forEach(([mk, xp]) => {
+    if (mk.startsWith(prefix) && Number(xp) > 0) {
+      sum += Number(xp);
+    }
+  });
+  return roundXp(sum);
+}
+
 function inferLegacyScoreYear(user: ActiveUser, currentYear: number): number {
   if (typeof user.scoreYear === 'number' && user.scoreYear >= 2020 && user.scoreYear <= 2100) {
     return user.scoreYear;
@@ -214,10 +228,12 @@ export function ensureUserYearlyScoreCycle(
   }
 
   // Case 2: Same calendar year (trackedYear >= currentYear)
-  const resolvedCurrentXp =
-    user.scoreYear === currentYear
+  const monthlyCurrentYearSum = getCurrentYearMonthlyXpSum(existingMonthly, currentYear);
+  const resolvedCurrentXp = user.lastScoreDecrementAt
+    ? user.scoreYear === currentYear
       ? rawTotalXp
-      : Math.max(rawTotalXp, existingYearly[currentYearKey] || 0);
+      : Math.max(rawTotalXp, existingYearly[currentYearKey] || 0)
+    : Math.max(rawTotalXp, existingYearly[currentYearKey] || 0, monthlyCurrentYearSum);
 
   const nextYearly: Record<string, number> = {
     ...existingYearly,
@@ -237,6 +253,7 @@ export function ensureUserYearlyScoreCycle(
     : resolvedCurrentXp;
 
   const needsNormalization =
+    user.totalXp !== resolvedCurrentXp ||
     user.scoreYear !== currentYear ||
     user.lifetimeXp !== nextLifetime ||
     (user.yearlyXpHistory?.[currentYearKey] ?? -1) !== resolvedCurrentXp;
@@ -343,19 +360,26 @@ export function mergeUserScoreFields(
   const sYearly = sanitizeNumberRecord(sNorm.yearlyXpHistory);
   const mergedYearly: Record<string, number> = {};
 
+  const pDecrementAt = primary.lastScoreDecrementAt || '';
+  const sDecrementAt = secondary.lastScoreDecrementAt || '';
+  const allowPrimaryLower =
+    preferPrimary &&
+    typeof pNorm.totalXp === 'number' &&
+    Boolean(pDecrementAt) &&
+    pDecrementAt > sDecrementAt;
+
   const allYears = new Set([...Object.keys(sYearly), ...Object.keys(pYearly)]);
   allYears.forEach((yr) => {
-    if (yr === currentYearKey && preferPrimary && typeof pNorm.totalXp === 'number') {
+    if (yr === currentYearKey && allowPrimaryLower) {
       mergedYearly[yr] = roundXp(pNorm.totalXp);
     } else {
       mergedYearly[yr] = Math.max(sYearly[yr] || 0, pYearly[yr] || 0);
     }
   });
 
-  const resolvedTotalXp =
-    preferPrimary && typeof pNorm.totalXp === 'number'
-      ? roundXp(pNorm.totalXp)
-      : Math.max(pNorm.totalXp || 0, sNorm.totalXp || 0);
+  const resolvedTotalXp = allowPrimaryLower
+    ? roundXp(pNorm.totalXp)
+    : Math.max(pNorm.totalXp || 0, sNorm.totalXp || 0);
 
   mergedYearly[currentYearKey] = resolvedTotalXp;
 
@@ -363,8 +387,13 @@ export function mergeUserScoreFields(
   const sMonthly = sanitizeNumberRecord(sNorm.monthlyXpHistory);
   const mergedMonthly: Record<string, number> = {};
   const allMonths = new Set([...Object.keys(sMonthly), ...Object.keys(pMonthly)]);
+  const activeMonthKey = getCurrentYearMonthKey(now);
   allMonths.forEach((mk) => {
-    mergedMonthly[mk] = Math.max(sMonthly[mk] || 0, pMonthly[mk] || 0);
+    if (allowPrimaryLower && mk === activeMonthKey && pMonthly[mk] !== undefined) {
+      mergedMonthly[mk] = roundXp(pMonthly[mk]);
+    } else {
+      mergedMonthly[mk] = Math.max(sMonthly[mk] || 0, pMonthly[mk] || 0);
+    }
   });
 
   const hasPriorArchive =

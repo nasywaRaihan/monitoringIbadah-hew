@@ -54,7 +54,7 @@ import {
 } from '../services/directiveLifecycle';
 import { SecuritySettingsModal } from './SecuritySettingsModal';
 import { getUstadzPinsMap, addSecurityAuditLog } from '../services/securityService';
-import { getUstadzTitle, formatSupervisorDisplayName, isMemberUnderUstadzah } from '../services/ustadzTitle';
+import { getUstadzTitle, formatSupervisorDisplayName, inferUstadzGender, isMemberUnderUstadzah } from '../services/ustadzTitle';
 import { HalaqahAnalyticsChart } from './HalaqahAnalyticsChart';
 import {
   ensureUserYearlyScoreCycle,
@@ -96,6 +96,17 @@ interface HQAdminScreenProps {
   }) => void;
   onDeleteSantri?: (studentId: string) => void;
   onUpdateUserHalaqah?: (studentId: string, newHalaqah: string, newHalaqahCode?: string) => void;
+  onUpdateUserProfile?: (payload: {
+    id: string;
+    role: 'member' | 'admin';
+    name: string;
+    halaqah?: string;
+    halaqahCode?: string;
+    phone?: string;
+    gender?: 'L' | 'P';
+    previousName?: string;
+    previousHalaqah?: string;
+  }) => Promise<boolean> | boolean | void;
   onRenameHalaqahForAll?: (oldName: string, newName: string, newCode?: string) => void;
   ibadahDirectives?: IbadahDirective[];
   attendanceSessions?: HalaqahAttendanceSession[];
@@ -119,6 +130,7 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
   onRegisterSantri,
   onDeleteSantri,
   onUpdateUserHalaqah,
+  onUpdateUserProfile,
   onRenameHalaqahForAll,
   ibadahDirectives,
   attendanceSessions,
@@ -741,6 +753,7 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
     if (onDeleteSantri) {
       onDeleteSantri(student.id);
     }
+    setIsEditingPerson(false);
     setSelectedStudentDetail(null);
     setDeletingStudentTarget(null);
     onShowToast(`Data Karyawan "${student.name}" berhasil dihapus dari sistem.`);
@@ -943,6 +956,175 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
   const [deptHxTab, setDeptHxTab] = useState<'halaqah' | 'students' | 'ustadz' | 'presensi' | 'amalan-paten' | 'tugas-ustadz' | 'statistik'>('halaqah');
   const [ustadzSearchQuery, setUstadzSearchQuery] = useState<string>('');
   const [selectedStudentDetail, setSelectedStudentDetail] = useState<any | null>(null);
+  const [isEditingPerson, setIsEditingPerson] = useState<boolean>(false);
+  const [editPersonName, setEditPersonName] = useState<string>('');
+  const [editPersonGender, setEditPersonGender] = useState<'L' | 'P'>('L');
+  const [editPersonPhone, setEditPersonPhone] = useState<string>('');
+  const [editPersonHalaqah, setEditPersonHalaqah] = useState<string>('Tanpa Halaqah');
+  const [isSavingPersonEdit, setIsSavingPersonEdit] = useState<boolean>(false);
+
+  const populatePersonEditFields = (person: any) => {
+    if (!person) return;
+    const personRole: 'member' | 'admin' = person.role === 'admin' ? 'admin' : 'member';
+    const rawDisplay = (person.rawName || person.name || '').trim();
+    const cleanInputForAdmin = rawDisplay
+      .replace(/^(ustadz\/ah|ustadzah|ustadz|ustz\.?|ust\.?)\s+/i, '')
+      .trim();
+    const resolvedGender: 'L' | 'P' =
+      person.gender === 'L' || person.gender === 'P'
+        ? person.gender
+        : inferUstadzGender(
+            personRole === 'admin' ? rawDisplay : person.supervisor || rawDisplay
+          ) || 'L';
+
+    setEditPersonName(personRole === 'admin' ? cleanInputForAdmin || rawDisplay : rawDisplay);
+    setEditPersonGender(resolvedGender);
+    setEditPersonPhone(person.phone || '');
+    const currentGroup = (person.halaqah || person.group || 'Tanpa Halaqah').trim();
+    setEditPersonHalaqah(
+      !currentGroup || currentGroup === 'Belum Ada Halaqah' ? 'Tanpa Halaqah' : currentGroup
+    );
+  };
+
+  const openPersonDetailModal = (person: any, startInEditMode = false) => {
+    setSelectedStudentDetail(person);
+    if (startInEditMode) {
+      populatePersonEditFields(person);
+      setIsEditingPerson(true);
+    } else {
+      setIsEditingPerson(false);
+    }
+  };
+
+  const handleSavePersonEdit = async () => {
+    if (!selectedStudentDetail) return;
+    const personRole: 'member' | 'admin' =
+      selectedStudentDetail.role === 'admin' ? 'admin' : 'member';
+    const cleanInput = editPersonName.trim().replace(/\s+/g, ' ');
+    if (!cleanInput) {
+      onShowToast('Nama lengkap tidak boleh kosong');
+      return;
+    }
+
+    const formattedFinalName =
+      personRole === 'admin'
+        ? formatSupervisorDisplayName(cleanInput, editPersonGender)
+        : cleanInput;
+
+    const targetHalaqah =
+      !editPersonHalaqah ||
+      editPersonHalaqah === 'Tanpa Halaqah' ||
+      editPersonHalaqah === 'Belum Ada Halaqah'
+        ? 'Tanpa Halaqah'
+        : editPersonHalaqah;
+    const matchedPreset =
+      targetHalaqah !== 'Tanpa Halaqah'
+        ? allHalaqahPresets.find(
+            (p) => p.name.trim().toLowerCase() === targetHalaqah.trim().toLowerCase()
+          )
+        : undefined;
+    const targetCode = targetHalaqah === 'Tanpa Halaqah' ? '-' : matchedPreset?.code || 'HX-001';
+
+    setIsSavingPersonEdit(true);
+    try {
+      let ok = true;
+      if (onUpdateUserProfile) {
+        const res = await onUpdateUserProfile({
+          id: selectedStudentDetail.id,
+          role: personRole,
+          name: cleanInput,
+          halaqah: targetHalaqah,
+          halaqahCode: targetCode,
+          phone: editPersonPhone.trim(),
+          gender: editPersonGender,
+          previousName: selectedStudentDetail.rawName || selectedStudentDetail.name,
+          previousHalaqah: selectedStudentDetail.halaqah || selectedStudentDetail.group
+        });
+        if (res === false) ok = false;
+      }
+
+      if (!ok) {
+        return;
+      }
+
+      // Update local overrides/fallback lists immediately
+      setUserHalaqahOverrides((prev) => {
+        if (prev[selectedStudentDetail.id] === undefined) return prev;
+        const next = { ...prev };
+        delete next[selectedStudentDetail.id];
+        return next;
+      });
+
+      setReciters((prev) =>
+        prev.map((r) =>
+          r.id === selectedStudentDetail.id || r.name === selectedStudentDetail.name
+            ? {
+                ...r,
+                name: formattedFinalName,
+                group: targetHalaqah,
+                halaqah: targetHalaqah,
+                halaqahCode: targetCode,
+                phone: editPersonPhone.trim(),
+                gender: editPersonGender,
+                ...(matchedPreset?.supervisor
+                  ? { supervisor: formatSupervisorDisplayName(matchedPreset.supervisor) }
+                  : {})
+              }
+            : r
+        )
+      );
+
+      if (personRole === 'admin') {
+        const prevNameLower = (selectedStudentDetail.rawName || selectedStudentDetail.name || '')
+          .trim()
+          .toLowerCase();
+        const prevHalaqahLower = (selectedStudentDetail.halaqah || '').trim().toLowerCase();
+        setHalaqahList((prev) =>
+          prev.map((h) => {
+            const hNameLower = (h.name || '').trim().toLowerCase();
+            if (targetHalaqah !== 'Tanpa Halaqah' && hNameLower === targetHalaqah.toLowerCase()) {
+              return { ...h, supervisor: formattedFinalName };
+            }
+            if (
+              prevHalaqahLower &&
+              hNameLower === prevHalaqahLower &&
+              prevHalaqahLower !== targetHalaqah.toLowerCase() &&
+              (!prevNameLower || (h.supervisor || '').trim().toLowerCase() === prevNameLower)
+            ) {
+              return { ...h, supervisor: 'Ustadz/ah Pembimbing' };
+            }
+            return h;
+          })
+        );
+      }
+
+      setSelectedStudentDetail((prev: any) =>
+        prev
+          ? {
+              ...prev,
+              name: formattedFinalName,
+              rawName: personRole === 'admin' ? formattedFinalName : prev.rawName,
+              title: personRole === 'admin' ? getUstadzTitle(formattedFinalName, editPersonGender) : prev.title,
+              gender: editPersonGender,
+              phone: editPersonPhone.trim(),
+              halaqah: targetHalaqah,
+              group: targetHalaqah,
+              code: targetCode,
+              halaqahCode: targetCode,
+              supervisor:
+                personRole === 'admin'
+                  ? formattedFinalName
+                  : targetHalaqah === 'Tanpa Halaqah'
+                  ? 'Ustadz/ah Pembimbing'
+                  : formatSupervisorDisplayName(matchedPreset?.supervisor || prev.supervisor)
+            }
+          : null
+      );
+      setIsEditingPerson(false);
+    } finally {
+      setIsSavingPersonEdit(false);
+    }
+  };
 
   // Rekap Presensi Dept HX states
   const activeAttendanceSessions = useMemo(() => {
@@ -1408,6 +1590,7 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
             name: u.name,
             avatar: u.avatar,
             halaqah: assignedHalaqah,
+            halaqahCode: u.halaqahCode || '',
             totalXp: normalizedUser.totalXp,
             scoreYear: normalizedUser.scoreYear,
             lifetimeXp: getUserLifetimeXp(normalizedUser, activeAttendanceSessions),
@@ -1416,6 +1599,7 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
             streakDays: u.streakDays || 0,
             tajweedAcc: 0,
             role: u.role,
+            gender: u.gender,
             supervisor: formatSupervisorDisplayName(u.supervisor),
             phone: u.phone || '',
             isHaidMode: Boolean(u.isHaidMode),
@@ -1526,6 +1710,8 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
         id: st.id,
         name: st.name,
         group: assignedHalaqah,
+        halaqah: assignedHalaqah,
+        halaqahCode: code,
         supervisor: formatSupervisorDisplayName(matchedPreset?.supervisor || st.supervisor),
         avatar: st.avatar,
         status: (currentYearXp >= 500 ? 'Mumtaz' : 'Jayyid Jiddan') as any,
@@ -1538,7 +1724,10 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
         yearlyXpHistory: st.yearlyXpHistory,
         monthlyXpHistory: st.monthlyXpHistory,
         currentActivity: `Anggota ${assignedHalaqah} (Kode: ${code})`,
-        lastActive: 'Terdaftar'
+        lastActive: 'Terdaftar',
+        phone: st.phone || '',
+        gender: st.gender,
+        role: 'member'
       };
     });
 
@@ -1593,8 +1782,9 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
           (p) => p.name.trim().toLowerCase() === assignedHalaqah.trim().toLowerCase()
         );
         const code = matchedGroup?.code || matchedPreset?.code || 'HX-001';
-        const displayTitle = getUstadzTitle(st);
-        const displayName = formatSupervisorDisplayName(st.name);
+        const resolvedGender = st.gender || inferUstadzGender(st.name);
+        const displayTitle = getUstadzTitle(st, resolvedGender);
+        const displayName = formatSupervisorDisplayName(st.name, resolvedGender);
         const key = normalizePersonNameKey(st.name, 'admin');
         if (!key) return;
 
@@ -1603,6 +1793,7 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
           name: displayName,
           rawName: st.name,
           role: 'admin',
+          gender: resolvedGender,
           title: displayTitle,
           halaqah: assignedHalaqah,
           code,
@@ -1632,13 +1823,15 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
 
       const existing = byNameKey.get(key);
       if (!existing) {
-        const displayTitle = getUstadzTitle(supRaw);
-        const displayName = formatSupervisorDisplayName(supRaw);
+        const resolvedGender = inferUstadzGender(supRaw);
+        const displayTitle = getUstadzTitle(supRaw, resolvedGender);
+        const displayName = formatSupervisorDisplayName(supRaw, resolvedGender);
         byNameKey.set(key, {
           id: syntheticId,
           name: displayName,
           rawName: supRaw,
           role: 'admin',
+          gender: resolvedGender,
           title: displayTitle,
           halaqah: grp.halaqahName,
           code: grp.code || 'HX-001',
@@ -2351,7 +2544,7 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
                         if (isMultiSelect) {
                           toggleSelectReciter(item.id);
                         } else {
-                          setSelectedStudentDetail(item);
+                          openPersonDetailModal(item, false);
                         }
                       }}
                       className={`p-4 rounded-2xl bg-white shadow-sm border transition-all cursor-pointer hover:shadow-md hover:border-[#012d1d]/25 ${
@@ -2434,6 +2627,18 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
                             type="button"
                             onClick={(e) => {
                               e.stopPropagation();
+                              openPersonDetailModal(item, true);
+                            }}
+                            className="px-2.5 py-1 rounded-lg bg-[#fff3db] hover:bg-[#fed488] text-[#785a1a] text-xs font-bold transition-colors cursor-pointer flex items-center gap-1 shrink-0"
+                            title={`Edit data ${item.name}`}
+                          >
+                            <span className="material-symbols-outlined text-[14px]">edit</span>
+                            <span>Edit</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
                               handleDeleteStudent(item);
                             }}
                             className="px-2.5 py-1 rounded-lg bg-red-50 hover:bg-red-100 text-red-600 text-xs font-bold transition-colors cursor-pointer flex items-center gap-1 shrink-0"
@@ -2446,7 +2651,7 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
                             type="button"
                             onClick={(e) => {
                               e.stopPropagation();
-                              setSelectedStudentDetail(item);
+                              openPersonDetailModal(item, false);
                             }}
                             className="px-3 py-1 rounded-lg bg-[#e9edff] hover:bg-[#012d1d] hover:text-white text-[#012d1d] text-xs font-bold transition-colors flex items-center gap-1 shrink-0 cursor-pointer"
                           >
@@ -2574,7 +2779,7 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
                   return (
                     <div
                       key={`${ust.id}-${idx}`}
-                      onClick={() => setSelectedStudentDetail(ust)}
+                      onClick={() => openPersonDetailModal(ust, false)}
                       className="p-4 rounded-2xl bg-white shadow-sm border border-[#1b4332]/8 hover:border-[#785a1a]/40 hover:shadow-md transition-all cursor-pointer"
                     >
                       <div className="flex items-start justify-between gap-3">
@@ -2628,7 +2833,7 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
                           </span>
                         </div>
 
-                        <div className="flex items-center gap-2">
+                        <div className="flex items-center gap-2 flex-wrap justify-end">
                           {hasActiveHalaqah && (
                             <button
                               type="button"
@@ -2636,12 +2841,24 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
                                 e.stopPropagation();
                                 handleOpenHalaqahModal(ust.halaqah);
                               }}
-                              className="px-2.5 py-1 rounded-lg bg-[#fff3db] hover:bg-[#fed488] text-[#785a1a] text-xs font-bold transition-colors cursor-pointer flex items-center gap-1 shrink-0"
+                              className="px-2.5 py-1 rounded-lg bg-[#c1ecd4]/50 hover:bg-[#c1ecd4] text-[#002114] text-xs font-bold transition-colors cursor-pointer flex items-center gap-1 shrink-0"
                             >
                               <span className="material-symbols-outlined text-[14px]">groups</span>
                               <span>Buka Halaqah</span>
                             </button>
                           )}
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              openPersonDetailModal(ust, true);
+                            }}
+                            className="px-2.5 py-1 rounded-lg bg-[#fff3db] hover:bg-[#fed488] text-[#785a1a] text-xs font-bold transition-colors cursor-pointer flex items-center gap-1 shrink-0"
+                            title={`Edit ${ust.name}`}
+                          >
+                            <span className="material-symbols-outlined text-[14px]">edit</span>
+                            <span>Edit</span>
+                          </button>
                           <button
                             type="button"
                             onClick={(e) => {
@@ -2658,7 +2875,7 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
                             type="button"
                             onClick={(e) => {
                               e.stopPropagation();
-                              setSelectedStudentDetail(ust);
+                              openPersonDetailModal(ust, false);
                             }}
                             className="px-3 py-1 rounded-lg bg-[#e9edff] hover:bg-[#012d1d] hover:text-white text-[#012d1d] text-xs font-bold transition-colors flex items-center gap-1 shrink-0 cursor-pointer"
                           >
@@ -4658,7 +4875,7 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
                       displayMembers.map((member: any, idx: number) => (
                         <div
                           key={`${member.id || member.name}-${idx}`}
-                          onClick={() => setSelectedStudentDetail(member)}
+                          onClick={() => openPersonDetailModal(member, false)}
                           className="p-2.5 sm:p-3 rounded-2xl bg-[#f9f9ff] hover:bg-emerald-50/30 border border-[#1b4332]/10 transition-all flex flex-col sm:flex-row sm:items-center justify-between gap-2 sm:gap-2.5 overflow-hidden cursor-pointer"
                         >
                           <div className="flex items-center gap-2.5 sm:gap-3 min-w-0 flex-1">
@@ -4694,7 +4911,7 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
                             <button
                               type="button"
                               onClick={() => {
-                                setSelectedStudentDetail(member);
+                                openPersonDetailModal(member, false);
                               }}
                               className="h-7 sm:h-8 flex-auto sm:flex-initial min-w-0 px-1.5 sm:px-2.5 rounded-xl bg-white hover:bg-[#e9edff] text-[#012d1d] text-[10px] sm:text-xs font-semibold border border-[#1b4332]/10 transition-colors inline-flex items-center justify-center gap-0.5 sm:gap-1 cursor-pointer whitespace-nowrap"
                               title="Lihat Profil Santri"
@@ -5127,17 +5344,40 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
                     : 'Profil & Rekam Jejak Karyawan'}
                 </span>
                 <h3 className="text-base font-bold text-[#141b2b] mt-0.5">
-                  {selectedStudentDetail.role === 'admin'
+                  {isEditingPerson
+                    ? selectedStudentDetail.role === 'admin'
+                      ? 'Edit Data Ustadz/ah Pembimbing'
+                      : 'Edit Data Karyawan'
+                    : selectedStudentDetail.role === 'admin'
                     ? 'Detail Ustadz/ah Pembimbing'
                     : 'Detail Karyawan'}
                 </h3>
               </div>
-              <button
-                onClick={() => setSelectedStudentDetail(null)}
-                className="w-8 h-8 rounded-full bg-[#f1f3ff] flex items-center justify-center text-[#414844] hover:bg-[#e4e7ff] transition-colors cursor-pointer"
-              >
-                <span className="material-symbols-outlined text-[18px]">close</span>
-              </button>
+              <div className="flex items-center gap-1.5">
+                {!isEditingPerson && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      populatePersonEditFields(selectedStudentDetail);
+                      setIsEditingPerson(true);
+                    }}
+                    className="px-3 py-1.5 rounded-full bg-[#fff3db] hover:bg-[#fed488] text-[#785a1a] text-xs font-bold transition-colors cursor-pointer flex items-center gap-1"
+                  >
+                    <span className="material-symbols-outlined text-[15px]">edit</span>
+                    <span>Edit</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsEditingPerson(false);
+                    setSelectedStudentDetail(null);
+                  }}
+                  className="w-8 h-8 rounded-full bg-[#f1f3ff] flex items-center justify-center text-[#414844] hover:bg-[#e4e7ff] transition-colors cursor-pointer"
+                >
+                  <span className="material-symbols-outlined text-[18px]">close</span>
+                </button>
+              </div>
             </div>
 
             <div className="flex flex-col items-center text-center p-4 rounded-2xl bg-[#f9f9ff] border border-[#1b4332]/8 space-y-2">
@@ -5194,6 +5434,120 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
               </div>
             </div>
 
+            {isEditingPerson ? (
+              <div className="space-y-3.5 pt-1">
+                <div className="space-y-1.5">
+                  <label className="text-xs font-bold text-[#141b2b] block">
+                    {selectedStudentDetail.role === 'admin'
+                      ? 'Nama Lengkap Ustadz / Ustadzah'
+                      : 'Nama Lengkap Karyawan'}
+                  </label>
+                  <input
+                    type="text"
+                    value={editPersonName}
+                    onChange={(e) => setEditPersonName(e.target.value)}
+                    placeholder={
+                      selectedStudentDetail.role === 'admin'
+                        ? 'Contoh: Ahmad Fauzi atau Siti Aminah'
+                        : 'Contoh: Budi Santoso'
+                    }
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-[#f9f9ff] border border-[#1b4332]/20 text-sm text-[#141b2b] focus:outline-none focus:ring-2 focus:ring-[#012d1d]"
+                  />
+                  {selectedStudentDetail.role === 'admin' && editPersonName.trim() && (
+                    <p className="text-[11px] text-[#00452c] font-semibold">
+                      Tampil di sistem:{' '}
+                      <span className="font-bold">
+                        {formatSupervisorDisplayName(editPersonName, editPersonGender)}
+                      </span>
+                    </p>
+                  )}
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="text-xs font-bold text-[#141b2b] block">
+                    Jenis Kelamin {selectedStudentDetail.role === 'admin' ? '(Menentukan Ustadz / Ustadzah)' : ''}
+                  </label>
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setEditPersonGender('L')}
+                      className={`py-2 px-3 rounded-xl text-xs font-bold border transition-all cursor-pointer flex items-center justify-center gap-1.5 ${
+                        editPersonGender === 'L'
+                          ? 'bg-[#012d1d] text-white border-[#012d1d] shadow-xs'
+                          : 'bg-[#f9f9ff] text-[#414844] border-[#1b4332]/15 hover:bg-[#f1f3ff]'
+                      }`}
+                    >
+                      <span className="material-symbols-outlined text-[15px]">man</span>
+                      <span>{selectedStudentDetail.role === 'admin' ? 'Laki-laki (Ustadz)' : 'Laki-laki'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setEditPersonGender('P')}
+                      className={`py-2 px-3 rounded-xl text-xs font-bold border transition-all cursor-pointer flex items-center justify-center gap-1.5 ${
+                        editPersonGender === 'P'
+                          ? 'bg-[#785a1a] text-white border-[#785a1a] shadow-xs'
+                          : 'bg-[#f9f9ff] text-[#414844] border-[#1b4332]/15 hover:bg-[#f1f3ff]'
+                      }`}
+                    >
+                      <span className="material-symbols-outlined text-[15px]">woman</span>
+                      <span>{selectedStudentDetail.role === 'admin' ? 'Perempuan (Ustadzah)' : 'Perempuan'}</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="text-xs font-bold text-[#141b2b] block">
+                    Kelompok Halaqah
+                  </label>
+                  <select
+                    value={editPersonHalaqah}
+                    onChange={(e) => setEditPersonHalaqah(e.target.value)}
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-[#f9f9ff] border border-[#1b4332]/20 text-sm text-[#141b2b] focus:outline-none focus:ring-2 focus:ring-[#012d1d]"
+                  >
+                    <option value="Tanpa Halaqah">Tanpa Halaqah</option>
+                    {allHalaqahPresets.map((preset) => (
+                      <option key={preset.id || preset.name} value={preset.name}>
+                        {preset.name} ({preset.code})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="text-xs font-bold text-[#141b2b] block">
+                    Nomor HP / WhatsApp <span className="text-[11px] font-normal text-[#717973]">(Opsional)</span>
+                  </label>
+                  <input
+                    type="tel"
+                    value={editPersonPhone}
+                    onChange={(e) => setEditPersonPhone(e.target.value)}
+                    placeholder="Contoh: 081234567890"
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-[#f9f9ff] border border-[#1b4332]/20 text-sm text-[#141b2b] focus:outline-none focus:ring-2 focus:ring-[#012d1d]"
+                  />
+                </div>
+
+                <div className="pt-2 border-t border-[#f1f3ff] flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={isSavingPersonEdit}
+                    onClick={() => setIsEditingPerson(false)}
+                    className="flex-1 py-2.5 rounded-full bg-[#f1f3ff] hover:bg-[#e4e7ff] text-[#414844] text-xs font-bold transition-colors cursor-pointer disabled:opacity-50"
+                  >
+                    Batal
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isSavingPersonEdit}
+                    onClick={handleSavePersonEdit}
+                    className="flex-[1.4] py-2.5 rounded-full bg-[#012d1d] hover:bg-[#1b4332] text-white text-xs font-bold transition-all shadow-xs cursor-pointer flex items-center justify-center gap-1.5 disabled:opacity-60"
+                  >
+                    <span className="material-symbols-outlined text-[16px]">save</span>
+                    <span>{isSavingPersonEdit ? 'Menyimpan...' : 'Simpan Perubahan'}</span>
+                  </button>
+                </div>
+              </div>
+            ) : (
+            <>
             {selectedStudentDetail.role === 'admin' ? (
               <div className="grid grid-cols-3 gap-2">
                 <div className="p-3 rounded-2xl bg-[#fff8ef] border border-[#fed488] text-center">
@@ -5257,25 +5611,45 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
                   </div>
 
                   {/* Per Year Breakdown */}
-                  <div className="space-y-1">
+                  <div className="space-y-1.5">
                     <span className="text-[10px] font-bold uppercase tracking-wider text-[#717973] block">
                       Rekap Per Tahun
                     </span>
-                    <div className="grid grid-cols-2 gap-1.5">
-                      {yearlyEntries.map((entry) => (
-                        <div
-                          key={entry.year}
-                          className="px-2.5 py-1.5 rounded-xl bg-white border border-[#1b4332]/10 flex items-center justify-between gap-2"
-                        >
-                          <span className="font-semibold text-[#414844]">
-                            Tahun {entry.year}
-                            {Number(entry.year) === currentCalendarYear ? ' (Aktif)' : ''}
-                          </span>
-                          <span className="font-extrabold text-[#012d1d] tabular-nums">
-                            {entry.xp.toLocaleString('id-ID')} XP
-                          </span>
-                        </div>
-                      ))}
+                    <div
+                      className={`grid gap-2 ${
+                        yearlyEntries.length <= 1 ? 'grid-cols-1' : 'grid-cols-1 sm:grid-cols-2'
+                      }`}
+                    >
+                      {yearlyEntries.map((entry) => {
+                        const isActiveYear = Number(entry.year) === currentCalendarYear;
+                        return (
+                          <div
+                            key={entry.year}
+                            className={`px-3 py-2.5 rounded-xl bg-white flex items-center justify-between gap-3 shadow-2xs border ${
+                              isActiveYear ? 'border-[#00452c]/20' : 'border-[#1b4332]/10'
+                            }`}
+                          >
+                            <div className="flex items-center gap-2 min-w-0">
+                              <span className="font-bold text-xs text-[#141b2b] whitespace-nowrap">
+                                Tahun {entry.year}
+                              </span>
+                              <span
+                                className={`px-2 py-0.5 rounded-full text-[10px] font-bold whitespace-nowrap ${
+                                  isActiveYear
+                                    ? 'bg-[#c1ecd4] text-[#002114]'
+                                    : 'bg-[#f1f3ff] text-[#414844]'
+                                }`}
+                              >
+                                {isActiveYear ? 'Aktif' : 'Arsip'}
+                              </span>
+                            </div>
+                            <span className="font-extrabold text-sm text-[#012d1d] tabular-nums whitespace-nowrap shrink-0">
+                              {entry.xp.toLocaleString('id-ID')}{' '}
+                              <span className="text-[11px] font-bold text-[#00452c]">XP</span>
+                            </span>
+                          </div>
+                        );
+                      })}
                     </div>
                   </div>
 
@@ -5307,6 +5681,17 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
             <div className="pt-2 border-t border-[#f1f3ff] flex items-center gap-2">
               <button
                 type="button"
+                onClick={() => {
+                  populatePersonEditFields(selectedStudentDetail);
+                  setIsEditingPerson(true);
+                }}
+                className="flex-1 py-2.5 rounded-full bg-[#fff3db] hover:bg-[#fed488] text-[#785a1a] text-xs font-bold transition-all border border-[#fed488] cursor-pointer flex items-center justify-center gap-1.5"
+              >
+                <span className="material-symbols-outlined text-[16px]">edit</span>
+                <span>Edit Data</span>
+              </button>
+              <button
+                type="button"
                 onClick={() =>
                   handleDeleteStudent({
                     id: selectedStudentDetail.id,
@@ -5316,18 +5701,21 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
                 className="flex-1 py-2.5 rounded-full bg-red-50 hover:bg-red-100 text-red-600 text-xs font-bold transition-all border border-red-200 cursor-pointer flex items-center justify-center gap-1.5"
               >
                 <span className="material-symbols-outlined text-[16px]">delete</span>
-                <span>
-                  {selectedStudentDetail.role === 'admin' ? 'Hapus Ustadz/ah' : 'Hapus Karyawan'}
-                </span>
+                <span>Hapus</span>
               </button>
               <button
                 type="button"
-                onClick={() => setSelectedStudentDetail(null)}
+                onClick={() => {
+                  setIsEditingPerson(false);
+                  setSelectedStudentDetail(null);
+                }}
                 className="flex-1 py-2.5 rounded-full bg-[#012d1d] hover:bg-[#1b4332] text-white text-xs font-bold transition-all shadow-xs cursor-pointer text-center"
               >
-                Tutup Detail
+                Tutup
               </button>
             </div>
+            </>
+            )}
           </div>
         </div>
         );
@@ -6051,7 +6439,7 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
                           key={`${member.id || member.name}-${idx}`}
                           onClick={() => {
                             setSelectedDirectiveDetail(null);
-                            setSelectedStudentDetail(member);
+                            openPersonDetailModal(member, false);
                           }}
                           className="p-2.5 rounded-xl bg-[#f9f9ff] hover:bg-emerald-50/40 border border-[#1b4332]/8 flex items-center justify-between gap-2 cursor-pointer transition-all"
                         >

@@ -186,8 +186,8 @@ export default function App() {
   ): Record<string, Record<string, DailyTaskCompletionRecord>> | undefined => {
     if (!a && !b) return undefined;
     const allDates = Array.from(new Set([...Object.keys(a || {}), ...Object.keys(b || {})])).sort();
-    // Retain up to the latest 10 days to keep Firestore document lightweight
-    const recentDates = allDates.slice(-10);
+    // Retain up to the latest 35 days so 30-day monthly charts remain complete without bloating Firestore
+    const recentDates = allDates.slice(-35);
     const merged: Record<string, Record<string, DailyTaskCompletionRecord>> = {};
 
     recentDates.forEach((dateKey) => {
@@ -258,6 +258,11 @@ export default function App() {
         : Math.max(primary.streakDays || 0, secondary.streakDays || 0);
     }
 
+    const resolvedDecrementAt =
+      (primary.lastScoreDecrementAt || '') >= (secondary.lastScoreDecrementAt || '')
+        ? primary.lastScoreDecrementAt || secondary.lastScoreDecrementAt
+        : secondary.lastScoreDecrementAt || primary.lastScoreDecrementAt;
+
     const candidateMerged: ActiveUser = {
       ...secondary,
       ...primary,
@@ -266,6 +271,7 @@ export default function App() {
       lifetimeXp: mergedScores.lifetimeXp,
       yearlyXpHistory: mergedScores.yearlyXpHistory,
       ...(mergedScores.monthlyXpHistory ? { monthlyXpHistory: mergedScores.monthlyXpHistory } : {}),
+      ...(resolvedDecrementAt ? { lastScoreDecrementAt: resolvedDecrementAt } : {}),
       streakDays: resolvedInitialStreak,
       longestStreak: Math.max(primary.longestStreak || 0, secondary.longestStreak || 0),
       ...(resolvedResetDate ? { streakResetDate: resolvedResetDate } : {}),
@@ -474,19 +480,31 @@ export default function App() {
           prev
             .filter((u) => !LEGACY_DEMO_USER_IDS.has(u.id) && !deletedIdsSet.has(u.id))
             .forEach((u) => userMap.set(u.id, normalizeDeptHXUser(u)));
+          const fsUserById = new Map<string, ActiveUser>();
           firestoreUsers
             .filter((u) => !deletedIdsSet.has(u.id))
             .forEach((rawFsUser) => {
               const fsUser = normalizeDeptHXUser(rawFsUser);
+              fsUserById.set(fsUser.id, fsUser);
               const prevUser = userMap.get(fsUser.id);
               userMap.set(fsUser.id, prevUser ? mergeTwoUserRecords(fsUser, prevUser, true) : fsUser);
             });
           const { unique: rawUnique, duplicateIds } = deduplicateActiveUsers(Array.from(userMap.values()));
           const rolledIds = new Set<string>();
+          const recoveredIds = new Set<string>();
           const unique = rawUnique.map((u) => {
             const cycle = ensureUserYearlyScoreCycle(u);
             if (cycle.didRollover) {
               rolledIds.add(cycle.user.id);
+            }
+            const cloudUser = fsUserById.get(cycle.user.id);
+            if (
+              cloudUser &&
+              !cloudUser.lastScoreDecrementAt &&
+              cycle.user.role === 'member' &&
+              cycle.user.totalXp > (cloudUser.totalXp || 0)
+            ) {
+              recoveredIds.add(cycle.user.id);
             }
             return cycle.user;
           });
@@ -500,15 +518,34 @@ export default function App() {
               }
             });
 
-            // Persist yearly rollover archive + reset to Firestore at most once per user+year
+            // Persist yearly rollover archive or auto-recovered XP to Firestore at most once per key
             unique.forEach((u) => {
               const rolloverSyncKey = `rollover:${u.id}:${u.scoreYear}`;
+              const recoverSyncKey = `recover:${u.id}:${u.totalXp}`;
               if (
                 rolledIds.has(u.id) &&
                 firestoreIds.has(u.id) &&
                 !syncedUserIdsRef.current.has(rolloverSyncKey)
               ) {
                 syncedUserIdsRef.current.add(rolloverSyncKey);
+                safeFirestoreWrite(() =>
+                  setDoc(
+                    doc(db, 'users', u.id),
+                    sanitizeFirestoreData({
+                      totalXp: u.totalXp,
+                      scoreYear: u.scoreYear,
+                      lifetimeXp: u.lifetimeXp,
+                      yearlyXpHistory: u.yearlyXpHistory
+                    }),
+                    { merge: true }
+                  )
+                );
+              } else if (
+                recoveredIds.has(u.id) &&
+                firestoreIds.has(u.id) &&
+                !syncedUserIdsRef.current.has(recoverSyncKey)
+              ) {
+                syncedUserIdsRef.current.add(recoverSyncKey);
                 safeFirestoreWrite(() =>
                   setDoc(
                     doc(db, 'users', u.id),
@@ -671,9 +708,11 @@ export default function App() {
 
     // 3. Calculate XP delta per member (handles both new session & editing an existing session)
     const sessionDateObj = session.date ? new Date(`${session.date}T12:00:00`) : new Date();
+    const adjustmentStamp = new Date().toISOString();
     const computeAdjustedUsers = (usersList: ActiveUser[]) => {
       const updates: Array<{
         userId: string;
+        deltaXp: number;
         updated: ActiveUser;
       }> = [];
       const updatedUsers = usersList.map((u) => {
@@ -685,8 +724,10 @@ export default function App() {
         const deltaXp = newXpAward - oldXp;
 
         if (deltaXp !== 0) {
-          const updated = applyXpDeltaToUser(u, deltaXp, sessionDateObj);
-          updates.push({ userId: u.id, updated });
+          const applied = applyXpDeltaToUser(u, deltaXp, sessionDateObj);
+          const updated: ActiveUser =
+            deltaXp < 0 ? { ...applied, lastScoreDecrementAt: adjustmentStamp } : applied;
+          updates.push({ userId: u.id, deltaXp, updated });
           return updated;
         }
         return u;
@@ -705,24 +746,46 @@ export default function App() {
     });
 
     for (const upd of xpUpdatesToSync) {
+      let syncedPayload = upd.updated;
+      try {
+        const latestSnap = await getDoc(doc(db, 'users', upd.userId));
+        if (latestSnap.exists()) {
+          const freshCloudUser = { id: latestSnap.id, ...latestSnap.data() } as ActiveUser;
+          const baseUser =
+            (freshCloudUser.totalXp || 0) > (upd.updated.totalXp - upd.deltaXp)
+              ? freshCloudUser
+              : undefined;
+          if (baseUser) {
+            const appliedFresh = applyXpDeltaToUser(baseUser, upd.deltaXp, sessionDateObj);
+            syncedPayload =
+              upd.deltaXp < 0
+                ? { ...appliedFresh, lastScoreDecrementAt: adjustmentStamp }
+                : appliedFresh;
+          }
+        }
+      } catch {}
+
       safeFirestoreWrite(
         () =>
           setDoc(
             doc(db, 'users', upd.userId),
             sanitizeFirestoreData({
-              totalXp: upd.updated.totalXp,
-              scoreYear: upd.updated.scoreYear,
-              lifetimeXp: upd.updated.lifetimeXp,
-              yearlyXpHistory: upd.updated.yearlyXpHistory,
-              monthlyXpHistory: upd.updated.monthlyXpHistory
+              totalXp: syncedPayload.totalXp,
+              scoreYear: syncedPayload.scoreYear,
+              lifetimeXp: syncedPayload.lifetimeXp,
+              yearlyXpHistory: syncedPayload.yearlyXpHistory,
+              monthlyXpHistory: syncedPayload.monthlyXpHistory,
+              ...(syncedPayload.lastScoreDecrementAt
+                ? { lastScoreDecrementAt: syncedPayload.lastScoreDecrementAt }
+                : {})
             }),
             { merge: true }
           ),
         { force: true }
       );
       if (activeUser?.id === upd.userId) {
-        setTotalXp(upd.updated.totalXp);
-        setActiveUser((curr) => (curr.id === upd.userId ? upd.updated : curr));
+        setTotalXp(syncedPayload.totalXp);
+        setActiveUser((curr) => (curr.id === upd.userId ? syncedPayload : curr));
       }
     }
 
@@ -750,16 +813,18 @@ export default function App() {
       const sessionDateObj = targetSession.date
         ? new Date(`${targetSession.date}T12:00:00`)
         : new Date();
+      const adjustmentStamp = new Date().toISOString();
       const computeDeductedUsers = (usersList: ActiveUser[]) => {
-        const deductions: Array<{ userId: string; updated: ActiveUser }> = [];
+        const deductions: Array<{ userId: string; xpToDeduct: number; updated: ActiveUser }> = [];
         const updatedUsers = usersList.map((u) => {
           if (u.role !== 'member') return u;
           const matchedMember = findMatchingAttendanceMember(targetSession.members, u);
           const xpToDeduct = getAttendanceMemberXp(matchedMember);
 
           if (xpToDeduct > 0) {
-            const updated = applyXpDeltaToUser(u, -xpToDeduct, sessionDateObj);
-            deductions.push({ userId: u.id, updated });
+            const applied = applyXpDeltaToUser(u, -xpToDeduct, sessionDateObj);
+            const updated: ActiveUser = { ...applied, lastScoreDecrementAt: adjustmentStamp };
+            deductions.push({ userId: u.id, xpToDeduct, updated });
             return updated;
           }
           return u;
@@ -779,24 +844,35 @@ export default function App() {
       });
 
       for (const upd of deductedUpdates) {
+        let syncedPayload = upd.updated;
+        try {
+          const latestSnap = await getDoc(doc(db, 'users', upd.userId));
+          if (latestSnap.exists()) {
+            const freshCloudUser = { id: latestSnap.id, ...latestSnap.data() } as ActiveUser;
+            const appliedFresh = applyXpDeltaToUser(freshCloudUser, -upd.xpToDeduct, sessionDateObj);
+            syncedPayload = { ...appliedFresh, lastScoreDecrementAt: adjustmentStamp };
+          }
+        } catch {}
+
         safeFirestoreWrite(
           () =>
             setDoc(
               doc(db, 'users', upd.userId),
               sanitizeFirestoreData({
-                totalXp: upd.updated.totalXp,
-                scoreYear: upd.updated.scoreYear,
-                lifetimeXp: upd.updated.lifetimeXp,
-                yearlyXpHistory: upd.updated.yearlyXpHistory,
-                monthlyXpHistory: upd.updated.monthlyXpHistory
+                totalXp: syncedPayload.totalXp,
+                scoreYear: syncedPayload.scoreYear,
+                lifetimeXp: syncedPayload.lifetimeXp,
+                yearlyXpHistory: syncedPayload.yearlyXpHistory,
+                monthlyXpHistory: syncedPayload.monthlyXpHistory,
+                lastScoreDecrementAt: adjustmentStamp
               }),
               { merge: true }
             ),
           { force: true }
         );
         if (activeUser?.id === upd.userId) {
-          setTotalXp(upd.updated.totalXp);
-          setActiveUser((curr) => (curr.id === upd.userId ? upd.updated : curr));
+          setTotalXp(syncedPayload.totalXp);
+          setActiveUser((curr) => (curr.id === upd.userId ? syncedPayload : curr));
         }
       }
     }
@@ -2329,6 +2405,266 @@ export default function App() {
     window.dispatchEvent(new Event('noorworship_halaqah_updated'));
   };
 
+  const handleUpdateUserProfileByDeptHX = async (payload: {
+    id: string;
+    role: 'member' | 'admin';
+    name: string;
+    halaqah?: string;
+    halaqahCode?: string;
+    phone?: string;
+    gender?: 'L' | 'P';
+    previousName?: string;
+    previousHalaqah?: string;
+  }): Promise<boolean> => {
+    const cleanInputName = (payload.name || '').trim().replace(/\s+/g, ' ');
+    if (!cleanInputName) {
+      showToast('Nama lengkap tidak boleh kosong');
+      return false;
+    }
+
+    const resolvedGender =
+      payload.gender || inferUstadzGender(cleanInputName) || (payload.role === 'admin' ? 'L' : undefined);
+    const finalName =
+      payload.role === 'admin'
+        ? formatSupervisorDisplayName(cleanInputName, resolvedGender)
+        : cleanInputName;
+
+    const targetHalaqah = (payload.halaqah || 'Tanpa Halaqah').trim().replace(/\s+/g, ' ');
+    const isUnassignedHalaqah =
+      !targetHalaqah ||
+      targetHalaqah.toLowerCase() === 'tanpa halaqah' ||
+      targetHalaqah.toLowerCase() === 'belum ada halaqah';
+    const normalizedTargetHalaqah = isUnassignedHalaqah ? 'Tanpa Halaqah' : targetHalaqah;
+    const targetHalaqahLower = normalizedTargetHalaqah.toLowerCase();
+    const cleanPhone = (payload.phone || '').trim();
+
+    // Prevent duplicate name collision with another account of the same role
+    const targetKey = normalizePersonKey(finalName, payload.role);
+    const duplicateUser = registeredUsers.find(
+      (u) =>
+        u.id !== payload.id &&
+        u.role === payload.role &&
+        (normalizePersonKey(u.name, u.role) === targetKey ||
+          u.name.trim().replace(/\s+/g, ' ').toLowerCase() === finalName.toLowerCase())
+    );
+    if (duplicateUser) {
+      showToast(
+        `❌ Nama "${finalName}" sudah digunakan oleh akun lain (${duplicateUser.halaqah || 'Terdaftar'}).`
+      );
+      return false;
+    }
+
+    // Load local unified halaqahs so we can resolve codes/supervisors and keep halaqah supervisors synced
+    let currentHalaqahs: any[] = [];
+    try {
+      const savedH = localStorage.getItem('noorworship_unified_halaqahs_prod_v1');
+      if (savedH) {
+        const parsedH = JSON.parse(savedH);
+        if (Array.isArray(parsedH)) currentHalaqahs = parsedH;
+      }
+    } catch {}
+
+    const matchedPreset = !isUnassignedHalaqah
+      ? currentHalaqahs.find(
+          (h) => h?.name && String(h.name).trim().toLowerCase() === targetHalaqahLower
+        )
+      : undefined;
+
+    const resolvedCode = isUnassignedHalaqah
+      ? '-'
+      : payload.halaqahCode || matchedPreset?.code || 'HX-001';
+
+    let resolvedSupervisorForMember = 'Ustadz/ah Pembimbing (SK Dept HX)';
+    if (!isUnassignedHalaqah) {
+      if (matchedPreset?.supervisor) {
+        resolvedSupervisorForMember = formatSupervisorDisplayName(matchedPreset.supervisor);
+      } else {
+        const groupAdmin = registeredUsers.find(
+          (u) =>
+            u.role === 'admin' &&
+            u.halaqah &&
+            u.halaqah.trim().toLowerCase() === targetHalaqahLower
+        );
+        if (groupAdmin) {
+          resolvedSupervisorForMember = formatSupervisorDisplayName(
+            groupAdmin.name,
+            groupAdmin.gender
+          );
+        }
+      }
+    }
+
+    const previousHalaqahClean = (payload.previousHalaqah || '').trim();
+    const previousHalaqahLower = previousHalaqahClean.toLowerCase();
+    const previousNameKey = payload.previousName
+      ? normalizePersonKey(payload.previousName, payload.role)
+      : '';
+
+    const isSyntheticUstadz = payload.id.startsWith('ustadz-grp-');
+    const targetUserExists =
+      !isSyntheticUstadz && registeredUsers.some((u) => u.id === payload.id);
+
+    const updatedUsersToSync: ActiveUser[] = [];
+
+    const nextRegisteredUsers = registeredUsers.map((u) => {
+      if (targetUserExists && u.id === payload.id) {
+        const updatedUser: ActiveUser = {
+          ...u,
+          name: finalName,
+          halaqah: normalizedTargetHalaqah,
+          halaqahCode: resolvedCode,
+          phone: cleanPhone,
+          ...(resolvedGender ? { gender: resolvedGender } : {}),
+          supervisor:
+            payload.role === 'admin' ? finalName : resolvedSupervisorForMember
+        };
+        updatedUsersToSync.push(updatedUser);
+        return updatedUser;
+      }
+
+      // If an Ustadz/ah was edited, keep member supervisor fields in their halaqah synced
+      if (payload.role === 'admin' && u.role === 'member') {
+        const uHalaqahLower = (u.halaqah || '').trim().toLowerCase();
+        const uSupKey = normalizePersonKey(u.supervisor, 'admin');
+        const belongsToTargetHalaqah =
+          !isUnassignedHalaqah && uHalaqahLower === targetHalaqahLower;
+        const matchedPreviousSupervisor =
+          Boolean(previousNameKey) &&
+          uSupKey === previousNameKey &&
+          (!previousHalaqahLower || uHalaqahLower === previousHalaqahLower);
+
+        if (belongsToTargetHalaqah) {
+          const updatedMember: ActiveUser = { ...u, supervisor: finalName };
+          updatedUsersToSync.push(updatedMember);
+          return updatedMember;
+        }
+        if (
+          matchedPreviousSupervisor &&
+          previousHalaqahLower &&
+          previousHalaqahLower !== targetHalaqahLower
+        ) {
+          const updatedMember: ActiveUser = {
+            ...u,
+            supervisor: 'Ustadz/ah Pembimbing'
+          };
+          updatedUsersToSync.push(updatedMember);
+          return updatedMember;
+        }
+      }
+
+      return u;
+    });
+
+    setRegisteredUsers(deduplicateActiveUsers(nextRegisteredUsers).unique);
+    try {
+      localStorage.setItem(
+        'noorworship_registered_users_prod_v1',
+        JSON.stringify(deduplicateActiveUsers(nextRegisteredUsers).unique)
+      );
+    } catch {}
+
+    // Clear stale userHalaqahOverrides for this user ID so edited halaqah shows immediately
+    try {
+      const rawOv = localStorage.getItem('noorworship_user_halaqah_overrides_prod_v1');
+      if (rawOv) {
+        const parsedOv = JSON.parse(rawOv);
+        if (parsedOv && typeof parsedOv === 'object' && parsedOv[payload.id] !== undefined) {
+          delete parsedOv[payload.id];
+          localStorage.setItem(
+            'noorworship_user_halaqah_overrides_prod_v1',
+            JSON.stringify(parsedOv)
+          );
+        }
+      }
+    } catch {}
+
+    // Sync activeUser if currently logged in as this user
+    if (activeUser && targetUserExists && activeUser.id === payload.id) {
+      const updatedActive: ActiveUser = {
+        ...activeUser,
+        name: finalName,
+        halaqah: normalizedTargetHalaqah,
+        halaqahCode: resolvedCode,
+        phone: cleanPhone,
+        ...(resolvedGender ? { gender: resolvedGender } : {}),
+        supervisor: payload.role === 'admin' ? finalName : resolvedSupervisorForMember
+      };
+      setActiveUser(updatedActive);
+      try {
+        localStorage.setItem('noorworship_active_user_prod_v1', JSON.stringify(updatedActive));
+      } catch {}
+    }
+
+    // Sync unified halaqahs list when editing an Ustadz/ah
+    const updatedHalaqahsToSync: any[] = [];
+    if (payload.role === 'admin' && currentHalaqahs.length > 0) {
+      const nextHalaqahs = currentHalaqahs.map((h) => {
+        if (!h || !h.name) return h;
+        const hNameLower = String(h.name).trim().toLowerCase();
+        const hSupKey = normalizePersonKey(h.supervisor, 'admin');
+
+        if (!isUnassignedHalaqah && hNameLower === targetHalaqahLower) {
+          const nextH = { ...h, supervisor: finalName };
+          updatedHalaqahsToSync.push(nextH);
+          return nextH;
+        }
+        if (
+          previousHalaqahLower &&
+          hNameLower === previousHalaqahLower &&
+          previousHalaqahLower !== targetHalaqahLower &&
+          (!previousNameKey || hSupKey === previousNameKey)
+        ) {
+          const nextH = { ...h, supervisor: 'Ustadz/ah Pembimbing' };
+          updatedHalaqahsToSync.push(nextH);
+          return nextH;
+        }
+        if (
+          !previousHalaqahLower &&
+          previousNameKey &&
+          hSupKey === previousNameKey
+        ) {
+          const nextH = { ...h, supervisor: finalName };
+          updatedHalaqahsToSync.push(nextH);
+          return nextH;
+        }
+        return h;
+      });
+      try {
+        localStorage.setItem(
+          'noorworship_unified_halaqahs_prod_v1',
+          JSON.stringify(nextHalaqahs)
+        );
+      } catch {}
+    }
+
+    // Persist changes to Firestore
+    if (!isFirestoreQuotaExhausted()) {
+      safeFirestoreWrite(
+        async () => {
+          const batch = writeBatch(db);
+          updatedUsersToSync.slice(0, 200).forEach((u) => {
+            batch.set(doc(db, 'users', u.id), sanitizeFirestoreData(u), { merge: true });
+          });
+          updatedHalaqahsToSync.slice(0, 50).forEach((h) => {
+            if (h.id) {
+              batch.set(doc(db, 'halaqahs', h.id), sanitizeFirestoreData(h), { merge: true });
+            }
+          });
+          if (updatedUsersToSync.length > 0 || updatedHalaqahsToSync.length > 0) {
+            await batch.commit();
+          }
+        },
+        { force: true }
+      );
+    }
+
+    window.dispatchEvent(new Event('noorworship_halaqah_updated'));
+    showToast(
+      `✅ Data ${payload.role === 'admin' ? 'Ustadz/ah' : 'Karyawan'} "${finalName}" berhasil diperbarui!`
+    );
+    return true;
+  };
+
   const handleSelectUser = (selected: ActiveUser) => {
     const normalizedSelected = ensureUserYearlyScoreCycle(selected).user;
     setActiveUser(normalizedSelected);
@@ -2919,7 +3255,7 @@ export default function App() {
         {currentTab === 'leaderboard' && <LeaderboardScreen userXp={totalXp} userStreak={streakDays} onShowToast={showToast} activeUser={activeUser} onOpenAuth={() => setIsAuthOpen(true)} registeredUsers={registeredUsers} attendanceSessions={attendanceSessions} />}
         {currentTab === 'admin' && <AdminScreen onShowToast={showToast} onOpenSheets={() => setIsSheetsModalOpen(true)} isSheetsConnected={!!googleToken && !!spreadsheet} onOpenAuth={() => setIsAuthOpen(true)} onAddHalaqahTask={handleAddTask} activeUser={activeUser} registeredUsers={registeredUsers} ibadahDirectives={ibadahDirectives} setIbadahDirectives={setIbadahDirectives} attendanceSessions={attendanceSessions} onSaveAttendanceSession={handleSaveAttendanceSession} onDeleteAttendanceSession={handleDeleteAttendanceSession} />}
         {currentTab === 'students' && <HalaqahStudentsScreen activeUser={activeUser} registeredUsers={registeredUsers} attendanceSessions={attendanceSessions} onShowToast={showToast} />}
-        {(currentTab === 'dept-hx' || currentTab === 'hq-admin') && ((isDeptHXUnlocked || currentRole === 'dept-hx' || currentRole === 'hq-admin') ? <HQAdminScreen ibadahDirectives={ibadahDirectives} onShowToast={showToast} onOpenSheets={() => setIsSheetsModalOpen(true)} isSheetsConnected={!!googleToken && !!spreadsheet} registeredUsers={registeredUsers} onOpenRegister={() => setIsAuthOpen(true)} onRegisterSantri={handleRegisterSantriByDeptHX} onDeleteSantri={handleDeleteSantriByDeptHX} onUpdateUserHalaqah={handleUpdateUserHalaqah} onRenameHalaqahForAll={handleRenameHalaqahForAll} onLockDeptHX={() => { setIsDeptHXUnlocked(false); setCurrentTab('leaderboard'); showToast('Akses Dept HX telah dikunci kembali.'); }} attendanceSessions={attendanceSessions} onSaveAttendanceSession={handleSaveAttendanceSession} onDeleteAttendanceSession={handleDeleteAttendanceSession} onUpdateUserPasscode={handleUpdateUserPasscode} /> : (
+        {(currentTab === 'dept-hx' || currentTab === 'hq-admin') && ((isDeptHXUnlocked || currentRole === 'dept-hx' || currentRole === 'hq-admin') ? <HQAdminScreen ibadahDirectives={ibadahDirectives} onShowToast={showToast} onOpenSheets={() => setIsSheetsModalOpen(true)} isSheetsConnected={!!googleToken && !!spreadsheet} registeredUsers={registeredUsers} onOpenRegister={() => setIsAuthOpen(true)} onRegisterSantri={handleRegisterSantriByDeptHX} onDeleteSantri={handleDeleteSantriByDeptHX} onUpdateUserHalaqah={handleUpdateUserHalaqah} onUpdateUserProfile={handleUpdateUserProfileByDeptHX} onRenameHalaqahForAll={handleRenameHalaqahForAll} onLockDeptHX={() => { setIsDeptHXUnlocked(false); setCurrentTab('leaderboard'); showToast('Akses Dept HX telah dikunci kembali.'); }} attendanceSessions={attendanceSessions} onSaveAttendanceSession={handleSaveAttendanceSession} onDeleteAttendanceSession={handleDeleteAttendanceSession} onUpdateUserPasscode={handleUpdateUserPasscode} /> : (
           <div className="flex-1 flex flex-col items-center justify-center p-6 text-center max-w-md mx-auto my-auto space-y-4 min-h-[55vh]">
             <div className="w-16 h-16 rounded-3xl bg-[#012d1d] text-[#fed488] flex items-center justify-center shadow-lg mx-auto"><span className="material-symbols-outlined text-[32px]" style={{ fontVariationSettings: "'FILL' 1" }}>admin_panel_settings</span></div>
             <div><span className="inline-flex items-center gap-1 px-3 py-1 rounded-full bg-[#1b4332]/10 text-[#00452c] text-xs font-bold uppercase tracking-wider mb-2"><span className="material-symbols-outlined text-[14px]">lock</span>Area Terbatas</span><h2 className="text-xl font-bold text-[#141b2b]">Otorisasi Dept HX Diperlukan</h2><p className="text-xs text-[#717973] mt-1.5 max-w-sm leading-relaxed">Halaman ini memuat kewenangan penataan struktur halaqah, manajemen amalan, dan penerbitan SK pembimbing. Masukkan kode otorisasi untuk mengakses.</p></div>
