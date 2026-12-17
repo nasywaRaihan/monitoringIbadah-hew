@@ -18,6 +18,10 @@ import {
   formatMonthKeyIndonesian
 } from '../services/scorePeriodService';
 import { downloadExcelSheet } from '../services/csvExport';
+import {
+  getExportAmalanColumns,
+  getUserAmalanCountsForPeriod
+} from '../services/amalanExportService';
 
 interface LeaderboardScreenProps {
   userXp: number;
@@ -303,33 +307,37 @@ export const LeaderboardScreen: React.FC<LeaderboardScreenProps> = ({
       return;
     }
 
+    const amalanColumns = getExportAmalanColumns();
     const headers = [
       scope === 'group' && selectedHalaqahFilter === 'all' ? 'Peringkat Halaqah' : 'Peringkat',
       'Nama Karyawan',
       'Kelompok Halaqah',
-      'Ustadz/ah Pembimbing',
-      'Streak (Hari)',
-      `Skor (${scorePeriodLabel})`,
-      `Skor Tahun ${currentCalendarYear}`,
-      'Total Keseluruhan (All-Time)'
+      ...amalanColumns.map((col) => col.label),
+      'Jumlah XP',
+      'Streak (Hari)'
     ];
 
-    const rows = targetRows.map(({ rank, user }) => [
-      rank,
-      user.name,
-      user.halaqah || 'Tanpa Halaqah',
-      getSupervisorForUser(user),
-      user.streakDays || 0,
-      resolveUserPeriodXp(user),
-      getUserCurrentYearXp(user),
-      getUserLifetimeXp(user, attendanceSessions)
-    ]);
+    const rows = targetRows.map(({ rank, user }) => {
+      const amalanCounts = getUserAmalanCountsForPeriod(
+        user,
+        effectivePeriodFilter,
+        amalanColumns
+      );
+      return [
+        rank,
+        user.name,
+        user.halaqah || 'Tanpa Halaqah',
+        ...amalanColumns.map((col) => amalanCounts[col.canonicalId] || 0),
+        resolveUserPeriodXp(user),
+        user.streakDays || 0
+      ];
+    });
 
     const periodSlug = effectivePeriodFilter.replace(/[^a-zA-Z0-9_-]+/g, '_');
     const dateStamp = new Date().toISOString().slice(0, 10);
     const filename = `JejakTaqwa_Peringkat_${fileScopeSlug}_${periodSlug}_${dateStamp}`;
     downloadExcelSheet(filename, headers, rows, scope === 'global' ? 'Peringkat Global' : 'Per Halaqah');
-    onShowToast(`Data ${scopeDesc} (${scorePeriodLabel}) berhasil diunduh (.xlsx)!`);
+    onShowToast(`Data ${scopeDesc} (${scorePeriodLabel}) beserta rincian pengerjaan amalan berhasil diunduh (.xlsx)!`);
   };
 
   // Helper to get formatted ranked leaderboard list for a given set of users

@@ -191,6 +191,7 @@ export interface ActiveUser {
   longestStreak?: number;
   activeDates?: string[];
   dailyCompletions?: Record<string, Record<string, DailyTaskCompletionRecord>>;
+  monthlyAmalanCounts?: Record<string, Record<string, number>>;
   assignedHalaqahBy?: string; // 'Dept HX'
   hxAssignmentId?: string;
   hxStatus?: 'Resmi Dept HX' | 'Terdaftar';

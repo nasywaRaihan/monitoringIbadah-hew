@@ -110,8 +110,16 @@ import {
   applyXpDeltaToUser,
   mergeUserScoreFields,
   getCurrentCalendarYear,
+  getCurrentYearMonthKey,
+  getUserCurrentYearXp,
   getYearlyResetNoticeInfo
 } from './services/scorePeriodService';
+import {
+  computeMonthlyAmalanCountsFromDailyLogs,
+  mergeMonthlyAmalanCounts,
+  getExportAmalanColumns,
+  getUserAmalanCountsForPeriod
+} from './services/amalanExportService';
 import { pushNotification } from './services/notificationService';
 
 export default function App() {
@@ -230,6 +238,16 @@ export default function App() {
       secondary.dailyCompletions,
       primary.dailyCompletions
     );
+    const mergedMonthlyAmalanCounts = mergeMonthlyAmalanCounts(
+      mergeMonthlyAmalanCounts(
+        secondary.monthlyAmalanCounts,
+        primary.monthlyAmalanCounts
+      ),
+      mergeMonthlyAmalanCounts(
+        computeMonthlyAmalanCountsFromDailyLogs(secondary.dailyCompletions),
+        computeMonthlyAmalanCountsFromDailyLogs(primary.dailyCompletions)
+      )
+    );
     const mergedActiveDates = Array.from(
       new Set([...(secondary.activeDates || []), ...(primary.activeDates || [])])
     ).sort();
@@ -280,7 +298,8 @@ export default function App() {
           ? primary.lastActiveDate || secondary.lastActiveDate
           : secondary.lastActiveDate || primary.lastActiveDate,
       ...(mergedActiveDates.length > 0 ? { activeDates: mergedActiveDates } : {}),
-      ...(mergedCompletions ? { dailyCompletions: mergedCompletions } : {})
+      ...(mergedCompletions ? { dailyCompletions: mergedCompletions } : {}),
+      ...(mergedMonthlyAmalanCounts ? { monthlyAmalanCounts: mergedMonthlyAmalanCounts } : {})
     };
     const isHxRole = candidateMerged.role === 'dept-hx' || candidateMerged.role === 'hq-admin';
     const evaluated = isHxRole ? null : evaluateStreakOnLoad(candidateMerged);
@@ -1129,6 +1148,10 @@ export default function App() {
       mergedUser.dailyCompletions,
       hasEffectiveCompletions ? { [localTodayStr]: effectiveCompletions } : undefined
     );
+    const nextMonthlyAmalanCounts = mergeMonthlyAmalanCounts(
+      mergedUser.monthlyAmalanCounts,
+      computeMonthlyAmalanCountsFromDailyLogs(nextDailyCompletions)
+    );
 
     // Sync to Firestore if cloud record either lacks today's valid completions OR has stale/contaminated entries or outdated streak
     if (matched.role === 'member') {
@@ -1136,6 +1159,7 @@ export default function App() {
       const cleanTodayMap = nextDailyCompletions?.[localTodayStr] || {};
       const cloudNeedsSync =
         JSON.stringify(cloudTodayRaw) !== JSON.stringify(cleanTodayMap) ||
+        JSON.stringify(matched.monthlyAmalanCounts || {}) !== JSON.stringify(nextMonthlyAmalanCounts || {}) ||
         mergedUser.streakDays !== matched.streakDays ||
         (mergedUser.streakResetDate || '') !== (matched.streakResetDate || '') ||
         mergedUser.scoreYear !== matched.scoreYear ||
@@ -1150,6 +1174,7 @@ export default function App() {
               doc(db, 'users', matched.id),
               sanitizeFirestoreData({
                 dailyCompletions: nextDailyCompletions || {},
+                ...(nextMonthlyAmalanCounts ? { monthlyAmalanCounts: nextMonthlyAmalanCounts } : {}),
                 totalXp: mergedUser.totalXp,
                 scoreYear: mergedUser.scoreYear,
                 lifetimeXp: mergedUser.lifetimeXp,
@@ -1166,6 +1191,7 @@ export default function App() {
                 doc(db, 'users', matched.id),
                 sanitizeFirestoreData({
                   dailyCompletions: nextDailyCompletions || {},
+                  ...(nextMonthlyAmalanCounts ? { monthlyAmalanCounts: nextMonthlyAmalanCounts } : {}),
                   totalXp: mergedUser.totalXp,
                   scoreYear: mergedUser.scoreYear,
                   lifetimeXp: mergedUser.lifetimeXp,
@@ -1188,7 +1214,8 @@ export default function App() {
     const syncedCandidate: ActiveUser = ensureUserYearlyScoreCycle(
       {
         ...mergedUser,
-        ...(nextDailyCompletions ? { dailyCompletions: nextDailyCompletions } : {})
+        ...(nextDailyCompletions ? { dailyCompletions: nextDailyCompletions } : {}),
+        ...(nextMonthlyAmalanCounts ? { monthlyAmalanCounts: nextMonthlyAmalanCounts } : {})
       },
       new Date(directiveClockMs)
     ).user;
@@ -2314,30 +2341,39 @@ export default function App() {
   };
 
   const handleExportAllReciters = () => {
+    const amalanColumns = getExportAmalanColumns();
     const headers = [
       'No',
       'Nama Karyawan',
       'Kelompok Halaqah',
-      'Ustadz/ah Pembimbing',
       'Status Akun',
-      'Streak Hari',
-      'Total XP',
+      ...amalanColumns.map((col) => col.label),
+      'Jumlah XP',
+      'Streak (Hari)',
       'Kode Halaqah'
     ];
     const rows = registeredUsers
       .filter((u) => u.role !== 'dept-hx' && u.role !== 'hq-admin')
-      .map((u, idx) => [
-        idx + 1,
-        u.name,
-        u.halaqah,
-        formatSupervisorDisplayName(u.supervisor),
-        u.role === 'admin' ? `${getUstadzTitle(u)} / Pembimbing` : 'Karyawan Aktif',
-        u.streakDays,
-        u.role === 'admin' ? '-' : u.totalXp,
-        u.halaqahCode || '-'
-      ]);
+      .map((u, idx) => {
+        const counts =
+          u.role === 'member'
+            ? getUserAmalanCountsForPeriod(u, 'current-year', amalanColumns)
+            : {};
+        return [
+          idx + 1,
+          u.name,
+          u.halaqah,
+          u.role === 'admin' ? `${getUstadzTitle(u)} / Pembimbing` : 'Karyawan Aktif',
+          ...amalanColumns.map((col) =>
+            u.role === 'member' ? counts[col.canonicalId] || 0 : '-'
+          ),
+          u.role === 'admin' ? '-' : getUserCurrentYearXp(u),
+          u.role === 'admin' ? '-' : u.streakDays || 0,
+          u.halaqahCode || '-'
+        ];
+      });
     downloadPerColumnCSV('Data_Karyawan_JejakTaqwa_Lokal', headers, rows, 'Karyawan');
-    showToast('Alhamdulillah! Seluruh data karyawan berhasil diekspor ke file Excel (.xlsx).');
+    showToast('Alhamdulillah! Seluruh data karyawan & rincian pengerjaan amalan berhasil diekspor (.xlsx).');
   };
 
   const handleDeleteSantriByDeptHX = async (studentId: string) => {
@@ -2810,6 +2846,10 @@ export default function App() {
     const updatedDailyCompletions = mergeDailyCompletions(activeUser.dailyCompletions, {
       [localTodayStr]: userCompletions
     });
+    const updatedMonthlyAmalanCounts = mergeMonthlyAmalanCounts(
+      activeUser.monthlyAmalanCounts,
+      computeMonthlyAmalanCountsFromDailyLogs(updatedDailyCompletions)
+    );
     const isCheckingHaidTask = Boolean(task.isHaidTask || taskId.startsWith('haid-'));
 
     const userWithDelta = isMonitoringHx
@@ -2828,6 +2868,7 @@ export default function App() {
       ...(streakResult.streakResetDate ? { streakResetDate: streakResult.streakResetDate } : {}),
       activeDates: streakResult.activeDates,
       dailyCompletions: updatedDailyCompletions,
+      ...(updatedMonthlyAmalanCounts ? { monthlyAmalanCounts: updatedMonthlyAmalanCounts } : {}),
       ...(isCheckingHaidTask
         ? {
             isHaidMode: true,
@@ -2865,6 +2906,7 @@ export default function App() {
             ...(streakResult.streakResetDate ? { streakResetDate: streakResult.streakResetDate } : {}),
             activeDates: streakResult.activeDates,
             dailyCompletions: updatedDailyCompletions,
+            ...(updatedMonthlyAmalanCounts ? { monthlyAmalanCounts: updatedMonthlyAmalanCounts } : {}),
             ...(isCheckingHaidTask
               ? {
                   isHaidMode: true,

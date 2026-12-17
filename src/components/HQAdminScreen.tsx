@@ -65,6 +65,10 @@ import {
   formatMonthKeyIndonesian,
   getCurrentCalendarYear
 } from '../services/scorePeriodService';
+import {
+  getExportAmalanColumns,
+  getUserAmalanCountsForPeriod
+} from '../services/amalanExportService';
 
 export interface HalaqahDetail {
   id: string;
@@ -936,20 +940,33 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
   };
 
   const handleExportHalaqahCSV = (group: any) => {
-    const headers = ['No', 'ID Karyawan', 'Nama Karyawan', 'Halaqah', 'Ustadz/ah Pembimbing', 'Streak Hari', 'Total XP', 'Akurasi Tajwid'];
-    const rows = group.members.map((m: any, idx: number) => [
-      idx + 1,
-      m.id,
-      m.name,
-      group.halaqahName,
-      group.supervisor,
-      `${m.streakDays ?? 0} hari`,
-      m.totalXp ?? 0,
-      `${m.tajweedAcc ?? 0}%`
-    ]);
+    const amalanColumns = getExportAmalanColumns();
+    const headers = [
+      'No',
+      'Nama Karyawan',
+      'Halaqah',
+      ...amalanColumns.map((col) => col.label),
+      'Jumlah XP',
+      'Streak (Hari)'
+    ];
+    const rows = group.members.map((m: any, idx: number) => {
+      const counts = getUserAmalanCountsForPeriod(
+        m as ActiveUser,
+        'current-year',
+        amalanColumns
+      );
+      return [
+        idx + 1,
+        m.name,
+        group.halaqahName,
+        ...amalanColumns.map((col) => counts[col.canonicalId] || 0),
+        m.totalXp ?? 0,
+        m.streakDays ?? 0
+      ];
+    });
     const filename = `Daftar_Anggota_${group.halaqahName.replace(/\s+/g, '_')}_${new Date().toISOString().slice(0, 10)}`;
     downloadPerColumnCSV(filename, headers, rows);
-    onShowToast(`File CSV anggota ${group.halaqahName} berhasil diunduh (terformat rapi per kolom)`);
+    onShowToast(`Rekap anggota ${group.halaqahName} & rincian amalan berhasil diunduh (.xlsx)`);
   };
 
   // Dashboard browsing states (Lihat Halaqah, List Karyawan, List Ustadz/ah, Rekap Presensi, Kelola Amalan Paten, Pantau Tugas Ustadz)
@@ -1608,7 +1625,8 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
             lastActiveDate: u.lastActiveDate,
             longestStreak: u.longestStreak,
             activeDates: u.activeDates,
-            dailyCompletions: u.dailyCompletions
+            dailyCompletions: u.dailyCompletions,
+            monthlyAmalanCounts: u.monthlyAmalanCounts
           };
           const key = `${u.role}:${normalizePersonNameKey(u.name, u.role)}`;
           const existing = byNameRole.get(key);
@@ -1936,15 +1954,14 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
   }, [allRecitersList, selectedGroup, selectedStatus, searchQuery, groups]);
 
   const handleExportCSV = () => {
+    const amalanColumns = getExportAmalanColumns();
     const headers = [
       'No',
       'Nama Karyawan',
       'Kelompok Halaqah',
-      'Ustadz/ah Pembimbing',
-      'Streak Hari',
-      `Skor Tahun ${currentCalendarYear}`,
-      'Total Keseluruhan (All-Time)',
-      'Status'
+      ...amalanColumns.map((col) => col.label),
+      'Jumlah XP',
+      'Streak (Hari)'
     ];
     const rows = filteredReciters.map((r, idx) => {
       const matchedStudent = allStudentsList.find((st: any) => st.id === r.id);
@@ -1954,26 +1971,25 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
           : matchedStudent
           ? getUserCurrentYearXp(matchedStudent as ActiveUser)
           : 0;
-      const allTimeXp =
-        typeof r.lifetimeXp === 'number'
-          ? r.lifetimeXp
-          : matchedStudent
-          ? getUserLifetimeXp(matchedStudent as ActiveUser, activeAttendanceSessions)
-          : 0;
+      const counts = matchedStudent
+        ? getUserAmalanCountsForPeriod(
+            matchedStudent as ActiveUser,
+            'current-year',
+            amalanColumns
+          )
+        : {};
       return [
         idx + 1,
         r.name,
         r.group,
-        r.supervisor,
-        `${r.streakDays} hari`,
+        ...amalanColumns.map((col) => counts[col.canonicalId] || 0),
         currentYrXp,
-        allTimeXp,
-        r.status
+        r.streakDays || 0
       ];
     });
     const filename = `JejakTaqwa_Data_Karyawan_${new Date().toISOString().slice(0, 10)}`;
     downloadPerColumnCSV(filename, headers, rows);
-    onShowToast('File Excel Sheet Data Karyawan berhasil diunduh (terformat rapi per kolom)!');
+    onShowToast('File Excel Data Karyawan & rincian amalan berhasil diunduh (.xlsx)!');
   };
 
   const handleAddReciter = () => {
