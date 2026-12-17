@@ -12,7 +12,7 @@ interface MuraqabahConfirmModalProps {
   onClose: () => void;
   task: DailyTask | null;
   prayerStatus?: PrayerWindowStatus | null;
-  selectedPrayerMode: 'jamaah' | 'munfarid';
+  selectedPrayerMode: 'jamaah' | 'munfarid' | null;
   onChangePrayerMode: (mode: 'jamaah' | 'munfarid') => void;
   fastingNote?: string;
   tilawahTier?: TilawahTierConfig | null;
@@ -36,6 +36,7 @@ export const MuraqabahConfirmModal: React.FC<MuraqabahConfirmModalProps> = ({
 
   // Pilihan Jamaah / Munfarid HANYA untuk 5 Sholat Wajib (Subuh, Dzuhur, Ashar, Maghrib, Isya')
   const isFardhuPrayer = isFiveDailyFardhuPrayer(task);
+  const needsPrayerModeSelection = isFardhuPrayer && !selectedPrayerMode;
   const isLate = Boolean(prayerStatus?.isLate);
 
   const baseTaskXp =
@@ -53,6 +54,8 @@ export const MuraqabahConfirmModal: React.FC<MuraqabahConfirmModalProps> = ({
     originalXp,
     isLate
   );
+  const munfaridLateResult = calculateTaskXpWithLatePolicy(baseTaskXp, isLate);
+  const jamaahLateResult = calculateTaskXpWithLatePolicy(baseTaskXp + jamaahBonusXp, isLate);
 
   return (
     <div className="fixed inset-0 z-[60] bg-[#141b2b]/60 backdrop-blur-md flex items-center justify-center p-3 sm:p-4 overflow-y-auto">
@@ -95,17 +98,29 @@ export const MuraqabahConfirmModal: React.FC<MuraqabahConfirmModalProps> = ({
 
         {/* Prayer Jamaah vs Munfarid Selection (ONLY for 5 Fardhu Prayers) */}
         {isFardhuPrayer && (
-          <div className="p-3 rounded-2xl bg-[#f9f9ff] border border-[#1b4332]/10 space-y-2">
-            <div className="flex items-center justify-between">
+          <div
+            className={`p-3 rounded-2xl border space-y-2 transition-colors ${
+              needsPrayerModeSelection
+                ? 'bg-amber-50/70 border-amber-300'
+                : 'bg-[#f9f9ff] border-[#1b4332]/10'
+            }`}
+          >
+            <div className="flex items-center justify-between gap-2">
               <span className="text-xs font-bold text-[#012d1d] flex items-center gap-1.5">
                 <span className="material-symbols-outlined text-[16px] text-[#00452c]">
                   mosque
                 </span>
                 Metode Pelaksanaan Sholat Wajib:
               </span>
-              <span className="text-[11px] text-[#717973]">
-                {prayerStatus?.timeRangeLabel || ''}
-              </span>
+              {needsPrayerModeSelection ? (
+                <span className="text-[10px] font-bold text-amber-800 bg-amber-100 px-2 py-0.5 rounded-full border border-amber-200 shrink-0">
+                  Wajib Pilih
+                </span>
+              ) : (
+                <span className="text-[11px] text-[#717973] shrink-0">
+                  {prayerStatus?.timeRangeLabel || ''}
+                </span>
+              )}
             </div>
 
             <div className="grid grid-cols-2 gap-2">
@@ -176,27 +191,37 @@ export const MuraqabahConfirmModal: React.FC<MuraqabahConfirmModalProps> = ({
                     : 'Dalam Rentang Waktu Tepat'}
                 </span>
                 <span className="text-[10px] sm:text-[11px] opacity-80 block truncate">
-                  {isLate
+                  {needsPrayerModeSelection
+                    ? `Pilih Berjamaah atau Munfarid (${prayerStatus.timeRangeLabel})`
+                    : isLate
                     ? `Penyesuaian terlambat: 75% dari ${formatXpValue(originalXp)} XP (${formatXpValue(calculatedXp)} XP)`
                     : `Waktu pengisian: ${prayerStatus.timeRangeLabel}`}
                 </span>
               </div>
             </div>
             <div className="text-right shrink-0">
-              <div className="flex items-center justify-end gap-1">
-                {isLate && (
-                  <span className="text-[10px] text-[#717973] line-through">
-                    +{formatXpValue(originalXp)} XP
-                  </span>
-                )}
+              {needsPrayerModeSelection ? (
                 <span className="text-xs font-bold block text-[#012d1d]">
-                  +{formatXpValue(calculatedXp)} XP
+                  +{formatXpValue(munfaridLateResult.earnedXp)} / +{formatXpValue(jamaahLateResult.earnedXp)} XP
                 </span>
-              </div>
-              {isLate && (
-                <span className="text-[10px] font-bold text-amber-800 bg-amber-100 px-1.5 py-0.2 rounded-full">
-                  75% Poin (-{formatXpValue(deductedXp)} XP)
-                </span>
+              ) : (
+                <>
+                  <div className="flex items-center justify-end gap-1">
+                    {isLate && (
+                      <span className="text-[10px] text-[#717973] line-through">
+                        +{formatXpValue(originalXp)} XP
+                      </span>
+                    )}
+                    <span className="text-xs font-bold block text-[#012d1d]">
+                      +{formatXpValue(calculatedXp)} XP
+                    </span>
+                  </div>
+                  {isLate && (
+                    <span className="text-[10px] font-bold text-amber-800 bg-amber-100 px-1.5 py-0.2 rounded-full">
+                      75% Poin (-{formatXpValue(deductedXp)} XP)
+                    </span>
+                  )}
+                </>
               )}
             </div>
           </div>
@@ -276,16 +301,27 @@ export const MuraqabahConfirmModal: React.FC<MuraqabahConfirmModalProps> = ({
           </button>
           <button
             type="button"
+            disabled={needsPrayerModeSelection}
             onClick={onConfirm}
-            className="w-full flex-1 py-3 px-4 rounded-xl bg-[#012d1d] hover:bg-[#1b4332] text-white text-xs font-bold flex items-center justify-center gap-2 shadow-md active:scale-98 transition-all cursor-pointer min-h-[46px]"
+            className={`w-full flex-1 py-3 px-4 rounded-xl text-xs font-bold flex items-center justify-center gap-2 transition-all min-h-[46px] ${
+              needsPrayerModeSelection
+                ? 'bg-[#e4e6ed] text-[#717973] cursor-not-allowed'
+                : 'bg-[#012d1d] hover:bg-[#1b4332] text-white shadow-md active:scale-98 cursor-pointer'
+            }`}
           >
             <span
-              className="material-symbols-outlined text-[18px] text-[#fed488]"
+              className={`material-symbols-outlined text-[18px] ${
+                needsPrayerModeSelection ? 'text-[#717973]' : 'text-[#fed488]'
+              }`}
               style={{ fontVariationSettings: "'FILL' 1" }}
             >
-              check_circle
+              {needsPrayerModeSelection ? 'touch_app' : 'check_circle'}
             </span>
-            <span className="truncate">Bismillah, Saya Bersaksi Telah Mengerjakan (+{formatXpValue(calculatedXp)} XP)</span>
+            <span className="truncate">
+              {needsPrayerModeSelection
+                ? 'Pilih Berjamaah atau Munfarid Terlebih Dahulu'
+                : `Bismillah, Saya Bersaksi Telah Mengerjakan (+${formatXpValue(calculatedXp)} XP)`}
+            </span>
           </button>
         </div>
       </div>

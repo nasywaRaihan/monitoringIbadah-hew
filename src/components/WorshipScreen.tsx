@@ -474,7 +474,7 @@ export const WorshipScreen: React.FC<WorshipScreenProps> = ({
   const [showFastingModal, setShowFastingModal] = useState<boolean>(false);
   const [showTilawahModal, setShowTilawahModal] = useState<boolean>(false);
   const [showMuraqabahModal, setShowMuraqabahModal] = useState<boolean>(false);
-  const [selectedPrayerMode, setSelectedPrayerMode] = useState<'jamaah' | 'munfarid'>('jamaah');
+  const [selectedPrayerMode, setSelectedPrayerMode] = useState<'jamaah' | 'munfarid' | null>(null);
   const [fastingNote, setFastingNote] = useState<string>('');
   const [selectedTilawahTier, setSelectedTilawahTier] = useState<TilawahTierConfig | null>(null);
   const [tilawahNote, setTilawahNote] = useState<string>('');
@@ -513,7 +513,7 @@ export const WorshipScreen: React.FC<WorshipScreenProps> = ({
     }
 
     setSelectedTaskForConfirm(task);
-    setSelectedPrayerMode('jamaah');
+    setSelectedPrayerMode(null);
     setFastingNote('');
     setSelectedTilawahTier(null);
     setTilawahNote('');
@@ -558,6 +558,10 @@ export const WorshipScreen: React.FC<WorshipScreenProps> = ({
 
     const isTilawah = isTilawahAmalan(task) && Boolean(selectedTilawahTier);
     const isFardhuPrayer = isFiveDailyFardhuPrayer(task);
+    if (isFardhuPrayer && !selectedPrayerMode) {
+      onShowToast('Silakan pilih metode pelaksanaan sholat (Berjamaah atau Munfarid) terlebih dahulu.');
+      return;
+    }
     const baseTaskXp = isTilawah && selectedTilawahTier
       ? Number(selectedTilawahTier.xp)
       : Number(task.xp) || 15;
