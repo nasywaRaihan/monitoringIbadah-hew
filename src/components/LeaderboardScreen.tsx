@@ -4,6 +4,19 @@ import { db } from '../services/firebase';
 import { LeaderboardUser, ActiveUser, HalaqahAttendanceSession } from '../types';
 import { DEFAULT_BASE_HALAQAHS, HalaqahDetail } from './HQAdminScreen';
 import { PremiumInitialAvatar } from './PremiumInitialAvatar';
+import { BadgesModal } from './BadgesModal';
+import { BadgeDetailModal } from './BadgeDetailModal';
+import {
+  AchievementBadge,
+  DEFAULT_ACHIEVEMENT_BADGES,
+  getStoredBadges,
+  checkUserUnlockedBadge,
+  getUserBadgeUnlockDate,
+  getUserBadgeUnlockXp,
+  formatBadgeDate,
+  formatBadgeXp,
+  sortBadgesForDisplay
+} from '../services/badgeService';
 import { getUstadzTitle, formatSupervisorDisplayName } from '../services/ustadzTitle';
 import { evaluateStreakOnLoad } from '../services/streakService';
 import {
@@ -15,7 +28,8 @@ import {
   getUserLifetimeXp,
   getAvailableHistoryYears,
   getAvailableHistoryMonths,
-  formatMonthKeyIndonesian
+  formatMonthKeyIndonesian,
+  getYearlyResetNoticeInfo
 } from '../services/scorePeriodService';
 import { downloadExcelSheet } from '../services/csvExport';
 import {
@@ -56,14 +70,9 @@ export const LeaderboardScreen: React.FC<LeaderboardScreenProps> = ({
   attendanceSessions = []
 }) => {
   const isDeptHX = activeUser?.role === 'dept-hx' || activeUser?.role === 'hq-admin';
+  const [isBadgesModalOpen, setIsBadgesModalOpen] = useState(false);
+  const [selectedBadgeForDetail, setSelectedBadgeForDetail] = useState<AchievementBadge | null>(null);
   const [scope, setScope] = useState<'group' | 'global'>('group');
-  const [selectedMilestone, setSelectedMilestone] = useState<{
-    title: string;
-    desc: string;
-    xp: string;
-    icon: string;
-    tips: string;
-  } | null>(null);
   const [selectedLeaderboardUser, setSelectedLeaderboardUser] = useState<LeaderboardUser | null>(null);
   const [liveUsers, setLiveUsers] = useState<ActiveUser[]>([]);
   
@@ -105,6 +114,25 @@ export const LeaderboardScreen: React.FC<LeaderboardScreenProps> = ({
         users.push({ id: docSnap.id, ...docSnap.data() } as ActiveUser);
       });
       setLiveUsers(users);
+    });
+    return () => unsub();
+  }, []);
+
+  const [badgesList, setBadgesList] = useState<AchievementBadge[]>(getStoredBadges());
+  useEffect(() => {
+    const unsub = onSnapshot(collection(db, 'badges'), (snapshot) => {
+      const badges: AchievementBadge[] = [];
+      snapshot.forEach((docSnap) => {
+        const b = { id: docSnap.id, ...docSnap.data() } as AchievementBadge;
+        if (b && b.id) badges.push(b);
+      });
+      if (badges.length > 0) {
+        const existingIds = new Set(badges.map((b) => b.id));
+        const missingDefaults = DEFAULT_ACHIEVEMENT_BADGES.filter((b) => !existingIds.has(b.id));
+        setBadgesList(missingDefaults.length > 0 ? [...badges, ...missingDefaults] : badges);
+      } else {
+        setBadgesList(getStoredBadges());
+      }
     });
     return () => unsub();
   }, []);
@@ -369,6 +397,20 @@ export const LeaderboardScreen: React.FC<LeaderboardScreenProps> = ({
     return formatLeaderboardUsers(allEmployees);
   }, [allEmployees, activeUser?.id, effectivePeriodFilter, attendanceSessions]);
 
+  // Global ranking of current active user
+  const userGlobalRank = useMemo(() => {
+    if (!activeUser) return undefined;
+    const rankIndex = nationalLeaderboard.findIndex((u) => u.isCurrentUser);
+    return rankIndex >= 0 ? rankIndex + 1 : undefined;
+  }, [nationalLeaderboard, activeUser]);
+
+  // Year-end reset window check & badge ordering (Top 1-3 moved to front near reset)
+  const resetNotice = useMemo(() => getYearlyResetNoticeInfo(activeUser), [activeUser]);
+  const sortedBadgesList = useMemo(
+    () => sortBadgesForDisplay(badgesList, resetNotice.isNearReset),
+    [badgesList, resetNotice.isNearReset]
+  );
+
   // Halaqah-specific ranking for current view
   // If Dept HX & specific halaqah chosen: use that. If member: use activeUser's halaqah
   const activeHalaqahTarget = isDeptHX
@@ -448,16 +490,16 @@ export const LeaderboardScreen: React.FC<LeaderboardScreenProps> = ({
               : 'bg-[#e9edff]'
           }`}
         >
-          <span className="material-symbols-outlined text-[13px] sm:text-[15px] text-[#775a19] shrink-0">
-            {isDeptHX && effectivePeriodFilter !== 'current-year' ? 'history_edu' : 'schedule'}
-          </span>
-          <span className="text-[10px] sm:text-xs text-[#141b2b] font-semibold">
-            {isDeptHX && effectivePeriodFilter !== 'current-year'
-              ? scorePeriodLabel
-              : `Periode ${currentCalendarYear} • Reset 1 Jan`}
-          </span>
+            <span className="material-symbols-outlined text-[13px] sm:text-[15px] text-[#775a19] shrink-0">
+              {isDeptHX && effectivePeriodFilter !== 'current-year' ? 'history_edu' : 'schedule'}
+            </span>
+            <span className="text-[10px] sm:text-xs text-[#141b2b] font-semibold">
+              {isDeptHX && effectivePeriodFilter !== 'current-year'
+                ? scorePeriodLabel
+                : `Periode ${currentCalendarYear} • Reset 1 Jan`}
+            </span>
+          </div>
         </div>
-      </div>
 
       {/* Floating Active User Sticky Ranking Card or Supervisor Monitoring Banner (Placed directly below 'berlomba-lomba' and above Scope Buttons) */}
       {isDeptHX || activeUser?.role === 'admin' ? (
@@ -1282,58 +1324,145 @@ export const LeaderboardScreen: React.FC<LeaderboardScreenProps> = ({
             </div>
           </div>
 
-          {/* Gamification Achievement Badges Horizontal Carousel (Locked) */}
+          {/* Gamification Achievement Badges Horizontal Carousel */}
           <div className="w-full space-y-2.5">
             <div className="flex items-center justify-between">
-              <div className="flex items-center gap-1.5">
-                <span className="material-symbols-outlined text-[#717973] text-[20px]">lock</span>
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <span
+                  className="material-symbols-outlined text-[#fed488] text-[20px]"
+                  style={{ fontVariationSettings: "'FILL' 1" }}
+                >
+                  military_tech
+                </span>
                 <h3 className="text-sm font-bold text-[#141b2b]">Lencana Capaian Ibadah</h3>
+                <span className="px-2 py-0.5 rounded-full bg-[#e9fbf2] text-[#00452c] text-[10px] font-bold">
+                  {sortedBadgesList.filter((b) => (activeUser ? checkUserUnlockedBadge(activeUser, b, userGlobalRank) : false)).length} / {sortedBadgesList.length} Diraih
+                </span>
+                {resetNotice.isNearReset && (
+                  <span className="px-2 py-0.5 rounded-full bg-[#fff3d1] border border-[#d4af37]/50 text-[#785a1a] text-[10px] font-bold inline-flex items-center gap-1">
+                    <span className="material-symbols-outlined text-[12px]">emoji_events</span>
+                    <span>Top 3 Akhir Tahun • {resetNotice.daysRemaining}h</span>
+                  </span>
+                )}
               </div>
-              <span className="inline-flex items-center gap-1 text-[11px] text-amber-900 bg-amber-100 px-2.5 py-0.5 rounded-full font-bold">
-                <span className="material-symbols-outlined text-[13px]">lock</span>
-                Dikunci Sementara
-              </span>
+              <button
+                type="button"
+                onClick={() => setIsBadgesModalOpen(true)}
+                className="inline-flex items-center gap-1 text-[11px] text-[#00452c] hover:text-[#012d1d] font-bold transition-colors cursor-pointer"
+              >
+                <span>Lihat Semua</span>
+                <span className="material-symbols-outlined text-[14px]">arrow_forward</span>
+              </button>
             </div>
 
-            <div className="flex gap-3 overflow-x-auto pb-1 -mx-4 px-4 no-scrollbar">
-              {[
-                {
-                  title: 'Master Itqan',
-                  desc: 'Lencana dikunci sementara selama fokus uji coba mutaba\'ah amalan.'
-                },
-                {
-                  title: 'Penjaga Masjid',
-                  desc: 'Lencana dikunci sementara selama fokus uji coba mutaba\'ah amalan.'
-                },
-                {
-                  title: 'Pembelajar Tanggap',
-                  desc: 'Lencana dikunci sementara selama fokus uji coba mutaba\'ah amalan.'
-                }
-              ].map((badgeItem) => (
-                <div
-                  key={badgeItem.title}
-                  onClick={() =>
-                    onShowToast('Fitur Lencana Capaian Ibadah sedang dikunci sementara 🔒')
-                  }
-                  className="min-w-[210px] bg-[#f1f3ff]/80 p-3.5 rounded-2xl flex items-start gap-3 shadow-xs border border-[#1b4332]/10 shrink-0 cursor-pointer opacity-80 select-none"
-                >
-                  <div className="w-10 h-10 rounded-full bg-[#dce2f7] flex items-center justify-center text-[#414844] shrink-0">
-                    <span className="material-symbols-outlined text-[20px]">lock</span>
-                  </div>
-                  <div className="min-w-0">
-                    <div className="text-xs font-bold text-[#141b2b] truncate flex items-center gap-1">
-                      <span>{badgeItem.title}</span>
+            <div className="flex gap-2.5 overflow-x-auto pb-2 pt-0.5 -mx-4 px-4 md:mx-0 md:px-0 no-scrollbar snap-x snap-mandatory">
+              {sortedBadgesList.map((badgeItem) => {
+                const unlocked = activeUser ? checkUserUnlockedBadge(activeUser, badgeItem, userGlobalRank) : false;
+                const unlockDate = activeUser ? getUserBadgeUnlockDate(activeUser, badgeItem, userGlobalRank) : undefined;
+                const unlockXp = activeUser ? getUserBadgeUnlockXp(activeUser, badgeItem, userGlobalRank) : undefined;
+                const isYearEnd = badgeItem.category === 'year-end-top3';
+                const shortTarget =
+                  isYearEnd
+                    ? `Top #${badgeItem.targetValue} Global`
+                    : badgeItem.category === 'streak'
+                    ? `${badgeItem.targetValue} Hari`
+                    : badgeItem.category === 'xp'
+                    ? `${badgeItem.targetValue.toLocaleString('id-ID')} XP`
+                    : badgeItem.category === 'amalan'
+                    ? `${badgeItem.targetValue}x Amalan`
+                    : 'Khusus';
+
+                return (
+                  <div
+                    key={badgeItem.id}
+                    onClick={() => setSelectedBadgeForDetail(badgeItem)}
+                    className={`w-[136px] sm:w-[148px] shrink-0 snap-start p-3 rounded-2xl flex flex-col items-center text-center shadow-xs border cursor-pointer select-none transition-all duration-200 hover:-translate-y-0.5 hover:shadow-md relative overflow-hidden ${
+                      unlocked
+                        ? isYearEnd
+                          ? 'bg-gradient-to-b from-[#fffdf4] to-[#fff4d6] border-[#d4af37] hover:border-[#785a1a]'
+                          : 'bg-gradient-to-b from-[#effcf5] to-white border-[#00452c]/25 hover:border-[#00452c]'
+                        : isYearEnd
+                        ? 'bg-gradient-to-b from-[#fffcf5] to-[#f8f9ff] border-[#fed488]/60 hover:border-[#d4af37]'
+                        : 'bg-[#f4f6fc] border-[#1b4332]/10 hover:bg-white hover:border-[#1b4332]/25'
+                    }`}
+                    title="Klik untuk melihat detail lencana ini"
+                  >
+                    {/* Top accent bar for exclusive year-end badges */}
+                    {isYearEnd && (
+                      <div className="absolute top-0 inset-x-0 h-1 bg-gradient-to-r from-[#fed488] via-[#d4af37] to-[#785a1a]" />
+                    )}
+
+                    {/* Medal Icon with Corner Status Indicator */}
+                    <div className="relative mt-0.5 mb-2.5">
+                      <div
+                        className={`w-12 h-12 rounded-2xl flex items-center justify-center shadow-xs transition-transform ${
+                          unlocked
+                            ? isYearEnd
+                              ? 'bg-gradient-to-br from-[#fed488] via-[#d4af37] to-[#785a1a] text-white ring-2 ring-[#fed488]/50'
+                              : 'bg-[#012d1d] text-[#fed488] ring-2 ring-[#00452c]/15'
+                            : isYearEnd
+                            ? 'bg-[#f7ebd0] text-[#9a7424]'
+                            : 'bg-[#e3e7f5] text-[#717973]'
+                        }`}
+                        style={unlocked && badgeItem.badgeColor && !isYearEnd ? { backgroundColor: badgeItem.badgeColor } : undefined}
+                      >
+                        <span
+                          className="material-symbols-outlined text-[24px]"
+                          style={{ fontVariationSettings: unlocked ? "'FILL' 1" : "'FILL' 0" }}
+                        >
+                          {badgeItem.icon || 'military_tech'}
+                        </span>
+                      </div>
+
+                      <span
+                        className={`absolute -bottom-1 -right-1 w-5 h-5 rounded-full flex items-center justify-center border-2 border-white shadow-xs ${
+                          unlocked
+                            ? isYearEnd
+                              ? 'bg-[#d4af37] text-white'
+                              : 'bg-[#00452c] text-[#92f7c3]'
+                            : 'bg-[#dce2f7] text-[#5e6660]'
+                        }`}
+                      >
+                        <span
+                          className="material-symbols-outlined text-[11px]"
+                          style={{ fontVariationSettings: unlocked ? "'FILL' 1" : "'FILL' 0" }}
+                        >
+                          {unlocked ? 'verified' : 'lock'}
+                        </span>
+                      </span>
                     </div>
-                    <div className="text-[11px] text-[#717973] line-clamp-2 mt-0.5">
-                      {badgeItem.desc}
+
+                    {/* Title (max 2 lines) */}
+                    <div className={`text-[11px] font-bold leading-snug line-clamp-2 min-h-[2.1em] ${
+                      unlocked ? 'text-[#141b2b]' : 'text-[#414844]'
+                    }`}>
+                      {badgeItem.title}
                     </div>
-                    <span className="inline-flex items-center gap-1 mt-1.5 px-2 py-0.5 rounded-full bg-white text-[10px] text-[#414844] font-bold border border-[#1b4332]/10">
-                      <span className="material-symbols-outlined text-[11px]">lock</span>
-                      Dikunci
-                    </span>
+
+                    {/* Compact Footer Chip (Date + XP when unlocked) */}
+                    <div
+                      className={`mt-2 px-2 py-0.5 rounded-full text-[9.5px] font-semibold max-w-full truncate ${
+                        unlocked
+                          ? isYearEnd
+                            ? 'bg-[#fed488]/60 text-[#6e4f0e]'
+                            : 'bg-[#e3f7ec] text-[#00452c]'
+                          : isYearEnd
+                          ? 'bg-[#fdf1d4] text-[#785a1a]'
+                          : 'bg-white text-[#717973] border border-[#1b4332]/10'
+                      }`}
+                    >
+                      {unlocked && unlockDate ? formatBadgeDate(unlockDate) : shortTarget}
+                    </div>
+                    {unlocked && typeof unlockXp === 'number' && (
+                      <div className={`mt-1 text-[9.5px] font-extrabold tabular-nums ${
+                        isYearEnd ? 'text-[#785a1a]' : 'text-[#00452c]'
+                      }`}>
+                        {formatBadgeXp(unlockXp)}
+                      </div>
+                    )}
                   </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           </div>
 
@@ -1590,67 +1719,22 @@ export const LeaderboardScreen: React.FC<LeaderboardScreenProps> = ({
         </div>
       )}
 
-      {/* Modal Detail Lencana Capaian Ibadah */}
-      {selectedMilestone && (
-        <div
-          onClick={() => setSelectedMilestone(null)}
-          className="fixed inset-0 z-[65] bg-[#141b2b]/60 backdrop-blur-sm flex items-center justify-center p-4 animate-in fade-in duration-150"
-        >
-          <div
-            onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-sm bg-white rounded-3xl p-5 sm:p-6 shadow-2xl border border-[#1b4332]/15 space-y-4 animate-in zoom-in-95 duration-150"
-          >
-            <div className="flex items-center justify-between pb-3 border-b border-[#f1f3ff]">
-              <div className="flex items-center gap-2.5">
-                <div className="w-10 h-10 rounded-2xl bg-[#fed488]/40 text-[#775a19] flex items-center justify-center">
-                  <span
-                    className="material-symbols-outlined text-[22px]"
-                    style={{ fontVariationSettings: "'FILL' 1" }}
-                  >
-                    {selectedMilestone.icon}
-                  </span>
-                </div>
-                <div>
-                  <span className="text-[10px] font-bold text-[#775a19] uppercase tracking-wider block">
-                    Lencana Capaian Ibadah
-                  </span>
-                  <h3 className="text-base font-bold text-[#141b2b]">{selectedMilestone.title}</h3>
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => setSelectedMilestone(null)}
-                className="w-8 h-8 rounded-full bg-[#f1f3ff] hover:bg-[#e4e7ff] text-[#414844] flex items-center justify-center cursor-pointer"
-              >
-                <span className="material-symbols-outlined text-[18px]">close</span>
-              </button>
-            </div>
+      {/* Standalone Detail Lencana Tunggal yang Dipilih */}
+      <BadgeDetailModal
+        badge={selectedBadgeForDetail}
+        isOpen={Boolean(selectedBadgeForDetail)}
+        onClose={() => setSelectedBadgeForDetail(null)}
+        user={activeUser}
+        globalRank={userGlobalRank}
+      />
 
-            <div className="p-3.5 rounded-2xl bg-[#f9f9ff] border border-[#1b4332]/10 space-y-2 text-xs text-[#414844] leading-relaxed">
-              <div className="flex items-center justify-between">
-                <span className="font-bold text-[#141b2b]">Apresiasi Poin:</span>
-                <span className="px-2.5 py-0.5 rounded-full bg-[#c1ecd4] text-[#002114] font-bold">
-                  {selectedMilestone.xp}
-                </span>
-              </div>
-              <p>{selectedMilestone.desc}</p>
-            </div>
-
-            <div className="p-3 rounded-xl bg-amber-50/70 border border-amber-200/60 text-[11px] text-amber-950">
-              <strong className="block mb-0.5">💡 Tips Meraih Lencana:</strong>
-              {selectedMilestone.tips}
-            </div>
-
-            <button
-              type="button"
-              onClick={() => setSelectedMilestone(null)}
-              className="w-full py-2.5 rounded-2xl bg-[#012d1d] hover:bg-[#1b4332] text-white text-xs font-bold transition-all shadow-xs cursor-pointer"
-            >
-              Mengerti
-            </button>
-          </div>
-        </div>
-      )}
+      {/* Koleksi Semua Lencana (Dibuka via 'Lihat Semua') */}
+      <BadgesModal
+        isOpen={isBadgesModalOpen}
+        onClose={() => setIsBadgesModalOpen(false)}
+        user={activeUser}
+        globalRank={userGlobalRank}
+      />
     </div>
   );
 };

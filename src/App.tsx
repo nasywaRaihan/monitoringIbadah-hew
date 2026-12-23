@@ -121,6 +121,7 @@ import {
   getUserAmalanCountsForPeriod
 } from './services/amalanExportService';
 import { pushNotification } from './services/notificationService';
+import { syncUserBadges, getStoredBadges } from './services/badgeService';
 
 export default function App() {
   // Splash & Authentication Lifecycle State
@@ -281,6 +282,15 @@ export default function App() {
         ? primary.lastScoreDecrementAt || secondary.lastScoreDecrementAt
         : secondary.lastScoreDecrementAt || primary.lastScoreDecrementAt;
 
+    const mergedUnlockedBadges = {
+      ...(secondary.unlockedBadges || {}),
+      ...(primary.unlockedBadges || {})
+    };
+    const mergedUnlockedBadgeXp = {
+      ...(secondary.unlockedBadgeXp || {}),
+      ...(primary.unlockedBadgeXp || {})
+    };
+
     const candidateMerged: ActiveUser = {
       ...secondary,
       ...primary,
@@ -299,7 +309,9 @@ export default function App() {
           : secondary.lastActiveDate || primary.lastActiveDate,
       ...(mergedActiveDates.length > 0 ? { activeDates: mergedActiveDates } : {}),
       ...(mergedCompletions ? { dailyCompletions: mergedCompletions } : {}),
-      ...(mergedMonthlyAmalanCounts ? { monthlyAmalanCounts: mergedMonthlyAmalanCounts } : {})
+      ...(mergedMonthlyAmalanCounts ? { monthlyAmalanCounts: mergedMonthlyAmalanCounts } : {}),
+      ...(Object.keys(mergedUnlockedBadges).length > 0 ? { unlockedBadges: mergedUnlockedBadges } : {}),
+      ...(Object.keys(mergedUnlockedBadgeXp).length > 0 ? { unlockedBadgeXp: mergedUnlockedBadgeXp } : {})
     };
     const isHxRole = candidateMerged.role === 'dept-hx' || candidateMerged.role === 'hq-admin';
     const evaluated = isHxRole ? null : evaluateStreakOnLoad(candidateMerged);
@@ -1175,6 +1187,8 @@ export default function App() {
               sanitizeFirestoreData({
                 dailyCompletions: nextDailyCompletions || {},
                 ...(nextMonthlyAmalanCounts ? { monthlyAmalanCounts: nextMonthlyAmalanCounts } : {}),
+                ...(mergedUser.unlockedBadges ? { unlockedBadges: mergedUser.unlockedBadges } : {}),
+                ...(mergedUser.unlockedBadgeXp ? { unlockedBadgeXp: mergedUser.unlockedBadgeXp } : {}),
                 totalXp: mergedUser.totalXp,
                 scoreYear: mergedUser.scoreYear,
                 lifetimeXp: mergedUser.lifetimeXp,
@@ -1192,6 +1206,8 @@ export default function App() {
                 sanitizeFirestoreData({
                   dailyCompletions: nextDailyCompletions || {},
                   ...(nextMonthlyAmalanCounts ? { monthlyAmalanCounts: nextMonthlyAmalanCounts } : {}),
+                  ...(mergedUser.unlockedBadges ? { unlockedBadges: mergedUser.unlockedBadges } : {}),
+                  ...(mergedUser.unlockedBadgeXp ? { unlockedBadgeXp: mergedUser.unlockedBadgeXp } : {}),
                   totalXp: mergedUser.totalXp,
                   scoreYear: mergedUser.scoreYear,
                   lifetimeXp: mergedUser.lifetimeXp,
@@ -2876,18 +2892,20 @@ export default function App() {
           }
         : {})
     };
-    setActiveUser(updatedUser);
+    const userWithBadges = syncUserBadges(updatedUser, getStoredBadges(), localTodayStr);
+    const finalUser = userWithBadges.user;
+    setActiveUser(finalUser);
 
     setRegisteredUsers((prev) =>
       prev.map((u) =>
         u.id === activeUser.id || (personKey && normalizePersonKey(u.name, u.role) === personKey)
-          ? { ...updatedUser, id: u.id }
+          ? { ...finalUser, id: u.id }
           : u
       )
     );
 
     try {
-      localStorage.setItem('noorworship_active_user_prod_v1', JSON.stringify(updatedUser));
+      localStorage.setItem('noorworship_active_user_prod_v1', JSON.stringify(finalUser));
     } catch (e) {}
 
     await safeFirestoreWrite(
@@ -2896,10 +2914,10 @@ export default function App() {
           doc(db, 'users', activeUser.id),
           sanitizeFirestoreData({
             totalXp: newXp,
-            scoreYear: updatedUser.scoreYear,
-            lifetimeXp: updatedUser.lifetimeXp,
-            yearlyXpHistory: updatedUser.yearlyXpHistory,
-            monthlyXpHistory: updatedUser.monthlyXpHistory,
+            scoreYear: finalUser.scoreYear,
+            lifetimeXp: finalUser.lifetimeXp,
+            yearlyXpHistory: finalUser.yearlyXpHistory,
+            monthlyXpHistory: finalUser.monthlyXpHistory,
             streakDays: streakResult.streakDays,
             longestStreak: streakResult.longestStreak,
             lastActiveDate: streakResult.lastActiveDate,
@@ -2907,6 +2925,8 @@ export default function App() {
             activeDates: streakResult.activeDates,
             dailyCompletions: updatedDailyCompletions,
             ...(updatedMonthlyAmalanCounts ? { monthlyAmalanCounts: updatedMonthlyAmalanCounts } : {}),
+            ...(finalUser.unlockedBadges ? { unlockedBadges: finalUser.unlockedBadges } : {}),
+            ...(finalUser.unlockedBadgeXp ? { unlockedBadgeXp: finalUser.unlockedBadgeXp } : {}),
             ...(isCheckingHaidTask
               ? {
                   isHaidMode: true,
@@ -2940,7 +2960,9 @@ export default function App() {
       );
     }
 
-    if (streakResult.isNewDayStreak) {
+    if (userWithBadges.newlyUnlocked.length > 0) {
+      showToast(`🎉 Barakallahu fiik! Anda meraih Lencana "${userWithBadges.newlyUnlocked[0].title}"!`);
+    } else if (streakResult.isNewDayStreak) {
       showToast(`${streakResult.statusMessage} (+${finalXp} XP "${task.title}")`);
     } else {
       showToast(`Alhamdulillah! +${finalXp} XP diraih untuk amalan "${task.title}" (terkunci)`);

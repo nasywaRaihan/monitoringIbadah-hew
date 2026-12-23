@@ -22,6 +22,8 @@
         "activeDates": { "type": "array" },
         "dailyCompletions": { "type": "object" },
         "monthlyAmalanCounts": { "type": "object" },
+        "unlockedBadges": { "type": "object" },
+        "unlockedBadgeXp": { "type": "object" },
         "avatar": { "type": "string" }
       },
       "required": ["id", "name", "role", "totalXp", "streakDays"]
@@ -96,6 +98,22 @@
         "createdAt": { "type": "string" }
       },
       "required": ["id", "studentId", "studentName", "surah", "totalScore", "predicate", "ustadzNotes", "evaluatedAt"]
+    },
+    "AchievementBadge": {
+      "title": "Achievement Badge",
+      "description": "Configurable achievement badge created by Dept HX admin",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "title": { "type": "string" },
+        "description": { "type": "string" },
+        "icon": { "type": "string" },
+        "category": { "type": "string", "enum": ["xp", "streak", "amalan", "special", "year-end-top3"] },
+        "targetValue": { "type": "integer" },
+        "targetAmalanId": { "type": "string" },
+        "badgeColor": { "type": "string" }
+      },
+      "required": ["id", "title", "category", "targetValue"]
     }
   },
   "firestore": {
@@ -118,6 +136,10 @@
     "/recitationExams/{examId}": {
       "schema": "RecitationExam",
       "description": "Tilawah evaluation records storing final percentage score and notes"
+    },
+    "/badges/{badgeId}": {
+      "schema": "AchievementBadge",
+      "description": "Configurable achievement badges"
     }
   }
 }

@@ -63,12 +63,21 @@ import {
   getUserXpForPeriod,
   getAvailableHistoryMonths,
   formatMonthKeyIndonesian,
-  getCurrentCalendarYear
+  getCurrentCalendarYear,
+  getYearlyResetNoticeInfo
 } from '../services/scorePeriodService';
 import {
   getExportAmalanColumns,
   getUserAmalanCountsForPeriod
 } from '../services/amalanExportService';
+import {
+  AchievementBadge,
+  DEFAULT_ACHIEVEMENT_BADGES,
+  getStoredBadges,
+  saveStoredBadges,
+  formatBadgeXp,
+  sortBadgesForDisplay
+} from '../services/badgeService';
 
 export interface HalaqahDetail {
   id: string;
@@ -970,7 +979,118 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
   };
 
   // Dashboard browsing states (Lihat Halaqah, List Karyawan, List Ustadz/ah, Rekap Presensi, Kelola Amalan Paten, Pantau Tugas Ustadz)
-  const [deptHxTab, setDeptHxTab] = useState<'halaqah' | 'students' | 'ustadz' | 'presensi' | 'amalan-paten' | 'tugas-ustadz' | 'statistik'>('halaqah');
+  const [deptHxTab, setDeptHxTab] = useState<'halaqah' | 'students' | 'ustadz' | 'presensi' | 'amalan-paten' | 'tugas-ustadz' | 'statistik' | 'badges'>('halaqah');
+  const [badgesList, setBadgesList] = useState<AchievementBadge[]>(getStoredBadges());
+  const [isBadgeModalOpen, setIsBadgeModalOpen] = useState<boolean>(false);
+  const [editingBadge, setEditingBadge] = useState<AchievementBadge | null>(null);
+  const [badgeTitle, setBadgeTitle] = useState<string>('');
+  const [badgeDescription, setBadgeDescription] = useState<string>('');
+  const [badgeIcon, setBadgeIcon] = useState<string>('military_tech');
+  const [badgeCategory, setBadgeCategory] = useState<'xp' | 'streak' | 'amalan' | 'special' | 'year-end-top3'>('streak');
+  const [badgeTargetValue, setBadgeTargetValue] = useState<number>(7);
+  const [badgeTargetAmalanId, setBadgeTargetAmalanId] = useState<string>('paten-tilawah');
+  const [badgeColor, setBadgeColor] = useState<string>('#00452c');
+
+  useEffect(() => {
+    const unsub = onSnapshot(
+      collection(db, 'badges'),
+      (snap) => {
+        const firestoreBadges: AchievementBadge[] = [];
+        snap.forEach((docSnap) => {
+          const b = { id: docSnap.id, ...docSnap.data() } as AchievementBadge;
+          if (b && b.id) firestoreBadges.push(b);
+        });
+        if (firestoreBadges.length > 0) {
+          const existingIds = new Set(firestoreBadges.map((b) => b.id));
+          const missingDefaults = DEFAULT_ACHIEVEMENT_BADGES.filter((b) => !existingIds.has(b.id));
+          const merged = missingDefaults.length > 0 ? [...firestoreBadges, ...missingDefaults] : firestoreBadges;
+          setBadgesList(merged);
+          saveStoredBadges(merged);
+          if (missingDefaults.length > 0 && !snap.metadata.hasPendingWrites && !isFirestoreQuotaExhausted()) {
+            missingDefaults.forEach((badge) => {
+              safeFirestoreWrite(() => setDoc(doc(db, 'badges', badge.id), badge, { merge: true }));
+            });
+          }
+        } else if (!snap.metadata.hasPendingWrites && !isFirestoreQuotaExhausted()) {
+          getStoredBadges().forEach((badge) => {
+            safeFirestoreWrite(() => setDoc(doc(db, 'badges', badge.id), badge, { merge: true }));
+          });
+        }
+      },
+      (err) => {
+        checkAndMarkQuotaExhausted(err);
+      }
+    );
+    return () => unsub();
+  }, []);
+
+  const handleOpenAddBadge = () => {
+    setEditingBadge(null);
+    setBadgeTitle('');
+    setBadgeDescription('');
+    setBadgeIcon('military_tech');
+    setBadgeCategory('streak');
+    setBadgeTargetValue(7);
+    setBadgeTargetAmalanId('paten-tilawah');
+    setBadgeColor('#00452c');
+    setIsBadgeModalOpen(true);
+  };
+
+  const handleOpenEditBadge = (b: AchievementBadge) => {
+    setEditingBadge(b);
+    setBadgeTitle(b.title);
+    setBadgeDescription(b.description);
+    setBadgeIcon(b.icon || 'military_tech');
+    setBadgeCategory(b.category);
+    setBadgeTargetValue(b.targetValue);
+    setBadgeTargetAmalanId(b.targetAmalanId || 'paten-tilawah');
+    setBadgeColor(b.badgeColor || '#00452c');
+    setIsBadgeModalOpen(true);
+  };
+
+  const handleSaveBadge = async () => {
+    const trimmedTitle = badgeTitle.trim();
+    if (!trimmedTitle) {
+      onShowToast('Mohon masukkan nama lencana');
+      return;
+    }
+    const badgeId = editingBadge ? editingBadge.id : `badge-${Date.now()}`;
+    const payload: AchievementBadge = {
+      id: badgeId,
+      title: trimmedTitle,
+      description: badgeDescription.trim() || 'Pencapaian mutabaah ibadah harian.',
+      icon: badgeIcon.trim() || 'military_tech',
+      category: badgeCategory,
+      targetValue: Number(badgeTargetValue) || 1,
+      ...(badgeCategory === 'amalan' ? { targetAmalanId: badgeTargetAmalanId } : {}),
+      badgeColor: badgeColor || '#00452c'
+    };
+
+    const nextList = editingBadge
+      ? badgesList.map((b) => (b.id === badgeId ? payload : b))
+      : [payload, ...badgesList];
+
+    setBadgesList(nextList);
+    saveStoredBadges(nextList);
+    setIsBadgeModalOpen(false);
+    onShowToast(`🎉 Lencana "${trimmedTitle}" berhasil disimpan!`);
+
+    await safeFirestoreWrite(() =>
+      setDoc(doc(db, 'badges', badgeId), payload, { merge: true })
+    );
+  };
+
+  const handleDeleteBadge = async (id: string) => {
+    const nextList = badgesList.filter((b) => b.id !== id);
+    setBadgesList(nextList);
+    saveStoredBadges(nextList);
+    onShowToast('Lencana berhasil dihapus.');
+    try {
+      await deleteDoc(doc(db, 'badges', id));
+    } catch (e) {
+      console.error('Error deleting badge from Firestore:', e);
+    }
+  };
   const [ustadzSearchQuery, setUstadzSearchQuery] = useState<string>('');
   const [selectedStudentDetail, setSelectedStudentDetail] = useState<any | null>(null);
   const [isEditingPerson, setIsEditingPerson] = useState<boolean>(false);
@@ -1626,7 +1746,9 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
             longestStreak: u.longestStreak,
             activeDates: u.activeDates,
             dailyCompletions: u.dailyCompletions,
-            monthlyAmalanCounts: u.monthlyAmalanCounts
+            monthlyAmalanCounts: u.monthlyAmalanCounts,
+            unlockedBadges: u.unlockedBadges,
+            unlockedBadgeXp: u.unlockedBadgeXp
           };
           const key = `${u.role}:${normalizePersonNameKey(u.name, u.role)}`;
           const existing = byNameRole.get(key);
@@ -1651,6 +1773,69 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
     }
     return Array.from(byNameRole.values());
   }, [registeredUsers, deletedStudentIds, userHalaqahOverrides, deletedHalaqahNames, halaqahList]);
+
+  const handleAwardYearEndTop3 = async () => {
+    const members = allStudentsList.filter((s: any) => s.role === 'member');
+    if (members.length === 0) {
+      onShowToast('Belum ada karyawan terdaftar untuk penetapan Top 3 Global.');
+      return;
+    }
+    const ranked = [...members]
+      .map((u: any) => ({
+        user: u,
+        xp: getUserCurrentYearXp(u)
+      }))
+      .sort((a, b) => {
+        const xpDiff = b.xp - a.xp;
+        if (xpDiff !== 0) return xpDiff;
+        const streakDiff = (b.user.streakDays || 0) - (a.user.streakDays || 0);
+        if (streakDiff !== 0) return streakDiff;
+        return (a.user.name || '').localeCompare(b.user.name || '', 'id');
+      })
+      .slice(0, 3);
+
+    const todayStr = new Date().toISOString().slice(0, 10);
+    const awardedSummary: string[] = [];
+
+    for (let i = 0; i < ranked.length; i++) {
+      const rank = i + 1;
+      const { user: winner, xp: winnerXp } = ranked[i];
+      const targetBadge = badgesList.find(
+        (b) => b.category === 'year-end-top3' && b.targetValue === rank
+      );
+      if (!targetBadge || !winner?.id) continue;
+
+      const nextUnlockedBadges = {
+        ...(winner.unlockedBadges || {}),
+        [targetBadge.id]: todayStr
+      };
+      const nextUnlockedBadgeXp = {
+        ...(winner.unlockedBadgeXp || {}),
+        [targetBadge.id]: winnerXp
+      };
+
+      awardedSummary.push(`#${rank} ${winner.name} (${formatBadgeXp(winnerXp)})`);
+
+      await safeFirestoreWrite(
+        () =>
+          setDoc(
+            doc(db, 'users', winner.id),
+            {
+              unlockedBadges: nextUnlockedBadges,
+              unlockedBadgeXp: nextUnlockedBadgeXp
+            },
+            { merge: true }
+          ),
+        { force: true }
+      );
+    }
+
+    if (awardedSummary.length > 0) {
+      onShowToast(`🏆 Top 3 Global ditetapkan & XP tercatat: ${awardedSummary.join(' • ')}`);
+    } else {
+      onShowToast('Lencana Top 3 Global belum tersedia. Pastikan kategori Top 3 sudah dibuat.');
+    }
+  };
 
   const halaqahGroups = useMemo(() => {
     const groupsMap: Record<string, any[]> = {};
@@ -2214,17 +2399,6 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
           )}
 
           <button
-            onClick={() => setShowSecurityModal(true)}
-            title="Brankas Keamanan: Atur & Ganti Password Dept HX, PIN Ustadz/ah & Karyawan"
-            className="flex-1 sm:flex-initial min-w-0 h-11 px-3.5 bg-white hover:bg-[#fff8ef] text-[#775a19] rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 shadow-sm border border-[#fed488] transition-colors cursor-pointer whitespace-nowrap"
-          >
-            <span className="material-symbols-outlined text-[18px] text-[#775a19] shrink-0">
-              shield_lock
-            </span>
-            <span className="truncate">Kelola PIN &amp; Password</span>
-          </button>
-
-          <button
             onClick={() => setShowBroadcastModal(true)}
             aria-label="Kirim maklumat ke semua Halaqah"
             title="Siaran / Kirim Maklumat"
@@ -2344,6 +2518,20 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
         >
           <span className="material-symbols-outlined text-[18px] text-[#fed488]">monitoring</span>
           <span>Grafik XP &amp; Streak</span>
+        </button>
+        <button
+          onClick={() => { setDeptHxTab('badges'); setSelectedHalaqahGroup(null); }}
+          className={`shrink-0 md:flex-1 py-2 px-3 sm:px-3.5 rounded-xl text-[11px] sm:text-xs font-bold transition-all flex items-center justify-center gap-1.5 cursor-pointer min-h-[44px] active:scale-95 whitespace-nowrap ${
+            deptHxTab === 'badges'
+              ? 'bg-[#012d1d] text-white shadow-xs'
+              : 'text-[#414844] hover:bg-[#f1f3ff]'
+          }`}
+        >
+          <span className="material-symbols-outlined text-[18px] text-[#fed488]">military_tech</span>
+          <span>Kelola Lencana</span>
+          <span className="px-1.5 py-0.2 rounded-full bg-[#fed488] text-[#261900] text-[9px] font-bold">
+            {badgesList.length}
+          </span>
         </button>
       </div>
 
@@ -3915,6 +4103,99 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
             allowPeriodToggle={true}
             allowPersonMode={true}
           />
+        </div>
+      )}
+
+      {deptHxTab === 'badges' && (
+        <div className="space-y-4">
+          <div className="p-4 sm:p-6 rounded-3xl bg-white shadow-sm border border-[#1b4332]/10 space-y-4">
+            <div className="flex items-center justify-between pb-3 border-b border-[#f1f3ff] flex-wrap gap-2">
+              <div>
+                <h3 className="text-sm font-bold text-[#141b2b]">Kelola Lencana Pencapaian Karyawan</h3>
+                <p className="text-xs text-[#414844]">Atur icon, deskripsi, dan syarat untuk mendapatkan lencana prestasi</p>
+              </div>
+              <div className="flex items-center flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={handleAwardYearEndTop3}
+                  className="px-3.5 py-2 rounded-2xl bg-[#fff3d1] hover:bg-[#fed488] text-[#785a1a] border border-[#d4af37]/50 text-xs font-bold shadow-xs transition-all flex items-center gap-1.5 cursor-pointer active:scale-95"
+                  title="Catat tanggal & poin XP peraih lencana Juara 1, 2, dan 3 Global tahun ini"
+                >
+                  <span className="material-symbols-outlined text-[18px]">emoji_events</span>
+                  <span>Tetapkan Top 3 Global</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleOpenAddBadge}
+                  className="px-4 py-2 rounded-2xl bg-[#012d1d] hover:bg-[#1b4332] text-white text-xs font-bold shadow-sm transition-all flex items-center gap-1.5 cursor-pointer active:scale-95"
+                >
+                  <span className="material-symbols-outlined text-[18px]">add_circle</span>
+                  <span>Buat Lencana Baru</span>
+                </button>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+              {sortBadgesForDisplay(badgesList, getYearlyResetNoticeInfo().isNearReset).map((badge) => (
+                <div key={badge.id} className="p-4 rounded-2xl bg-[#f9f9ff] border border-[#1b4332]/10 flex items-start gap-3.5 relative">
+                  <div
+                    className="w-12 h-12 rounded-2xl bg-[#012d1d] text-[#fed488] flex items-center justify-center shrink-0 shadow-xs"
+                    style={badge.badgeColor ? { backgroundColor: badge.badgeColor } : undefined}
+                  >
+                    <span className="material-symbols-outlined text-[26px]" style={{ fontVariationSettings: "'FILL' 1" }}>
+                      {badge.icon || 'military_tech'}
+                    </span>
+                  </div>
+
+                  <div className="flex-1 min-w-0">
+                    <div className="flex items-center justify-between gap-1 mb-0.5">
+                      <h4 className="font-bold text-xs text-[#141b2b] truncate">
+                        {badge.title}
+                      </h4>
+                      <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase ${
+                        badge.category === 'year-end-top3'
+                          ? 'bg-[#fed488] text-[#785a1a]'
+                          : 'bg-[#fed488]/40 text-[#785a1a]'
+                      }`}>
+                        {badge.category === 'year-end-top3' ? '🏆 Akhir Tahun' : badge.category}
+                      </span>
+                    </div>
+
+                    <p className="text-[11px] text-[#414844] leading-relaxed mb-2 line-clamp-2">
+                      {badge.description}
+                    </p>
+
+                    <div className="flex items-center justify-between text-[10px] font-semibold pt-2 border-t border-[#1b4332]/10 text-[#717973]">
+                      <span>
+                        Syarat Target:{' '}
+                        {badge.category === 'year-end-top3'
+                          ? `Peringkat #${badge.targetValue} Global`
+                          : badge.category === 'special'
+                          ? 'Apresiasi Khusus Admin'
+                          : `${badge.targetValue} ${badge.category === 'streak' ? 'Hari Streak' : badge.category === 'xp' ? 'XP' : 'Kali'}`}
+                      </span>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => handleOpenEditBadge(badge)}
+                          className="px-2.5 py-1 rounded-lg bg-[#e9edff] text-[#012d1d] font-bold hover:bg-[#d8defa] transition-colors cursor-pointer"
+                        >
+                          Edit
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteBadge(badge.id)}
+                          className="px-2.5 py-1 rounded-lg bg-rose-50 text-rose-700 font-bold hover:bg-rose-100 transition-colors cursor-pointer"
+                        >
+                          Hapus
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
         </div>
       )}
 
@@ -6569,6 +6850,179 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
         }}
         onShowToast={onShowToast}
       />
+
+      {/* Modal: Tambah / Edit Lencana */}
+      {isBadgeModalOpen && (
+        <div className="fixed inset-0 z-[70] bg-[#141b2b]/60 backdrop-blur-md flex items-center justify-center p-3 sm:p-4 overflow-y-auto">
+          <div className="bg-white rounded-3xl max-w-md w-full p-5 sm:p-6 shadow-2xl space-y-4 border border-[#1b4332]/10 my-auto animate-in zoom-in-95 duration-200">
+            <div className="flex items-center justify-between pb-3 border-b border-[#f1f3ff]">
+              <div className="flex items-center gap-2.5">
+                <div className="w-10 h-10 rounded-2xl bg-[#012d1d] text-[#fed488] flex items-center justify-center">
+                  <span className="material-symbols-outlined text-[22px]" style={{ fontVariationSettings: "'FILL' 1" }}>
+                    military_tech
+                  </span>
+                </div>
+                <div>
+                  <h3 className="font-bold text-base text-[#141b2b]">
+                    {editingBadge ? 'Edit Lencana Pencapaian' : 'Buat Lencana Baru'}
+                  </h3>
+                  <p className="text-xs text-[#414844]">Atur syarat &amp; tampilan lencana karyawan</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsBadgeModalOpen(false)}
+                className="w-8 h-8 rounded-full bg-[#f1f3ff] hover:bg-[#e9edff] text-[#414844] flex items-center justify-center transition-colors cursor-pointer"
+              >
+                <span className="material-symbols-outlined text-[18px]">close</span>
+              </button>
+            </div>
+
+            <div className="space-y-3.5 text-xs">
+              <div>
+                <label className="font-bold text-[#012d1d] block mb-1">Nama Lencana:</label>
+                <input
+                  type="text"
+                  value={badgeTitle}
+                  onChange={(e) => setBadgeTitle(e.target.value)}
+                  placeholder="Contoh: Pejuang Subuh Teladan"
+                  className="w-full px-3.5 py-2.5 rounded-xl border border-[#1b4332]/20 focus:outline-none focus:border-[#00452c]"
+                />
+              </div>
+
+              <div>
+                <label className="font-bold text-[#012d1d] block mb-1">Deskripsi / Keterangan:</label>
+                <textarea
+                  value={badgeDescription}
+                  onChange={(e) => setBadgeDescription(e.target.value)}
+                  placeholder="Contoh: Menyelesaikan sholat subuh tepat waktu selama 7 hari."
+                  rows={2}
+                  className="w-full px-3.5 py-2 rounded-xl border border-[#1b4332]/20 focus:outline-none focus:border-[#00452c]"
+                />
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="font-bold text-[#012d1d] block mb-1">Kategori Syarat:</label>
+                  <select
+                    value={badgeCategory}
+                    onChange={(e: any) => {
+                      const nextCat = e.target.value;
+                      setBadgeCategory(nextCat);
+                      if (nextCat === 'year-end-top3' && (badgeTargetValue < 1 || badgeTargetValue > 3)) {
+                        setBadgeTargetValue(1);
+                      }
+                    }}
+                    className="w-full px-3 py-2.5 rounded-xl border border-[#1b4332]/20 focus:outline-none focus:border-[#00452c] bg-white font-medium"
+                  >
+                    <option value="streak">Streak (Hari)</option>
+                    <option value="xp">Total XP</option>
+                    <option value="amalan">Jumlah Pengerjaan Amalan</option>
+                    <option value="year-end-top3">Top 3 Global Akhir Tahun (Eksklusif)</option>
+                    <option value="special">Khusus / Diberikan Admin</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="font-bold text-[#012d1d] block mb-1">
+                    {badgeCategory === 'year-end-top3'
+                      ? 'Target Peringkat Global (1-3):'
+                      : 'Nilai Target (Angka):'}
+                  </label>
+                  <input
+                    type="number"
+                    value={badgeTargetValue}
+                    onChange={(e) => {
+                      const val = Number(e.target.value);
+                      setBadgeTargetValue(
+                        badgeCategory === 'year-end-top3'
+                          ? Math.min(3, Math.max(1, val || 1))
+                          : val
+                      );
+                    }}
+                    min={1}
+                    max={badgeCategory === 'year-end-top3' ? 3 : undefined}
+                    className="w-full px-3 py-2.5 rounded-xl border border-[#1b4332]/20 focus:outline-none focus:border-[#00452c]"
+                  />
+                </div>
+              </div>
+
+              {badgeCategory === 'amalan' && (
+                <div>
+                  <label className="font-bold text-[#012d1d] block mb-1">Pilih Amalan Target:</label>
+                  <select
+                    value={badgeTargetAmalanId}
+                    onChange={(e) => setBadgeTargetAmalanId(e.target.value)}
+                    className="w-full px-3 py-2.5 rounded-xl border border-[#1b4332]/20 focus:outline-none focus:border-[#00452c] bg-white font-medium"
+                  >
+                    {getExportAmalanColumns().map((col) => (
+                      <option key={col.canonicalId} value={col.canonicalId}>
+                        {col.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
+              <div className="space-y-2">
+                <div className="flex items-center justify-between">
+                  <label className="font-bold text-[#012d1d] block">Icon (Material Symbol):</label>
+                  <a
+                    href="https://fonts.google.com/icons"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="text-[11px] text-[#00452c] hover:underline font-bold flex items-center gap-1"
+                  >
+                    <span>Cari icon di fonts.google.com/icons</span>
+                    <span className="material-symbols-outlined text-[13px]">open_in_new</span>
+                  </a>
+                </div>
+                <input
+                  type="text"
+                  value={badgeIcon}
+                  onChange={(e) => setBadgeIcon(e.target.value)}
+                  placeholder="military_tech, star, local_fire_department, dll"
+                  className="w-full px-3.5 py-2.5 rounded-xl border border-[#1b4332]/20 focus:outline-none focus:border-[#00452c]"
+                />
+              </div>
+
+              <div>
+                <label className="font-bold text-[#012d1d] block mb-1">Warna Badge (Hex):</label>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="color"
+                    value={badgeColor}
+                    onChange={(e) => setBadgeColor(e.target.value)}
+                    className="w-11 h-11 rounded-xl cursor-pointer border-0 p-0 shrink-0"
+                  />
+                  <input
+                    type="text"
+                    value={badgeColor}
+                    onChange={(e) => setBadgeColor(e.target.value)}
+                    className="flex-1 px-3 py-2.5 rounded-xl border border-[#1b4332]/20 font-mono text-xs"
+                  />
+                </div>
+              </div>
+
+              <div className="flex items-center justify-end gap-2 pt-3 border-t border-[#f1f3ff]">
+                <button
+                  type="button"
+                  onClick={() => setIsBadgeModalOpen(false)}
+                  className="px-4 py-2.5 rounded-xl bg-[#f1f3ff] hover:bg-[#e9edff] text-xs font-bold text-[#414844] cursor-pointer"
+                >
+                  Batal
+                </button>
+                <button
+                  type="button"
+                  onClick={handleSaveBadge}
+                  className="px-5 py-2.5 rounded-xl bg-[#012d1d] hover:bg-[#1b4332] text-white text-xs font-bold shadow-md cursor-pointer"
+                >
+                  Simpan Lencana
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };
