@@ -171,12 +171,12 @@ async function startServer() {
       const cleanBrowserTranscript = String(browserTranscript || '').trim();
 
       const sttPrompt35 = isIqroMode
-        ? 'Audio ini adalah latihan membaca Iqro (bisa berupa huruf hijaiyah tunggal seperti أَ بَ تَ، suku kata pendek, atau kata Arab dasar). Transkripsikan hanya huruf/kata Arab beserta harakat yang benar-benar terdengar diucapkan secara berurutan, pisahkan dengan spasi, tanpa mengubahnya menjadi ayat Al-Qur\'an atau kata lain. Jika hening atau hanya noise, kembalikan string kosong.'
-        : 'Transkripsikan hanya kata-kata bahasa Arab yang benar-benar terdengar diucapkan dalam rekaman audio ini. Dilarang mengoreksi otomatis atau menambah kata yang tidak terdengar. Jika audio hening, hanya noise, atau tidak ada ucapan bahasa Arab yang jelas, kembalikan string kosong.';
+        ? 'Audio ini adalah latihan membaca Iqro (bisa berupa huruf hijaiyah tunggal seperti أَ بَ تَ، suku kata pendek, atau kata Arab dasar). Transkripsikan hanya huruf/kata Arab beserta harakat (fathah, kasrah, dhammah, tanwin, sukun, tasydid) yang BENAR-BENAR terdengar diucapkan secara berurutan, pisahkan dengan spasi. DILARANG mengoreksi otomatis atau mengubahnya menjadi ayat Al-Qur\'an/kata baku. Jika terdengar salah harakat (misal "bi" padahal target "ba", atau "qalu" padahal "qul"), WAJIB tulis harakat salah tersebut apa adanya. Jika hening atau hanya noise, kembalikan string kosong.'
+        : 'Transkripsikan hanya kata-kata bahasa Arab beserta HARAKAT LENGKAP (fathah َ, kasrah ِ, dhammah ُ, fathatain ً, kasratain ٍ, dhammatain ٌ, sukun ْ, tasydid ّ) yang BENAR-BENAR terdengar diucapkan dalam rekaman audio ini. DILARANG KERAS mengoreksi otomatis ke ejaan mushaf baku atau mengubah harakat yang salah ucap menjadi benar. Jika pembicara mengucapkan vokal "a/i/u" yang berbeda atau menyukunkan harakat hidup atau menghilangkan tasydid, tulis persis sesuai bunyi yang terdengar. Jika audio hening, hanya noise, atau tidak ada ucapan bahasa Arab yang jelas, kembalikan string kosong.';
 
       const sttPromptGeneral = isIqroMode
-        ? 'Audio ini berisi latihan bacaan Iqro (huruf hijaiyah tunggal, suku kata berharakat, mad, tanwin, sukun, atau tasydid). Transkripsikan persis huruf atau kata Arab beserta harakatnya yang benar-benar terdengar diucapkan secara berurutan (dipisah spasi) apa adanya tanpa auto-correct atau mengarang menjadi ayat Al-Qur\'an. Jika hening/noise, kembalikan string kosong "". Keluarkan hanya teks Arab.'
-        : 'Transkripsikan kata-kata bahasa Arab yang benar-benar diucapkan dalam audio ini lengkap dengan harakatnya apa adanya tanpa auto-correct. Jika audio hanya hening atau noise tanpa ucapan manusia yang jelas, kembalikan string kosong "". Keluarkan hanya teks Arab.';
+        ? 'Audio ini berisi latihan bacaan Iqro (huruf hijaiyah tunggal, suku kata berharakat, mad, tanwin, sukun, atau tasydid). Transkripsikan persis huruf atau kata Arab beserta harakat lengkapnya yang benar-benar terdengar diucapkan secara berurutan (dipisah spasi) apa adanya tanpa auto-correct atau mengarang menjadi ayat Al-Qur\'an. Jika hening/noise, kembalikan string kosong "". Keluarkan hanya teks Arab.'
+        : 'Transkripsikan kata-kata bahasa Arab yang benar-benar diucapkan dalam audio ini LENGKAP DENGAN HARAKATNYA apa adanya sesuai bunyi aktual tanpa auto-correct ke ejaan Al-Qur\'an standar. Jika ada vokal/harakat yang salah ucap (misal fathah dibaca kasrah atau dhammah), tulis harakat yang benar-benar terdengar. Jika audio hanya hening atau noise tanpa ucapan manusia yang jelas, kembalikan string kosong "". Keluarkan hanya teks Arab.';
 
       const allSttAttempts: Array<{
         key: string;
@@ -234,7 +234,7 @@ async function startServer() {
               },
               ...(attempt.useThinking
                 ? { config: { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } }
-                : {}),
+                : { config: { temperature: 0 } }),
             }),
             attempt.timeoutMs,
             attempt.key
@@ -325,47 +325,64 @@ async function startServer() {
         return;
       }
 
-      // Stage 2: Fast Acoustic Harakat & Tajwid Evaluator (gemini-3.1-flash-lite primary, ~1.5-2.5s)
-      // Anchored strictly with effectiveSpokenAnchor so target words NOT spoken in audio are NEVER hallucinated.
+      // Stage 2: Audio-First Acoustic Harakat & Tajwid Evaluator
+      // Prioritizes gemini-4-hydrogen (thinking) for Dept HX to accurately catch subtle harakat slips (a/i/u, tanwin, sukun, tasydid, mad)
+      // instead of confirmation-biasing toward the target mushaf text.
       const targetIndexedList = targetWords
         .map((w: string, i: number) => `${i + 1}. "${w}"`)
         .join('\n');
 
       const prompt = isIqroMode
-        ? `Anda adalah evaluator bacaan Iqro (huruf hijaiyah, makhraj dasar, harakat, mad pendek/panjang, tanwin, sukun, dan tasydid) yang sangat teliti, sabar, dan objektif.
-Dengarkan rekaman suara peserta ini butir demi butir dan harakat demi harakat (Fathah َ = a, Kasrah ِ = i, Dhammah ُ = u, Fathatain ً = an, Kasratain ٍ = in, Dhammatain ٌ = un, Sukun ْ, Tasydid ّ, serta panjang/mad 2 harakat).
+        ? `Anda adalah evaluator bacaan Iqro (huruf hijaiyah, makhraj dasar, harakat, mad pendek/panjang, tanwin, sukun, dan tasydid) yang SANGAT TELITI, OBJEKTIF, dan DILARANG AUTO-CORRECT.
+
+PERINGATAN KRITIS:
+Teks target dan transkripsi kasar STT di bawah dapat menyesatkan jika Anda menebak! Mesin STT sering menghilangkan harakat atau mengoreksi otomatis bacaan yang salah menjadi benar.
+SUMBER KEBENARAN UTAMA UNTUK HARAKAT, VOKAL (a/i/u), TANWIN, SUKUN, TASYDID, DAN PANJANG-PENDEK ADALAH REKAMAN AUDIO ITU SENDIRI.
 
 Target Materi Iqro (${surahName}):
 ${targetIndexedList}
 
-Transkripsi Suara Aktual dari Mesin Pengenal Suara (Jangkar Bunyi yang Terdengar):
+Transkripsi Kasar Referensi Urutan Kata (hanya untuk membantu mendeteksi butir yang terlewat, JANGAN percaya harakatnya!):
 "${effectiveSpokenAnchor}"
 
-ATURAN KETAT EVALUASI IQRO:
-1. Bandingkan suara audio secara langsung (bersama jangkar transkripsi aktual) secara berurutan terhadap ${targetWords.length} butir target Iqro di atas.
-2. JIKA ada butir target yang TIDAK diucapkan dalam rekaman audio (terutama butir di tengah/akhir yang dilewati), WAJIB isi "kata_terbaca": "-" dan "status": "terlewat"! DILARANG KERAS menebak atau menganggap butir terlewat sebagai "benar".
-3. Untuk butir yang terdengar diucapkan, dengarkan pelafalan huruf hijaiyah & harakatnya pada audio secara langsung:
-   - Perhatikan ketepatan makhraj huruf yang sering tertukar (misalnya أ vs ع, ح vs خ vs هـ, س vs ش vs ص, ذ vs ز vs ظ, ت vs ط, د vs ض, ق vs ك).
-   - Perhatikan ketepatan harakat (misal fathah vs kasrah vs dhammah, tanwin, sukun, tasydid, atau panjang 2 harakat).
+PROSEDUR WAJIB UNTUK SETIAP BUTIR (1 s.d. ${targetWords.length}):
+1. Dengarkan rekaman audio secara langsung pada posisi butir tersebut.
+2. JIKA butir tersebut TIDAK diucapkan dalam rekaman audio (dilewati/terpotong di tengah atau akhir), WAJIB isi "bunyi_terdengar_latin": "-", "kata_terbaca": "-", dan "status": "terlewat"!
+3. Jika butir diucapkan, isi "bunyi_target_latin" (ejaan vokal baku target, misal "ba", "baa", "ma-li-ki", "in-na").
+4. SEBELUM melihat apakah itu benar atau salah, WAJIB tulis "bunyi_terdengar_latin" sesuai bunyi vokal dan konsonan yang BENAR-BENAR Anda dengar di audio (gunakan "a" untuk fathah, "i" untuk kasrah, "u" untuk dhammah, "an/in/un" untuk tanwin, "aa/ii/uu" untuk mad panjang 2 harakat, konsonan dobel untuk tasydid, tanpa vokal untuk sukun). Contoh: jika target "ka-ta-ba" tapi suara di audio terdengar "ka-ti-ba" atau "ka-ta-bu", WAJIB tulis "ka-ti-ba" atau "ka-ta-bu"!
+5. Bandingkan "bunyi_target_latin" dengan "bunyi_terdengar_latin" serta makhraj hurufnya:
+   - Periksa perbedaan Fathah (a) vs Kasrah (i) vs Dhammah (u).
+   - Periksa perbedaan Tanwin (an/in/un) vs bukan Tanwin (a/i/u).
+   - Periksa huruf mati (Sukun) vs harakat hidup, dan Tasydid (dobel/tekan) vs tidak bertasydid.
+   - Periksa panjang mad (aa/ii/uu) vs pendek (a/i/u).
+   - Periksa ketepatan makhraj huruf berdekatan (أ vs ع, ح vs خ vs هـ, س vs ش vs ص, ذ vs ز vs ظ, ت vs ط, د vs ض, ق vs ك).
    - ${iqroAllowsEndWaqaf ? 'Materi ini melatih waqaf: jika butir terakhir diakhiri sukun waqaf yang tepat, nilai "benar".' : 'Pada latihan Iqro ini, semua butir (termasuk butir terakhir) harus dibaca sesuai harakat tertulisnya (jangan disukunkan jika berharakat hidup).'}
-   - Tulis "kata_terbaca" dengan huruf & harakat Arab persis sesuai bunyi yang terdengar (jangan auto-correct).
-4. Berikan "catatan_kesalahan" dalam bahasa Indonesia yang santun, ringkas, dan mudah dipahami pemula jika status "salah" atau "terlewat" (kosongkan "" jika "benar").
-5. Array "detail_kata" HARUS memiliki tepat ${targetWords.length} item berurutan dari nomor 1 hingga ${targetWords.length}.`
-        : `Anda adalah sistem evaluator bacaan Al-Qur'an (Tartil, Makhraj & Harakat) yang sangat teliti dan objektif.
-Dengarkan rekaman suara pengguna ini kata demi kata dan harakat demi harakat (Fathah َ, Kasrah ِ, Dhammah ُ, Fathatain ً, Kasratain ٍ, Dhammatain ٌ, Sukun ْ, Tasydid ّ).
+6. Tulis "kata_terbaca" dengan huruf dan harakat Arab YANG PERSIS COCOK dengan "bunyi_terdengar_latin" (DILARANG menyalin mentah kata_target jika vokalnya berbeda!).
+7. Jika ada 1 saja salah harakat, salah tanwin/sukun/tasydid, salah panjang-pendek, atau salah makhraj, WAJIB beri "status": "salah" dan tulis "catatan_kesalahan" dalam bahasa Indonesia yang santun, spesifik, dan menyebut huruf serta harakat yang tertukar (kosongkan "" jika "benar").
+8. Array "detail_kata" HARUS memiliki tepat ${targetWords.length} item berurutan dari nomor 1 hingga ${targetWords.length}.`
+        : `Anda adalah sistem evaluator bacaan Al-Qur'an (Tartil, Makhraj & Harakat) yang SANGAT TELITI, OBJEKTIF, dan DILARANG AUTO-CORRECT.
+
+PERINGATAN KRITIS ANTI-AUTO-CORRECT:
+Pengguna pada sesi pengujian ini mungkin SENGAJA menyalahkan harakat pada beberapa kata (misalnya mengubah fathah "a" menjadi kasrah "i" atau dhammah "u", menghilangkan tasydid, mengubah tanwin, atau menyukunkan harakat hidup di tengah ayat).
+Transkripsi kasar STT di bawah sering kali mengoreksi otomatis bacaan salah menjadi ejaan mushaf baku atau menghapus harakat. Oleh karena itu, AUDIO ADALAH SATU-SATUNYA SUMBER KEBENARAN untuk menilai ketepatan harakat dan makhraj! JANGAN PERNAH menganggap benar sebuah kata hanya karena terlihat mirip dengan teks target.
 
 Target Bacaan (${surahName}):
 ${targetIndexedList}
 
-Transkripsi Suara Aktual dari Mesin Pengenal Suara (Jangkar Kata yang Benar-Benar Terdengar):
+Transkripsi Kasar Referensi Urutan Kata (HANYA bantu cek apakah ada kata yang terlewat, DILARANG percaya harakatnya!):
 "${effectiveSpokenAnchor}"
 
-ATURAN KETAT ANTI-HALUSINASI & ANTI-AUTO-CORRECT:
-1. Bandingkan suara audio dan jangkar transkripsi aktual secara berurutan terhadap ${targetWords.length} kata target.
-2. JIKA ada kata target yang TIDAK terdengar pada audio / tidak ada pada jangkar transkripsi aktual (terutama kata di akhir atau tengah yang dilewati pengguna), WAJIB isi "kata_terbaca": "-" dan "status": "terlewat"! DILARANG KERAS menebak atau menganggap kata terlewat sebagai "benar".
-3. Untuk kata yang terdengar, dengarkan vokal/harakat & makhraj pada audio secara langsung dan tulis "kata_terbaca" dengan harakat apa adanya sesuai bunyi yang diucapkan (jangan auto-correct jika salah harakat atau tertukar huruf).
-4. Catatan Waqaf: Jika kata berada di akhir ayat dan berhenti dengan harakat sukun sesuai kaidah waqaf (misal النَّاسِ -> النَّاسْ), itu BENAR. Namun jika salah harakat hidup (misal kasrah menjadi fathah/dhammah) atau tertukar huruf, WAJIB nilai "salah" dengan catatan bahasa Indonesia yang santun dan ringkas.
-5. Array "detail_kata" HARUS memiliki tepat ${targetWords.length} item berurutan dari nomor 1 hingga ${targetWords.length}.`;
+PROSEDUR WAJIB UNTUK SETIAP KATA (1 s.d. ${targetWords.length}):
+1. Dengarkan rekaman audio secara langsung pada posisi kata tersebut.
+2. JIKA kata tersebut TIDAK terdengar pada audio (terutama kata di tengah atau akhir yang dilewati pengguna), WAJIB isi "bunyi_terdengar_latin": "-", "kata_terbaca": "-", dan "status": "terlewat"!
+3. Jika kata terdengar diucapkan, isi "bunyi_target_latin" (transliterasi vokal suku kata asli, gunakan a=fathah, i=kasrah, u=dhammah, an/in/un=tanwin, aa/ii/uu=mad panjang, dobel huruf=tasydid).
+4. Dengarkan dengan teliti setiap suku kata pada audio (terutama huruf tengah dan huruf akhir kata!) lalu tulis "bunyi_terdengar_latin" APA ADANYA sesuai bunyi yang benar-benar keluar dari mulut pembaca! Contoh: jika target "ma-li-ki" namun audio terdengar "ma-la-ki" atau "ma-li-ku", WAJIB tulis "ma-la-ki" / "ma-li-ku". Jika target "ra-bbil" namun dibaca tanpa tasydid "ra-bil", WAJIB tulis "ra-bil".
+5. Bandingkan "bunyi_target_latin" vs "bunyi_terdengar_latin" secara ketat:
+   - Jika ada 1 saja perubahan vokal hidup (a <-> i <-> u), perubahan tanwin (an/in/un <-> a/i/u), harakat hidup yang disukunkan di bukan tempat waqaf, atau huruf yang tertukar makhrajnya: WAJIB beri "status": "salah"!
+   - Tulis "kata_terbaca" dalam huruf Arab lengkap dengan harakat yang mencerminkan "bunyi_terdengar_latin" (DILARANG menyalin mentah harakat kata_target jika bunyi di audio berbeda!).
+   - Pengecualian Waqaf: Jika kata berada di akhir ayat dan pembaca berhenti dengan harakat sukun sesuai kaidah waqaf (misal النَّاسِ -> النَّاسْ atau Fathatain menjadi Mad 'Iwadh), itu "benar". Namun jika huruf sebelum akhir salah harakat atau akhir ayat diberi vokal hidup yang salah (misal kasrah "i" dibaca dhammah "u" atau fathah "a"), WAJIB nilai "salah".
+6. Berikan "catatan_kesalahan" dalam bahasa Indonesia yang santun, ringkas, dan jelas menyebut huruf + harakat target vs yang terdengar (kosongkan "" jika "benar").
+7. Array "detail_kata" HARUS memiliki tepat ${targetWords.length} item berurutan dari nomor 1 hingga ${targetWords.length}.`;
 
       const responseSchema = {
         type: Type.OBJECT,
@@ -373,7 +390,7 @@ ATURAN KETAT ANTI-HALUSINASI & ANTI-AUTO-CORRECT:
           transkripsi_berharakat: {
             type: Type.STRING,
             description:
-              'Transkripsi bahasa Arab lengkap dengan harakat persis seperti yang diucapkan pengguna dalam audio.',
+              'Transkripsi bahasa Arab lengkap dengan harakat persis seperti yang terdengar diucapkan dalam audio (tanpa auto-correct ke mushaf).',
           },
           detail_kata: {
             type: Type.ARRAY,
@@ -381,11 +398,32 @@ ATURAN KETAT ANTI-HALUSINASI & ANTI-AUTO-CORRECT:
               type: Type.OBJECT,
               properties: {
                 kata_target: { type: Type.STRING },
-                kata_terbaca: { type: Type.STRING },
+                bunyi_target_latin: {
+                  type: Type.STRING,
+                  description:
+                    'Ejaan vokal suku kata asli target (a=fathah, i=kasrah, u=dhammah, an/in/un=tanwin, aa/ii/uu=mad, dobel konsonan=tasydid).',
+                },
+                bunyi_terdengar_latin: {
+                  type: Type.STRING,
+                  description:
+                    'Ejaan vokal suku kata yang BENAR-BENAR terdengar dari rekaman audio tanpa auto-correct. Isi "-" jika terlewat.',
+                },
+                kata_terbaca: {
+                  type: Type.STRING,
+                  description:
+                    'Huruf & harakat Arab persis sesuai bunyi_terdengar_latin. Isi "-" jika terlewat.',
+                },
                 status: { type: Type.STRING },
                 catatan_kesalahan: { type: Type.STRING },
               },
-              required: ['kata_target', 'kata_terbaca', 'status', 'catatan_kesalahan'],
+              required: [
+                'kata_target',
+                'bunyi_target_latin',
+                'bunyi_terdengar_latin',
+                'kata_terbaca',
+                'status',
+                'catatan_kesalahan',
+              ],
             },
           },
           ringkasan_saran: {
@@ -396,11 +434,62 @@ ATURAN KETAT ANTI-HALUSINASI & ANTI-AUTO-CORRECT:
         required: ['transkripsi_berharakat', 'detail_kata', 'ringkasan_saran'],
       };
 
-      const evalAttempts: Array<{ client: GoogleGenAI; model: string; useThinking: boolean; timeoutMs: number; label: string }> = [
-        { client: aiV1, model: 'gemini-3.1-flash-lite', useThinking: false, timeoutMs: 14000, label: 'v1:flash-lite' },
-        { client: aiBeta, model: 'gemini-3.1-flash-lite', useThinking: false, timeoutMs: 12000, label: 'v1beta:flash-lite' },
-        { client: aiV1, model: 'gemini-4-hydrogen', useThinking: true, timeoutMs: 12000, label: 'v1:hydrogen' },
-      ];
+      const evalAttempts: Array<{
+        client: GoogleGenAI;
+        model: string;
+        useThinking: boolean;
+        thinkingLevel?: ThinkingLevel;
+        timeoutMs: number;
+        label: string;
+      }> = isHxPriority
+        ? [
+            {
+              client: aiV1,
+              model: 'gemini-4-hydrogen',
+              useThinking: true,
+              thinkingLevel: ThinkingLevel.MEDIUM,
+              timeoutMs: 18000,
+              label: 'v1:hydrogen-med',
+            },
+            {
+              client: aiV1,
+              model: 'gemini-3.1-flash-lite',
+              useThinking: false,
+              timeoutMs: 13000,
+              label: 'v1:flash-lite',
+            },
+            {
+              client: aiBeta,
+              model: 'gemini-3.1-flash-lite',
+              useThinking: false,
+              timeoutMs: 12000,
+              label: 'v1beta:flash-lite',
+            },
+          ]
+        : [
+            {
+              client: aiV1,
+              model: 'gemini-3.1-flash-lite',
+              useThinking: false,
+              timeoutMs: 14000,
+              label: 'v1:flash-lite',
+            },
+            {
+              client: aiV1,
+              model: 'gemini-4-hydrogen',
+              useThinking: true,
+              thinkingLevel: ThinkingLevel.LOW,
+              timeoutMs: 15000,
+              label: 'v1:hydrogen-low',
+            },
+            {
+              client: aiBeta,
+              model: 'gemini-3.1-flash-lite',
+              useThinking: false,
+              timeoutMs: 12000,
+              label: 'v1beta:flash-lite',
+            },
+          ];
 
       for (const attempt of evalAttempts) {
         if (isModelInCooldown(attempt.model)) {
@@ -416,7 +505,9 @@ ATURAN KETAT ANTI-HALUSINASI & ANTI-AUTO-CORRECT:
                 parts: [audioInlinePart, { text: prompt }],
               },
               config: {
-                ...(attempt.useThinking ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } : {}),
+                ...(attempt.useThinking
+                  ? { thinkingConfig: { thinkingLevel: attempt.thinkingLevel || ThinkingLevel.LOW } }
+                  : { temperature: 0 }),
                 responseMimeType: 'application/json',
                 responseSchema,
               },

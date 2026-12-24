@@ -1794,7 +1794,7 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
       })
       .slice(0, 3);
 
-    const todayStr = new Date().toISOString().slice(0, 10);
+    const awardedAtIso = new Date().toISOString();
     const awardedSummary: string[] = [];
 
     for (let i = 0; i < ranked.length; i++) {
@@ -1807,7 +1807,7 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
 
       const nextUnlockedBadges = {
         ...(winner.unlockedBadges || {}),
-        [targetBadge.id]: todayStr
+        [targetBadge.id]: awardedAtIso
       };
       const nextUnlockedBadgeXp = {
         ...(winner.unlockedBadgeXp || {}),

@@ -194,6 +194,7 @@ export interface ActiveUser {
   monthlyAmalanCounts?: Record<string, Record<string, number>>;
   unlockedBadges?: Record<string, string>; // badgeId -> YYYY-MM-DD or ISO timestamp
   unlockedBadgeXp?: Record<string, number>; // badgeId -> XP snapshot at unlock time
+  seenBadgePopups?: string[]; // badgeIds already acknowledged in celebration pop-up
   assignedHalaqahBy?: string; // 'Dept HX'
   hxAssignmentId?: string;
   hxStatus?: 'Resmi Dept HX' | 'Terdaftar';

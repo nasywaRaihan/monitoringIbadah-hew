@@ -404,11 +404,11 @@ export const LeaderboardScreen: React.FC<LeaderboardScreenProps> = ({
     return rankIndex >= 0 ? rankIndex + 1 : undefined;
   }, [nationalLeaderboard, activeUser]);
 
-  // Year-end reset window check & badge ordering (Top 1-3 moved to front near reset)
+  // Year-end reset window check & badge ordering (Top 1-3 pinned near reset, newest unlocked first)
   const resetNotice = useMemo(() => getYearlyResetNoticeInfo(activeUser), [activeUser]);
   const sortedBadgesList = useMemo(
-    () => sortBadgesForDisplay(badgesList, resetNotice.isNearReset),
-    [badgesList, resetNotice.isNearReset]
+    () => sortBadgesForDisplay(badgesList, resetNotice.isNearReset, activeUser, userGlobalRank),
+    [badgesList, resetNotice.isNearReset, activeUser, userGlobalRank]
   );
 
   // Halaqah-specific ranking for current view

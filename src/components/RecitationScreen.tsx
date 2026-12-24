@@ -558,6 +558,10 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
   }, [currentIqroLesson, effectiveStartIqroLine, effectiveEndIqroLine]);
 
   const currentAyah: RecitationAyah = activeStudyMode === 'iqro' ? iqroTargetAyah : quranTargetAyah;
+  const currentTargetKey =
+    activeStudyMode === 'iqro'
+      ? `iqro:${currentIqroLesson.id}:${effectiveStartIqroLine}-${effectiveEndIqroLine}:${currentAyah.words.length}`
+      : `quran:${currentAyah.id}:${effectiveStartAyah}-${effectiveEndAyah}:${currentAyah.words.length}`;
 
   const activeAyahRangeLabel = useMemo(() => {
     if (activeStudyMode === 'iqro') {
@@ -631,20 +635,14 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
       userAudioRef.current.pause();
       setIsPlayingUserAudio(false);
     }
-    setSelectedWord(null);
-    setIsEvaluated(false);
+    clearEvaluationState();
     setAudioEvalError(null);
     setEvalModeNotice(null);
-    setEvaluationJson(null);
-    setSpeechTranscript('');
-    speechTranscriptRef.current = '';
-    setIsSilenceDetected(false);
     setDetectedSurahName(null);
     setRecordedAudioUrl(null);
     setRecordedAudioBlob(null);
     setRecordSeconds(0);
     setIsSubmitted(false);
-    setCustomUstadzNote('');
   };
 
   const handleSwitchStudyMode = (nextMode: 'quran' | 'iqro') => {
@@ -729,14 +727,9 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
     const clampedEnd = Math.max(clampedStart, Math.min(newEnd, baseSurah.ayahNumber));
     setStartAyahNum(clampedStart);
     setEndAyahNum(clampedEnd);
-    setSelectedWord(null);
-    setIsEvaluated(false);
+    clearEvaluationState();
     setAudioEvalError(null);
     setEvalModeNotice(null);
-    setEvaluationJson(null);
-    setSpeechTranscript('');
-    speechTranscriptRef.current = '';
-    setIsSilenceDetected(false);
     setRecordedAudioUrl(null);
     setRecordedAudioBlob(null);
     setRecordSeconds(0);
@@ -802,15 +795,9 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
       setStartAyahNum(defaultStart);
       setEndAyahNum(defaultEnd);
       setUstadzFeedback(chosen.ustadzNote);
-      setCustomUstadzNote('');
-      setSelectedWord(null);
-      setIsEvaluated(false);
+      clearEvaluationState();
       setAudioEvalError(null);
       setEvalModeNotice(null);
-      setEvaluationJson(null);
-      setSpeechTranscript('');
-      speechTranscriptRef.current = '';
-      setIsSilenceDetected(false);
       setDetectedSurahName(null);
       setRecordedAudioUrl(null);
       setRecordedAudioBlob(null);
@@ -872,7 +859,34 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
   const [speechTranscript, setSpeechTranscript] = useState<string>('');
   const speechTranscriptRef = useRef<string>('');
   const [evaluationJson, setEvaluationJson] = useState<QuranEvaluationJSON | null>(null);
+  const [evaluatedTargetKey, setEvaluatedTargetKey] = useState<string | null>(null);
+  const [evalVersion, setEvalVersion] = useState<number>(0);
+  const evalRequestIdRef = useRef<number>(0);
+  const evalAbortControllerRef = useRef<AbortController | null>(null);
   const [showRawJsonOutput, setShowRawJsonOutput] = useState<boolean>(true);
+
+  const clearEvaluationState = (resetWordsToCurrent: boolean = true) => {
+    evalRequestIdRef.current += 1;
+    if (evalAbortControllerRef.current) {
+      try {
+        evalAbortControllerRef.current.abort();
+      } catch {}
+      evalAbortControllerRef.current = null;
+    }
+    setIsEvaluated(false);
+    setEvaluationJson(null);
+    setEvaluatedTargetKey(null);
+    setSelectedWord(null);
+    if (resetWordsToCurrent) {
+      setEvaluatedWords(currentAyah.words);
+    }
+    setSpeechTranscript('');
+    speechTranscriptRef.current = '';
+    setCustomUstadzNote('');
+    setIsSilenceDetected(false);
+    setFilterMode('all');
+    setEvalVersion((v) => v + 1);
+  };
 
   // Single-word phonetic playback
   const [isPlayingPhonetic, setIsPlayingPhonetic] = useState(false);
@@ -1203,6 +1217,7 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
       setRecordSeconds(0);
       setRecordedAudioUrl(null);
       setRecordedAudioBlob(null);
+      clearEvaluationState();
       setSpeechTranscript('');
       speechTranscriptRef.current = '';
       lastBrowserTranscriptRef.current = '';
@@ -1212,15 +1227,11 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
       pcmChunksRef.current = [];
       alternateAudioBlobRef.current = null;
       mediaRecorderStopPromiseRef.current = null;
-      setEvaluationJson(null);
       setAudioEvalError(null);
       setEvalModeNotice(null);
       setMicPermissionError(null);
       setLiveVoiceDetected(false);
-      setIsEvaluated(false);
       setIsSubmitted(false);
-      setCustomUstadzNote('');
-      setIsSilenceDetected(false);
       maxVolumeRef.current = 0;
       voicedFramesCountRef.current = 0;
       recordingStartTimeRef.current = Date.now();
@@ -1624,20 +1635,30 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
     });
   };
 
-  const applyEvaluationDataToState = (data: ReturnType<typeof runLocalTarteelModel>) => {
+  const applyEvaluationDataToState = (
+    data: ReturnType<typeof runLocalTarteelModel>,
+    targetKeySnapshot: string = currentTargetKey,
+    requestId?: number
+  ) => {
+    if (requestId !== undefined && requestId !== evalRequestIdRef.current) {
+      return;
+    }
     setAudioEvalError(null);
     setIsSilenceDetected(false);
     setOverallScore(data.overallScore);
     setMakhrajScore(data.makhrajScore);
     setTajweedScore(data.tajweedScore);
     setFluencyScore(data.fluencyScore);
-    if (data.transcribedArabic) {
-      setSpeechTranscript(data.transcribedArabic);
-      speechTranscriptRef.current = data.transcribedArabic;
-    }
+    const nextTranscript = data.transcribedArabic || '';
+    setSpeechTranscript(nextTranscript);
+    speechTranscriptRef.current = nextTranscript;
     if (data.evaluationJson) {
       setEvaluationJson(data.evaluationJson);
+      setEvaluatedTargetKey(targetKeySnapshot);
       setCustomUstadzNote(data.evaluationJson.ringkasan_saran || '');
+    } else {
+      setEvaluationJson(null);
+      setEvaluatedTargetKey(null);
     }
     if (data.detectedSurah) {
       setDetectedSurahName(data.detectedSurah);
@@ -1650,8 +1671,13 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
       const faultyWord = data.words.find(
         (w) => w.status === 'error' || w.status === 'warning'
       );
-      setSelectedWord(faultyWord || data.words[0]);
+      setSelectedWord(faultyWord || null);
+    } else {
+      setEvaluatedWords(currentAyah.words);
+      setSelectedWord(null);
     }
+    setFilterMode('all');
+    setEvalVersion((v) => v + 1);
     setIsEvaluated(true);
     setIsSubmitted(false);
 
@@ -1661,13 +1687,18 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
   };
 
   // Evaluate a specific transcript directly (either from microphone speech recognition or manual input)
-  const applyTranscriptEvaluation = (transcriptToEvaluate: string, durationSec: number = 12) => {
+  const applyTranscriptEvaluation = (
+    transcriptToEvaluate: string,
+    durationSec: number = 12,
+    targetKeySnapshot: string = currentTargetKey,
+    requestId?: number
+  ) => {
     const cleanText = (transcriptToEvaluate || '').trim();
     const data = runLocalTarteelModel(currentAyah, durationSec, cleanText, true, 60, {
       isIqroMode: activeStudyMode === 'iqro',
       allowEndWaqaf: activeStudyMode === 'iqro' ? Boolean(currentIqroLesson.allowEndWaqaf) : false,
     });
-    applyEvaluationDataToState(data);
+    applyEvaluationDataToState(data, targetKeySnapshot, requestId);
   };
 
   // Shared helper to send recorded audio to /api/tilawah/evaluate-audio without losing audio on transient errors
@@ -1677,19 +1708,27 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
     capturedTranscript: string,
     duration: number
   ) => {
+    // Immediately clear previous evaluation highlights & cancel any stale in-flight request
+    clearEvaluationState();
+    const requestId = evalRequestIdRef.current;
+    const targetKeySnapshot = currentTargetKey;
+    const targetAyahSnapshot = currentAyah;
+    const isIqroSnapshot = activeStudyMode === 'iqro';
+    const allowEndWaqafSnapshot = isIqroSnapshot ? Boolean(currentIqroLesson.allowEndWaqaf) : false;
+
     setIsAnalyzing(true);
-    setIsSilenceDetected(false);
     setAudioEvalError(null);
     setEvalModeNotice(null);
     setAnalysisStep(
-      activeStudyMode === 'iqro'
+      isIqroSnapshot
         ? 'Memeriksa makhraj huruf, harakat (Fathah, Kasrah, Dhammah, Tanwin, Sukun, Tasydid), dan panjang-pendek bacaan Iqro...'
         : 'Memeriksa ketepatan harakat (Fathah, Kasrah, Dhammah, Sukun, Tasydid), makhraj & tajwid dari suara Anda...'
     );
 
     const sendSingleEvalRequest = async (b64: string, mime: string) => {
       const controller = new AbortController();
-      const fetchTimeout = window.setTimeout(() => controller.abort(), 35000);
+      evalAbortControllerRef.current = controller;
+      const fetchTimeout = window.setTimeout(() => controller.abort(), 38000);
       const approxKb = Math.max(1, Math.round((b64.length * 0.75) / 1024));
       try {
         const response = await fetch('/api/tilawah/evaluate-audio', {
@@ -1700,16 +1739,15 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
           body: JSON.stringify({
             audioBase64: b64,
             mimeType: mime,
-            surahName:
-              activeStudyMode === 'iqro'
-                ? currentAyah.surahName
-                : `${currentAyah.surahName} (${activeAyahRangeLabel})`,
-            targetWords: currentAyah.words.map((w) => w.arabic),
+            surahName: isIqroSnapshot
+              ? targetAyahSnapshot.surahName
+              : `${targetAyahSnapshot.surahName} (${activeAyahRangeLabel})`,
+            targetWords: targetAyahSnapshot.words.map((w) => w.arabic),
             browserTranscript: capturedTranscript,
             userRole: currentRole,
             isHxSession: isDeptHX,
             readingMode: activeStudyMode,
-            allowEndWaqaf: activeStudyMode === 'iqro' ? Boolean(currentIqroLesson.allowEndWaqaf) : false,
+            allowEndWaqaf: allowEndWaqafSnapshot,
           }),
         });
 
@@ -1809,6 +1847,10 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
           }
         }
 
+        if (requestId !== evalRequestIdRef.current) {
+          return;
+        }
+
         if (attemptResult.ok) {
           const acousticPayload = attemptResult.payload;
           const fallbackNotice =
@@ -1819,15 +1861,15 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
 
           if (Array.isArray(acousticPayload?.detail_kata) && acousticPayload.detail_kata.length > 0) {
             const mergedResult = buildAcousticEvaluationResult(
-              currentAyah,
+              targetAyahSnapshot,
               acousticPayload,
               capturedTranscript,
               {
-                isIqroMode: activeStudyMode === 'iqro',
-                allowEndWaqaf: activeStudyMode === 'iqro' ? Boolean(currentIqroLesson.allowEndWaqaf) : false,
+                isIqroMode: isIqroSnapshot,
+                allowEndWaqaf: allowEndWaqafSnapshot,
               }
             );
-            applyEvaluationDataToState(mergedResult);
+            applyEvaluationDataToState(mergedResult, targetKeySnapshot, requestId);
             if (fallbackNotice) {
               setEvalModeNotice(fallbackNotice);
             }
@@ -1843,6 +1885,7 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
               setFluencyScore(0);
               setRingOffset(125.6);
               setEvaluationJson(null);
+              setEvaluatedTargetKey(null);
               setIsEvaluated(true);
               onShowToast('⚠️ Suara bacaan Al-Qur\'an belum terdengar jelas pada rekaman. Silakan ulangi dengan suara lebih jelas.');
               return;
@@ -1860,6 +1903,10 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
         }
       }
 
+      if (requestId !== evalRequestIdRef.current) {
+        return;
+      }
+
       // Never grade 0% ("Terlewat semua") when audio WAS recorded but server analysis failed
       if (!transcriptForEval && audioEndpointUnavailable && base64Audio) {
         const errMsg =
@@ -1873,9 +1920,15 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
 
       setAnalysisStep('Mengevaluasi kata demi kata dan ketepatan harakat secara berurutan...');
       await new Promise((r) => setTimeout(r, 250));
-      applyTranscriptEvaluation(transcriptForEval, duration);
+      if (requestId !== evalRequestIdRef.current) {
+        return;
+      }
+      applyTranscriptEvaluation(transcriptForEval, duration, targetKeySnapshot, requestId);
     } finally {
-      setIsAnalyzing(false);
+      if (requestId === evalRequestIdRef.current) {
+        evalAbortControllerRef.current = null;
+        setIsAnalyzing(false);
+      }
     }
   };
 
@@ -2127,16 +2180,13 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
         URL.revokeObjectURL(recordedAudioUrl);
       } catch {}
     }
-    setIsEvaluated(false);
+    clearEvaluationState();
     setAudioEvalError(null);
     setEvalModeNotice(null);
-    setIsSilenceDetected(false);
-    setSelectedWord(null);
     setRecordedAudioUrl(null);
     setRecordedAudioBlob(null);
     setRecordSeconds(0);
     setRingOffset(125.6);
-    setCustomUstadzNote('');
     onShowToast(`Menyiapkan pengujian ulang untuk ${currentAyah.surahName}...`);
     startRecording();
   };
@@ -4163,8 +4213,17 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
         </div>
 
         {/* Target Arabic Text (Iqro Baris-grouped Tiles OR Quran Ayah Flow) */}
-        {activeStudyMode === 'iqro' ? (
-          <div className="py-1 space-y-3">
+        {(() => {
+          const activeEvalJson =
+            isEvaluated &&
+            evaluationJson &&
+            evaluatedTargetKey === currentTargetKey &&
+            evaluationJson.detail_kata.length === currentAyah.words.length
+              ? evaluationJson
+              : null;
+
+          return activeStudyMode === 'iqro' ? (
+          <div className="py-1 space-y-3" key={`iqro-grid-${currentTargetKey}-v${evalVersion}`}>
             {(currentAyah.ayahs || []).map((lineGroup) => {
               const lineWords = currentAyah.words
                 .map((word, globalIdx) => ({ word, globalIdx }))
@@ -4172,7 +4231,7 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
 
               return (
                 <div
-                  key={`iqro-line-${currentIqroLesson.id}-${lineGroup.numberInSurah}`}
+                  key={`iqro-line-${currentIqroLesson.id}-${lineGroup.numberInSurah}-v${evalVersion}`}
                   className="p-3 rounded-2xl bg-[#f8f9ff] border border-[#1b4332]/10 space-y-2"
                 >
                   <div className="flex items-center justify-between gap-2">
@@ -4186,9 +4245,8 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
 
                   <div className="flex flex-wrap justify-start gap-2.5 sm:gap-3 pt-1" dir="rtl">
                     {lineWords.map(({ word: w, globalIdx }) => {
-                      const evalItem =
-                        isEvaluated && evaluationJson ? evaluationJson.detail_kata[globalIdx] : null;
-                      const isSelected = isEvaluated && selectedWord?.id === w.id;
+                      const evalItem = activeEvalJson ? activeEvalJson.detail_kata[globalIdx] : null;
+                      const isSelected = Boolean(activeEvalJson && selectedWord?.id === w.id);
 
                       const tileStyle = !evalItem
                         ? 'bg-white border-[#1b4332]/15 text-[#141b2b] hover:border-[#00452c]/50 hover:bg-[#eff7f3]'
@@ -4200,11 +4258,11 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
 
                       return (
                         <button
-                          key={w.id}
+                          key={`${w.id}-v${evalVersion}`}
                           type="button"
                           onClick={() => {
                             handlePlayIsolatedPhonetic(w);
-                            if (isEvaluated) {
+                            if (activeEvalJson) {
                               setSelectedWord((prev) =>
                                 prev?.id === w.id ? null : evaluatedWords[globalIdx] || w
                               );
@@ -4227,7 +4285,7 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
             })}
           </div>
         ) : (
-          <div className="py-2 text-right space-y-3" dir="rtl">
+          <div className="py-2 text-right space-y-3" dir="rtl" key={`quran-grid-${currentTargetKey}-v${evalVersion}`}>
             {currentAyah.surahNumber !== 1 && currentAyah.surahNumber !== 9 && effectiveStartAyah === 1 && (
               <div className="text-center pb-2 border-b border-[#f1f3ff]">
                 <span className="font-amiri text-xl sm:text-2xl text-[#00452c]">
@@ -4238,8 +4296,8 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
 
             <p className="font-amiri text-2xl sm:text-3xl text-[#141b2b] tracking-wide flex flex-wrap justify-start items-center gap-y-3.5 gap-x-2 leading-[56px]">
               {currentAyah.words.map((w, idx) => {
-                const evalItem = isEvaluated && evaluationJson ? evaluationJson.detail_kata[idx] : null;
-                const isSelected = isEvaluated && selectedWord?.id === w.id;
+                const evalItem = activeEvalJson ? activeEvalJson.detail_kata[idx] : null;
+                const isSelected = Boolean(activeEvalJson && selectedWord?.id === w.id);
 
                 const statusStyle = !evalItem
                   ? 'text-[#141b2b]'
@@ -4254,10 +4312,10 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
                 const isEndOfVerse = !nextWord || (nextWord.ayahNumber || 1) !== currentVerseNum;
 
                 return (
-                  <React.Fragment key={w.id}>
+                  <React.Fragment key={`${w.id}-v${evalVersion}`}>
                     <span
                       onClick={() => {
-                        if (isEvaluated) {
+                        if (activeEvalJson) {
                           setSelectedWord((prev) =>
                             prev?.id === w.id ? null : evaluatedWords[idx] || w
                           );
@@ -4279,7 +4337,8 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
               })}
             </p>
           </div>
-        )}
+        );
+        })()}
 
         {/* Translation (Quran mode only) */}
         {activeStudyMode !== 'iqro' && (
@@ -4492,7 +4551,9 @@ export const RecitationScreen: React.FC<RecitationScreenProps> = ({
               </button>
             </div>
           ) : (
-            evaluationJson && (
+            evaluationJson &&
+            evaluatedTargetKey === currentTargetKey &&
+            evaluationJson.detail_kata.length === currentAyah.words.length && (
               <>
                 {evalModeNotice && (
                   <div className="p-3 rounded-xl bg-[#fff8ec] border border-[#fed488] flex items-start gap-2.5">

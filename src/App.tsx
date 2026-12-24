@@ -121,7 +121,17 @@ import {
   getUserAmalanCountsForPeriod
 } from './services/amalanExportService';
 import { pushNotification } from './services/notificationService';
-import { syncUserBadges, getStoredBadges } from './services/badgeService';
+import { BadgeUnlockedModal } from './components/BadgeUnlockedModal';
+import {
+  AchievementBadge,
+  DEFAULT_ACHIEVEMENT_BADGES,
+  syncUserBadges,
+  getStoredBadges,
+  saveStoredBadges,
+  getUnseenUnlockedBadges,
+  getLocalSeenBadgeIds,
+  saveLocalSeenBadgeIds
+} from './services/badgeService';
 
 export default function App() {
   // Splash & Authentication Lifecycle State
@@ -290,6 +300,12 @@ export default function App() {
       ...(secondary.unlockedBadgeXp || {}),
       ...(primary.unlockedBadgeXp || {})
     };
+    const mergedSeenBadgePopups = Array.from(
+      new Set([
+        ...(Array.isArray(secondary.seenBadgePopups) ? secondary.seenBadgePopups : []),
+        ...(Array.isArray(primary.seenBadgePopups) ? primary.seenBadgePopups : [])
+      ])
+    );
 
     const candidateMerged: ActiveUser = {
       ...secondary,
@@ -311,7 +327,8 @@ export default function App() {
       ...(mergedCompletions ? { dailyCompletions: mergedCompletions } : {}),
       ...(mergedMonthlyAmalanCounts ? { monthlyAmalanCounts: mergedMonthlyAmalanCounts } : {}),
       ...(Object.keys(mergedUnlockedBadges).length > 0 ? { unlockedBadges: mergedUnlockedBadges } : {}),
-      ...(Object.keys(mergedUnlockedBadgeXp).length > 0 ? { unlockedBadgeXp: mergedUnlockedBadgeXp } : {})
+      ...(Object.keys(mergedUnlockedBadgeXp).length > 0 ? { unlockedBadgeXp: mergedUnlockedBadgeXp } : {}),
+      ...(mergedSeenBadgePopups.length > 0 ? { seenBadgePopups: mergedSeenBadgePopups } : {})
     };
     const isHxRole = candidateMerged.role === 'dept-hx' || candidateMerged.role === 'hq-admin';
     const evaluated = isHxRole ? null : evaluateStreakOnLoad(candidateMerged);
@@ -1693,6 +1710,128 @@ export default function App() {
     }
   }, [activeUser?.id, activeUser?.role, activeUser?.scoreYear, currentLocalTodayStr, currentLocalYear, isLoggedIn]);
 
+  // Live Achievement Badges list synced with Firestore (for accurate popup detection on login)
+  const [appBadgesList, setAppBadgesList] = useState<AchievementBadge[]>(() => getStoredBadges());
+  const [pendingBadgePopups, setPendingBadgePopups] = useState<AchievementBadge[]>([]);
+
+  useEffect(() => {
+    const unsub = onSnapshot(
+      collection(db, 'badges'),
+      (snap) => {
+        const fetched: AchievementBadge[] = [];
+        snap.forEach((docSnap) => {
+          const b = { id: docSnap.id, ...docSnap.data() } as AchievementBadge;
+          if (b && b.id) fetched.push(b);
+        });
+        if (fetched.length > 0) {
+          const existingIds = new Set(fetched.map((b) => b.id));
+          const missingDefaults = DEFAULT_ACHIEVEMENT_BADGES.filter((b) => !existingIds.has(b.id));
+          const merged = missingDefaults.length > 0 ? [...fetched, ...missingDefaults] : fetched;
+          setAppBadgesList(merged);
+          saveStoredBadges(merged);
+        }
+      },
+      () => {}
+    );
+    return () => unsub();
+  }, []);
+
+  // Compute current active member's global ranking (to detect Top 3 year-end badges)
+  const activeUserGlobalRank = useMemo(() => {
+    if (!activeUser || activeUser.role !== 'member') return undefined;
+    const members = registeredUsers.filter((u) => u.role === 'member');
+    const ranked = [...members]
+      .map((u) => ({
+        id: u.id,
+        name: u.name,
+        xp: getUserCurrentYearXp(u.id === activeUser.id ? activeUser : u),
+        streak: (u.id === activeUser.id ? activeUser.streakDays : u.streakDays) || 0
+      }))
+      .sort((a, b) => {
+        if (b.xp !== a.xp) return b.xp - a.xp;
+        if (b.streak !== a.streak) return b.streak - a.streak;
+        return (a.name || '').localeCompare(b.name || '', 'id');
+      });
+    const idx = ranked.findIndex((entry) => entry.id === activeUser.id);
+    return idx >= 0 ? idx + 1 : undefined;
+  }, [registeredUsers, activeUser]);
+
+  // Show celebration popup on login (or right after earning a badge) for unseen unlocked badges
+  useEffect(() => {
+    if (isSplashVisible || !isLoggedIn || !activeUser?.id || activeUser.role !== 'member') {
+      return;
+    }
+    if (appBadgesList.length === 0) return;
+
+    const unseen = getUnseenUnlockedBadges(activeUser, appBadgesList, activeUserGlobalRank);
+    if (unseen.length > 0) {
+      setPendingBadgePopups((prev) => {
+        const prevIds = new Set(prev.map((b) => b.id));
+        const nextIds = new Set(unseen.map((b) => b.id));
+        if (prev.length === unseen.length && unseen.every((b) => prevIds.has(b.id))) {
+          return prev;
+        }
+        if (prev.length > 0 && Array.from(prevIds).every((id) => nextIds.has(id)) && unseen.length > prev.length) {
+          return unseen;
+        }
+        return unseen;
+      });
+    } else if (pendingBadgePopups.length > 0) {
+      setPendingBadgePopups([]);
+    }
+  }, [
+    isSplashVisible,
+    isLoggedIn,
+    activeUser?.id,
+    activeUser?.role,
+    activeUser?.totalXp,
+    activeUser?.streakDays,
+    activeUser?.unlockedBadges,
+    activeUser?.seenBadgePopups,
+    activeUser?.monthlyAmalanCounts,
+    appBadgesList,
+    activeUserGlobalRank
+  ]);
+
+  const handleDismissBadgePopups = async (goToLeaderboard: boolean = false) => {
+    const shownIds = pendingBadgePopups.map((b) => b.id);
+    setPendingBadgePopups([]);
+    if (!activeUser?.id || shownIds.length === 0) {
+      if (goToLeaderboard) setCurrentTab('leaderboard');
+      return;
+    }
+
+    const mergedSeen = Array.from(
+      new Set([
+        ...getLocalSeenBadgeIds(activeUser.id),
+        ...(Array.isArray(activeUser.seenBadgePopups) ? activeUser.seenBadgePopups : []),
+        ...shownIds
+      ])
+    );
+
+    saveLocalSeenBadgeIds(activeUser.id, mergedSeen);
+
+    const updatedActive: ActiveUser = {
+      ...activeUser,
+      seenBadgePopups: mergedSeen
+    };
+    setActiveUser(updatedActive);
+    setRegisteredUsers((prev) =>
+      prev.map((u) => (u.id === activeUser.id ? { ...u, seenBadgePopups: mergedSeen } : u))
+    );
+    try {
+      localStorage.setItem('noorworship_active_user_prod_v1', JSON.stringify(updatedActive));
+    } catch {}
+
+    await safeFirestoreWrite(() =>
+      setDoc(doc(db, 'users', activeUser.id), { seenBadgePopups: mergedSeen }, { merge: true })
+    );
+
+    if (goToLeaderboard) {
+      setCurrentTab('leaderboard');
+    }
+  };
+
   // Evaluate & maintain streak consistency on load / user switch / day rollover
   useEffect(() => {
     if (!activeUser?.id) return;
@@ -2892,7 +3031,13 @@ export default function App() {
           }
         : {})
     };
-    const userWithBadges = syncUserBadges(updatedUser, getStoredBadges(), localTodayStr);
+    const userWithBadges = syncUserBadges(
+      updatedUser,
+      appBadgesList.length > 0 ? appBadgesList : getStoredBadges(),
+      new Date().toISOString(),
+      activeUserGlobalRank,
+      newXp
+    );
     const finalUser = userWithBadges.user;
     setActiveUser(finalUser);
 
@@ -3346,6 +3491,14 @@ export default function App() {
       <AuthModal isOpen={isAuthOpen} onClose={() => setIsAuthOpen(false)} activeUser={activeUser} registeredUsers={registeredUsers} onRegisterUser={handleRegisterUser} onSelectUser={handleSelectUser} onShowToast={showToast} />
       <GoogleSheetsModal isOpen={isSheetsModalOpen} onClose={() => setIsSheetsModalOpen(false)} user={googleUser} spreadsheet={spreadsheet} onConnectGoogle={handleConnectGoogle} onDisconnectGoogle={handleDisconnectGoogle} isConnecting={isConnectingGoogle} accessToken={googleToken} onShowToast={showToast} onImportReciters={handleImportReciters} onExportAll={handleExportAllReciters} />
       <DeptHXPasscodeModal isOpen={isDeptHXPinModalOpen} onClose={() => { setIsDeptHXPinModalOpen(false); if (!isDeptHXUnlocked && (currentTab === 'dept-hx' || currentTab === 'hq-admin')) { setCurrentTab(currentRole === 'admin' ? 'admin' : 'worship'); } }} onSuccess={() => { setIsDeptHXUnlocked(true); setCurrentTab('dept-hx'); }} onShowToast={showToast} registeredUsers={registeredUsers} />
+      <BadgeUnlockedModal
+        isOpen={pendingBadgePopups.length > 0}
+        badges={pendingBadgePopups}
+        user={activeUser}
+        globalRank={activeUserGlobalRank}
+        onClose={() => handleDismissBadgePopups(false)}
+        onViewLeaderboard={() => handleDismissBadgePopups(true)}
+      />
       {toastMessage && (
         <div className="fixed bottom-20 inset-x-4 mx-auto w-fit max-w-md z-[90] bg-[#293040] text-[#edf0ff] px-3.5 py-2 rounded-2xl shadow-xl flex items-center gap-2 transition-all animate-in fade-in slide-in-from-bottom-2 duration-200">
           <span className="material-symbols-outlined text-[17px] text-[#92f7c3] shrink-0">check_circle</span>

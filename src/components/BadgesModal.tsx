@@ -31,7 +31,12 @@ export const BadgesModal: React.FC<BadgesModalProps> = ({
   if (!isOpen || !user) return null;
 
   const resetNotice = getYearlyResetNoticeInfo(user);
-  const badges: AchievementBadge[] = sortBadgesForDisplay(getStoredBadges(), resetNotice.isNearReset);
+  const badges: AchievementBadge[] = sortBadgesForDisplay(
+    getStoredBadges(),
+    resetNotice.isNearReset,
+    user,
+    globalRank
+  );
   const unlockedCount = badges.filter((b) => checkUserUnlockedBadge(user, b, globalRank)).length;
 
   return (

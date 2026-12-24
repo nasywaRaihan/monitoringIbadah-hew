@@ -1002,10 +1002,11 @@ function unifyBaseConsonant(ch: string): string {
 export function compareWordHarakatMismatch(
   targetWord: string,
   spokenWord: string,
-  isEndOfVerse: boolean = false
+  isEndOfVerse: boolean = false,
+  isIqroMode: boolean = false
 ): string | null {
-  // Only compare harakat if the spoken word actually contains primary vowel/sukun marks
-  if (!/[\u064B-\u0650\u0652\u08F0-\u08F2]/.test(spokenWord)) {
+  // Only compare harakat if the spoken word actually contains primary vowel/sukun/shaddah marks
+  if (!/[\u064B-\u0652\u08F0-\u08F2]/.test(spokenWord)) {
     return null;
   }
 
@@ -1028,7 +1029,15 @@ export function compareWordHarakatMismatch(
     (t) => !(t.marks.includes('\u06DF') && (t.char === 'ا' || t.char === 'و' || t.char === 'ي'))
   );
 
-  // Align consonant tokens sequentially (allowing optional medial Alif differences)
+  const spokenVowelMarkCount = spokenTokens.filter((t) => extractPrimaryVowelMark(t.marks) !== null).length;
+  const isSpokenFullyVocalized =
+    isIqroMode || spokenVowelMarkCount >= Math.max(2, Math.floor(targetTokens.length * 0.5));
+  const startsWithAlifLam =
+    targetTokens.length >= 3 &&
+    (targetTokens[0].char === 'ا' || targetTokens[0].char === 'ٱ') &&
+    targetTokens[1].char === 'ل';
+
+  // Align consonant tokens sequentially (allowing optional medial Alif differences in Quran mode)
   let tIdx = 0;
   let sIdx = 0;
 
@@ -1039,6 +1048,12 @@ export function compareWordHarakatMismatch(
     const uS = unifyBaseConsonant(sTok.char);
 
     if (uT !== uS) {
+      // In Iqro mode, a missing/extra Alif after a fathah letter changes short <-> long mad (e.g. بَ vs بَا, قَالَ vs قَلَ)
+      if (isIqroMode && (uT === 'ا' || uS === 'ا')) {
+        return uT === 'ا'
+          ? `Panjang mad pada bacaan "${targetWord}" kurang tepat (terbaca pendek "${spokenWord}"). Panjangkan 2 harakat sesuai huruf alif.`
+          : `Bacaan "${targetWord}" terdengar terlalu panjang ("${spokenWord}"). Pastikan dibaca pendek 1 harakat.`;
+      }
       // If one side has a medial Alif that the other side omits (Uthmani vs Imla'i), advance past the Alif
       if (uT === 'ا' && tIdx + 1 < targetTokens.length && unifyBaseConsonant(targetTokens[tIdx + 1].char) === uS) {
         tIdx++;
@@ -1053,6 +1068,18 @@ export function compareWordHarakatMismatch(
 
     const tVowel = extractPrimaryVowelMark(tTok.marks);
     const sVowel = extractPrimaryVowelMark(sTok.marks);
+    const tHasShaddah = tTok.marks.includes('\u0651');
+    const sHasShaddah = sTok.marks.includes('\u0651');
+
+    // Verify Shaddah / Tasydid presence when spoken word carries full diacritics (ignoring initial Alif-Lam syamsiyah seat)
+    if (isSpokenFullyVocalized && tHasShaddah !== sHasShaddah && !(startsWithAlifLam && tIdx <= 2)) {
+      if (tHasShaddah && !sHasShaddah) {
+        return `Tasydid (ـّ) pada huruf "${tTok.char}" dalam "${targetWord}" belum ditekan/dobel (terbaca "${spokenWord}").`;
+      }
+      if (!tHasShaddah && sHasShaddah) {
+        return `Terdapat kelebihan tasydid (ـّ) pada huruf "${tTok.char}" dalam "${targetWord}" (terbaca "${spokenWord}").`;
+      }
+    }
 
     // If spoken letter has an explicit harakat and target letter has a harakat, verify they match
     if (sVowel && tVowel && sVowel !== tVowel) {
@@ -1064,7 +1091,6 @@ export function compareWordHarakatMismatch(
         tIdx >= targetTokens.length - 2 &&
         tVowel === '\u064B' &&
         sVowel === '\u064E';
-      // Equivalent Fathah vs Tanwin before silent Alif in some transcriptions only if same base vowel is not contradicted
       if (!isValidWaqafSukun && !isValidMadIwadh) {
         const expectedName = HARAKAT_NAMES[tVowel] || 'harakat asli';
         const actualName = HARAKAT_NAMES[sVowel] || 'harakat berbeda';
@@ -1074,6 +1100,111 @@ export function compareWordHarakatMismatch(
 
     tIdx++;
     sIdx++;
+  }
+
+  // Catch trailing mad Alif omission/addition in Iqro mode (e.g. بَا vs بَ)
+  if (isIqroMode && (tIdx < targetTokens.length || sIdx < spokenTokens.length)) {
+    const tRest = targetTokens.slice(tIdx).map((t) => unifyBaseConsonant(t.char)).join('');
+    const sRest = spokenTokens.slice(sIdx).map((t) => unifyBaseConsonant(t.char)).join('');
+    if (tRest === 'ا' && !sRest) {
+      return `Panjang mad pada bacaan "${targetWord}" kurang tepat (terbaca pendek "${spokenWord}"). Panjangkan 2 harakat.`;
+    }
+    if (!tRest && sRest === 'ا') {
+      return `Bacaan "${targetWord}" terdengar terlalu panjang ("${spokenWord}"). Pastikan dibaca pendek 1 harakat.`;
+    }
+  }
+
+  return null;
+}
+
+const LATIN_VOWEL_LABEL: Record<string, string> = {
+  a: 'Fathah (a)',
+  i: 'Kasrah (i)',
+  u: 'Dhammah (u)',
+  an: 'Fathatain (an)',
+  in: 'Kasratain (in)',
+  un: 'Dhammatain (un)',
+};
+
+function extractLatinVowelSequence(latin: string): string[] {
+  const cleaned = (latin || '')
+    .toLowerCase()
+    .replace(/['`’‘]/g, '')
+    .replace(/[^a-z\s-]/g, '')
+    .trim();
+  if (!cleaned || cleaned === '-') return [];
+  const tokens: string[] = [];
+  const chunks = cleaned.split(/[\s-]+/).filter(Boolean);
+  for (let ci = 0; ci < chunks.length; ci++) {
+    const chunk = chunks[ci];
+    const isLastChunk = ci === chunks.length - 1;
+    // Match tanwin only at the end of the whole word (last chunk) when followed by nothing
+    const hasWordFinalTanwin = isLastChunk && /(an|in|un)$/.test(chunk);
+    const scanChunk = hasWordFinalTanwin ? chunk.slice(0, -2) : chunk;
+    const re = /(aa|ii|uu|oo|ee|a|i|u|o|e)/g;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(scanChunk)) !== null) {
+      const raw = m[1];
+      if (raw === 'aa' || raw === 'oo' || raw === 'ee' || raw === 'o' || raw === 'e') {
+        tokens.push('a');
+      } else if (raw === 'ii') {
+        tokens.push('i');
+      } else if (raw === 'uu') {
+        tokens.push('u');
+      } else {
+        tokens.push(raw);
+      }
+    }
+    if (hasWordFinalTanwin) {
+      tokens.push(chunk.slice(-2));
+    }
+  }
+  return tokens;
+}
+
+/**
+ * Deterministically compares the AI's blind phonetic vowel transcription (bunyi_terdengar_latin)
+ * against the target vowel transcription (bunyi_target_latin).
+ * Catches subtle harakat slips (a <-> i <-> u, tanwin changes) even if the LLM accidentally echoed kata_target in Arabic.
+ */
+export function comparePhoneticVowelMismatch(
+  targetLatin?: string,
+  heardLatin?: string,
+  isEndOfVerse: boolean = false
+): string | null {
+  if (!targetLatin || !heardLatin) return null;
+  const cleanTarget = targetLatin.trim();
+  const cleanHeard = heardLatin.trim();
+  if (!cleanTarget || !cleanHeard || cleanHeard === '-') return null;
+
+  const tVowels = extractLatinVowelSequence(cleanTarget);
+  const hVowels = extractLatinVowelSequence(cleanHeard);
+  if (tVowels.length === 0 || hVowels.length === 0) return null;
+
+  // Handle valid waqaf at verse end (final vowel dropped -> sukun, or final 'an' -> 'a' mad 'iwadh)
+  const effectiveTVowels = [...tVowels];
+  const effectiveHVowels = [...hVowels];
+  if (isEndOfVerse) {
+    if (effectiveHVowels.length === effectiveTVowels.length - 1) {
+      effectiveTVowels.pop();
+    } else if (
+      effectiveHVowels.length === effectiveTVowels.length &&
+      effectiveTVowels[effectiveTVowels.length - 1] === 'an' &&
+      effectiveHVowels[effectiveHVowels.length - 1] === 'a'
+    ) {
+      effectiveTVowels[effectiveTVowels.length - 1] = 'a';
+    }
+  }
+
+  const compareLen = Math.min(effectiveTVowels.length, effectiveHVowels.length);
+  if (compareLen > 0 && effectiveTVowels.length === effectiveHVowels.length) {
+    for (let i = 0; i < compareLen; i++) {
+      if (effectiveTVowels[i] !== effectiveHVowels[i]) {
+        const expected = LATIN_VOWEL_LABEL[effectiveTVowels[i]] || effectiveTVowels[i];
+        const actual = LATIN_VOWEL_LABEL[effectiveHVowels[i]] || effectiveHVowels[i];
+        return `Salah harakat pada suku kata ke-${i + 1}: seharusnya ${expected} ("${cleanTarget}"), tetapi terdengar ${actual} ("${cleanHeard}").`;
+      }
+    }
   }
 
   return null;
@@ -1087,7 +1218,8 @@ export function compareWordHarakatMismatch(
 export function isArabicWordMatch(
   targetWord: string,
   spokenWord: string,
-  isEndOfVerse: boolean = false
+  isEndOfVerse: boolean = false,
+  isIqroMode: boolean = false
 ): boolean {
   const normTarget = normalizeArabic(targetWord).replace(/\s+/g, '');
   const normSpoken = normalizeArabic(spokenWord).replace(/\s+/g, '');
@@ -1107,25 +1239,27 @@ export function isArabicWordMatch(
       consonantMatches = true;
       break;
     }
-    const skelT = normalizeArabicSkeleton(tVar, false);
-    const skelS = normalizeArabicSkeleton(spokenWord, false);
-    if (skelT.length >= 2 && skelT === skelS) {
-      consonantMatches = true;
-      break;
-    }
-    const hamzahSkelT = normalizeArabicSkeleton(tVar, true);
-    const hamzahSkelS = normalizeArabicSkeleton(spokenWord, true);
-    if (hamzahSkelT.length >= 2 && hamzahSkelT === hamzahSkelS) {
-      consonantMatches = true;
-      break;
+    if (!isIqroMode) {
+      const skelT = normalizeArabicSkeleton(tVar, false);
+      const skelS = normalizeArabicSkeleton(spokenWord, false);
+      if (skelT.length >= 2 && skelT === skelS) {
+        consonantMatches = true;
+        break;
+      }
+      const hamzahSkelT = normalizeArabicSkeleton(tVar, true);
+      const hamzahSkelS = normalizeArabicSkeleton(spokenWord, true);
+      if (hamzahSkelT.length >= 2 && hamzahSkelT === hamzahSkelS) {
+        consonantMatches = true;
+        break;
+      }
     }
   }
 
   if (!consonantMatches) return false;
 
   // If the spoken word includes harakat (either from phonetic audio evaluation or vocalized transcript),
-  // strictly verify that no harakat was mispronounced!
-  const harakatMismatch = compareWordHarakatMismatch(targetWord, spokenWord, isEndOfVerse);
+  // strictly verify that no harakat/tasydid/Iqro mad length was mispronounced!
+  const harakatMismatch = compareWordHarakatMismatch(targetWord, spokenWord, isEndOfVerse, isIqroMode);
   if (harakatMismatch !== null) {
     return false;
   }
@@ -1141,7 +1275,8 @@ export function analyzeWordMismatch(
   kataTarget: string,
   kataTerbaca: string,
   tajweedRules: DetectedTajweedRule[] = [],
-  isEndOfVerse: boolean = false
+  isEndOfVerse: boolean = false,
+  isIqroMode: boolean = false
 ): string {
   const tajweedSuffix =
     tajweedRules.length > 0
@@ -1152,8 +1287,8 @@ export function analyzeWordMismatch(
     return `Kata "${kataTarget}" terlewat (tidak terdengar dalam transkripsi). Mohon dilafalkan secara utuh dan tartil.${tajweedSuffix}`;
   }
 
-  // Check if the error is specifically a Harakat mismatch on matching consonants
-  const harakatError = compareWordHarakatMismatch(kataTarget, kataTerbaca, isEndOfVerse);
+  // Check if the error is specifically a Harakat/Tasydid/Mad mismatch on matching consonants
+  const harakatError = compareWordHarakatMismatch(kataTarget, kataTerbaca, isEndOfVerse, isIqroMode);
   if (harakatError) {
     return `${harakatError}${tajweedSuffix}`;
   }
@@ -1596,7 +1731,7 @@ export function evaluateQuranRecitationJSON(params: {
         penjelasan_tajwid: penjelasanTajwidLabel,
         daftar_tajwid: tajweedList
       });
-    } else if (isArabicWordMatch(kataTarget, alignedSpoken, isEndOfVerse)) {
+    } else if (isArabicWordMatch(kataTarget, alignedSpoken, isEndOfVerse, isIqroMode)) {
       correctCount++;
       detailKata.push({
         kata_target: kataTarget,
@@ -1613,7 +1748,7 @@ export function evaluateQuranRecitationJSON(params: {
         kata_target: kataTarget,
         kata_terbaca: alignedSpoken,
         status: 'salah',
-        catatan_kesalahan: analyzeWordMismatch(kataTarget, alignedSpoken, tajweedList, isEndOfVerse),
+        catatan_kesalahan: analyzeWordMismatch(kataTarget, alignedSpoken, tajweedList, isEndOfVerse, isIqroMode),
         hukum_tajwid: hukumTajwidLabel,
         penjelasan_tajwid: penjelasanTajwidLabel,
         daftar_tajwid: tajweedList
@@ -1969,6 +2104,8 @@ export interface AcousticAudioEvalPayload {
   sttAnchorText?: string;
   detail_kata?: Array<{
     kata_target: string;
+    bunyi_target_latin?: string;
+    bunyi_terdengar_latin?: string;
     kata_terbaca: string;
     status: 'benar' | 'salah' | 'terlewat' | string;
     catatan_kesalahan: string;
@@ -2070,11 +2207,17 @@ export function buildAcousticEvaluationResult(
       continue;
     }
 
-    // Double verification:
-    // 1. If the acoustic AI explicitly marked status === 'salah', OR
-    // 2. If our deterministic harakat/consonant comparator finds a mismatch between kataTarget and kataTerbaca
-    const deterministicMatches = isArabicWordMatch(kataTarget, kataTerbaca, isEndOfVerse);
-    const isActuallyCorrect = rawStatus === 'benar' && deterministicMatches;
+    // Triple verification:
+    // 1. Acoustic AI explicit status === 'salah', OR
+    // 2. Deterministic Arabic harakat/tasydid/mad comparator flags mismatch, OR
+    // 3. Blind Latin phonetic vowel transcription (bunyi_target_latin vs bunyi_terdengar_latin) flags a vowel mismatch
+    const deterministicMatches = isArabicWordMatch(kataTarget, kataTerbaca, isEndOfVerse, isIqroMode);
+    const phoneticMismatch = comparePhoneticVowelMismatch(
+      aiItem?.bunyi_target_latin,
+      aiItem?.bunyi_terdengar_latin,
+      isEndOfVerse
+    );
+    const isActuallyCorrect = rawStatus === 'benar' && deterministicMatches && phoneticMismatch === null;
 
     if (isActuallyCorrect) {
       correctCount++;
@@ -2089,16 +2232,15 @@ export function buildAcousticEvaluationResult(
       });
     } else {
       wrongCount++;
-      const deterministicNote = analyzeWordMismatch(
-        kataTarget,
-        kataTerbaca,
-        tajweedList,
-        isEndOfVerse
-      );
-      const combinedNote =
-        aiItem?.catatan_kesalahan && aiItem.catatan_kesalahan.trim().length > 0
-          ? aiItem.catatan_kesalahan.trim()
-          : deterministicNote;
+      const overriddenFromBenar = rawStatus === 'benar' && (!deterministicMatches || phoneticMismatch !== null);
+      const deterministicNote =
+        phoneticMismatch ||
+        analyzeWordMismatch(kataTarget, kataTerbaca, tajweedList, isEndOfVerse, isIqroMode);
+      const combinedNote = overriddenFromBenar
+        ? deterministicNote
+        : aiItem?.catatan_kesalahan && aiItem.catatan_kesalahan.trim().length > 0
+        ? aiItem.catatan_kesalahan.trim()
+        : deterministicNote;
 
       detailKata.push({
         kata_target: kataTarget,

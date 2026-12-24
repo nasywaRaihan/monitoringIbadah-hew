@@ -24,6 +24,7 @@
         "monthlyAmalanCounts": { "type": "object" },
         "unlockedBadges": { "type": "object" },
         "unlockedBadgeXp": { "type": "object" },
+        "seenBadgePopups": { "type": "array" },
         "avatar": { "type": "string" }
       },
       "required": ["id", "name", "role", "totalXp", "streakDays"]

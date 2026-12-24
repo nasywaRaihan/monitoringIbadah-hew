@@ -239,22 +239,101 @@ export function formatBadgeDate(dateStr?: string): string {
   return dateStr;
 }
 
+function parseBadgeTimestamp(dateStr?: string): number {
+  if (!dateStr) return 0;
+  const parsed = Date.parse(dateStr);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
 /**
- * Sorts badges for display. When approaching the year-end reset (H-14 to 31 Dec),
- * exclusive Top 1, 2, and 3 Global badges are always placed at the very front.
+ * Sorts badges for display:
+ * - When approaching the year-end reset (H-14 to 31 Dec), Top 1, 2, and 3 Global badges
+ *   are pinned at the very front (1 -> 2 -> 3).
+ * - Unlocked badges appear first, ordered by most recently earned (newest timestamp first).
+ * - Locked badges follow in their original order.
  */
 export function sortBadgesForDisplay(
   badges: AchievementBadge[],
-  isNearReset: boolean
+  isNearReset: boolean,
+  user?: ActiveUser | null,
+  globalRank?: number
 ): AchievementBadge[] {
-  if (!isNearReset) {
-    return badges;
+  const pinnedTop3 = isNearReset
+    ? badges
+        .filter((b) => b.category === 'year-end-top3')
+        .sort((a, b) => (a.targetValue || 99) - (b.targetValue || 99))
+    : [];
+  const pinnedIds = new Set(pinnedTop3.map((b) => b.id));
+  const remaining = badges.filter((b) => !pinnedIds.has(b.id));
+
+  if (!user) {
+    return [...pinnedTop3, ...remaining];
   }
-  const top3Badges = badges
-    .filter((b) => b.category === 'year-end-top3')
-    .sort((a, b) => (a.targetValue || 99) - (b.targetValue || 99));
-  const otherBadges = badges.filter((b) => b.category !== 'year-end-top3');
-  return [...top3Badges, ...otherBadges];
+
+  const unlocked: { badge: AchievementBadge; ts: number; idx: number }[] = [];
+  const locked: AchievementBadge[] = [];
+
+  remaining.forEach((badge, idx) => {
+    if (checkUserUnlockedBadge(user, badge, globalRank)) {
+      const dateStr = user.unlockedBadges?.[badge.id] || getUserBadgeUnlockDate(user, badge, globalRank);
+      unlocked.push({ badge, ts: parseBadgeTimestamp(dateStr), idx });
+    } else {
+      locked.push(badge);
+    }
+  });
+
+  unlocked.sort((a, b) => {
+    if (b.ts !== a.ts) return b.ts - a.ts;
+    return a.idx - b.idx;
+  });
+
+  return [...pinnedTop3, ...unlocked.map((entry) => entry.badge), ...locked];
+}
+
+const SEEN_BADGE_POPUPS_PREFIX = 'noorworship_seen_badge_popups_v1_';
+
+export function getLocalSeenBadgeIds(userId?: string): string[] {
+  if (!userId) return [];
+  try {
+    const raw = localStorage.getItem(`${SEEN_BADGE_POPUPS_PREFIX}${userId}`);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        return parsed.filter((id): id is string => typeof id === 'string');
+      }
+    }
+  } catch {}
+  return [];
+}
+
+export function saveLocalSeenBadgeIds(userId: string, ids: string[]): void {
+  if (!userId) return;
+  try {
+    const unique = Array.from(new Set(ids));
+    localStorage.setItem(`${SEEN_BADGE_POPUPS_PREFIX}${userId}`, JSON.stringify(unique));
+  } catch {}
+}
+
+export function getUnseenUnlockedBadges(
+  user: ActiveUser,
+  badges: AchievementBadge[],
+  globalRank?: number
+): AchievementBadge[] {
+  if (!user || !user.id) return [];
+  const seenSet = new Set([
+    ...getLocalSeenBadgeIds(user.id),
+    ...(Array.isArray(user.seenBadgePopups) ? user.seenBadgePopups : [])
+  ]);
+
+  const unseen = badges
+    .filter((badge) => checkUserUnlockedBadge(user, badge, globalRank) && !seenSet.has(badge.id))
+    .map((badge) => ({
+      badge,
+      ts: parseBadgeTimestamp(getUserBadgeUnlockDate(user, badge, globalRank))
+    }));
+
+  unseen.sort((a, b) => b.ts - a.ts);
+  return unseen.map((item) => item.badge);
 }
 
 export function syncUserBadges(
@@ -268,7 +347,7 @@ export function syncUserBadges(
   const currentMap = { ...(user.unlockedBadges || {}) };
   const currentXpMap = { ...(user.unlockedBadgeXp || {}) };
   const newlyUnlocked: AchievementBadge[] = [];
-  const todayStr = currentDateStr || new Date().toISOString().slice(0, 10);
+  const nowIso = new Date().toISOString();
   const resolvedXp =
     typeof earnedXpSnapshot === 'number' && Number.isFinite(earnedXpSnapshot)
       ? Math.max(0, Math.round(earnedXpSnapshot * 100) / 100)
@@ -278,7 +357,9 @@ export function syncUserBadges(
   badges.forEach((badge) => {
     if (!currentMap[badge.id]) {
       if (checkUserUnlockedBadge(user, badge, globalRank)) {
-        const unlockDate = user.lastActiveDate || todayStr;
+        // Store full ISO timestamp so badges unlocked on the same day sort newest-first accurately
+        const unlockDate =
+          currentDateStr && currentDateStr.includes('T') ? currentDateStr : nowIso;
         currentMap[badge.id] = unlockDate;
         currentXpMap[badge.id] = resolvedXp;
         newlyUnlocked.push(badge);
