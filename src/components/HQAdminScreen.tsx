@@ -62,6 +62,7 @@ import {
   getUserCurrentYearXp,
   getUserLifetimeXp,
   getUserXpForPeriod,
+  getUserPreResetYearXp,
   getAvailableHistoryMonths,
   formatMonthKeyIndonesian,
   getCurrentCalendarYear,
@@ -1791,20 +1792,25 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
     }
 
     const prevYearHasXp = members.some(
-      (u: any) => getUserXpForPeriod(u, `year:${prevYear}`) > 0
+      (u: any) => getUserPreResetYearXp(u, prevYear, attendanceSessions) > 0
     );
 
     if (!isDec31FinalHour && !(isJanuary && prevYearHasXp)) {
       onShowToast(
-        '⏳ Lencana Juara 1, 2, dan 3 Global hanya ditetapkan pada akhir tahun (31 Desember pukul 24:00) dan muncul otomatis pada 1 Januari untuk hasil tahun sebelumnya.'
+        '⏳ Lencana Juara 1, 2, dan 3 Global dihitung dari akumulasi skor setahun penuh hingga 31 Desember (sebelum reset 1 Januari 00:00) dan muncul otomatis pada 1 Januari.'
       );
       return;
     }
 
     const targetYear = isJanuary && prevYearHasXp ? prevYear : currentYear;
-    const winners = computeYearEndTop3Winners(members, targetYear, badgesList);
+    const winners = computeYearEndTop3Winners(
+      members,
+      targetYear,
+      badgesList,
+      attendanceSessions
+    );
     if (winners.length === 0) {
-      onShowToast(`Belum ada perolehan XP pada tahun ${targetYear} untuk menetapkan Top 3 Global.`);
+      onShowToast(`Belum ada akumulasi XP pada tahun ${targetYear} untuk menetapkan Top 3 Global.`);
       return;
     }
 

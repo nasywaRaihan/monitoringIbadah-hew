@@ -74,7 +74,7 @@ export const BadgeDetailModal: React.FC<BadgeDetailModalProps> = ({
   let requirementLabel = '';
 
   if (isYearEnd) {
-    requirementLabel = `1 Pemenang #${badge.targetValue} Global (Ditetapkan 31 Des 24:00, tampil 1 Jan)`;
+    requirementLabel = `1 Pemenang #${badge.targetValue} Global (Akumulasi s/d 31 Des sebelum reset)`;
     if (unlocked) {
       progressPercentage = 100;
       progressLabel = latestYearEndAward
@@ -284,7 +284,7 @@ export const BadgeDetailModal: React.FC<BadgeDetailModalProps> = ({
                   <p className="text-xs font-semibold text-[#414844]">
                     {recipients.length === 0
                       ? isYearEnd
-                        ? `Belum ditetapkan. Lencana ini diberikan otomatis pada 31 Desember pukul 24:00 (tampil 1 Januari) khusus untuk 1 pemenang peringkat #${badge.targetValue} Global tahun sebelumnya.`
+                        ? `Belum ditetapkan. Pemenang dihitung dari akumulasi skor setahun penuh hingga 31 Desember (sebelum reset 1 Januari 00:00) dan tampil otomatis pada 1 Januari untuk 1 pemenang peringkat #${badge.targetValue} Global.`
                         : 'Belum ada karyawan yang meraih lencana ini.'
                       : 'Tidak ada nama karyawan yang sesuai pencarian.'}
                   </p>
@@ -421,7 +421,7 @@ export const BadgeDetailModal: React.FC<BadgeDetailModalProps> = ({
                 </strong>
                 <span>
                   {isYearEnd
-                    ? 'Lencana ini diberikan tepat pada akhir tahun (31 Desember pukul 24:00) dan muncul pada 1 Januari sebagai hasil tahun sebelumnya. Masing-masing peringkat (#1, #2, dan #3 Global) hanya diraih oleh tepat 1 orang karyawan terbaik nasional.'
+                    ? 'Pemenang dihitung dari total akumulasi skor sepanjang tahun hingga 31 Desember (sebelum reset 1 Januari 00:00) dan muncul otomatis pada 1 Januari. Masing-masing peringkat (#1, #2, dan #3 Global) hanya diraih oleh tepat 1 orang karyawan terbaik global.'
                     : 'Istiqomah dalam amal yang sedikit namun berkelanjutan lebih dicintai Allah SWT. Jadikan mutabaah harian sebagai sarana mendekatkan diri dan Fastabiqul Khairat.'}
                 </span>
               </div>

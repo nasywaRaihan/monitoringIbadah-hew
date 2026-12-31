@@ -557,14 +557,14 @@ export const LeaderboardScreen: React.FC<LeaderboardScreenProps> = ({
               <h4 className="text-xs sm:text-sm font-bold text-white flex items-center flex-wrap gap-1.5">
                 <span className="whitespace-nowrap">Mode Monitoring {activeUser?.role === 'admin' ? getUstadzTitle(activeUser) : 'Dept HX'}</span>
                 <span className="text-[10px] bg-[#c1ecd4] text-[#002114] px-2 py-0.5 rounded-full font-bold whitespace-nowrap">
-                  {scope === 'group' ? 'Monitoring Per Halaqah' : 'Monitoring Akumulasi Nasional'}
+                  {scope === 'group' ? 'Monitoring Per Halaqah' : 'Monitoring Akumulasi Global'}
                 </span>
               </h4>
               <p className="text-[11px] text-[#c1ecd4]/90 mt-1 sm:mt-0.5 leading-snug">
                 {isDeptHX
                   ? scope === 'group'
                     ? 'Memantau kompetisi sehat antar peserta di tiap kelompok halaqah ampuan secara terpisah.'
-                    : 'Memantau klasemen agregat seluruh karyawan secara nasional lintas seluruh halaqah.'
+                    : 'Memantau klasemen agregat seluruh karyawan secara global lintas seluruh halaqah.'
                   : `Akun ${getUstadzTitle(activeUser)} berfungsi memantau. Poin & peringkat sepenuhnya milik santri/karyawan.`}
               </p>
             </div>
@@ -633,8 +633,8 @@ export const LeaderboardScreen: React.FC<LeaderboardScreenProps> = ({
             setScope('global');
             onShowToast(
               isDeptHX
-                ? 'Beralih ke Peringkat Nasional (Akumulasi Seluruh Karyawan)'
-                : 'Beralih ke peringkat nasional & global'
+                ? 'Beralih ke Peringkat Global (Akumulasi Seluruh Karyawan)'
+                : 'Beralih ke peringkat global'
             );
           }}
           className={`flex-1 py-2 px-3 rounded-full flex items-center justify-center gap-1.5 text-xs font-bold transition-all duration-300 cursor-pointer ${
@@ -1253,8 +1253,8 @@ export const LeaderboardScreen: React.FC<LeaderboardScreenProps> = ({
               <span className="text-[11px] sm:text-xs uppercase tracking-wider text-[#ffdea5] font-bold min-w-0 truncate">
                 {scope === 'global'
                   ? isDeptHX && effectivePeriodFilter !== 'current-year'
-                    ? `Podium Nasional • ${scorePeriodLabel}`
-                    : `Podium Nasional Tahun ${currentCalendarYear}`
+                    ? `Podium Global • ${scorePeriodLabel}`
+                    : `Podium Global Tahun ${currentCalendarYear}`
                   : `Karyawan Terbaik: ${activeHalaqahTarget}`}
               </span>
               <span className="text-[10px] sm:text-xs bg-white/15 backdrop-blur-md px-2.5 py-0.5 rounded-full text-[#e9c176] font-medium shrink-0 whitespace-nowrap">
@@ -1417,7 +1417,7 @@ export const LeaderboardScreen: React.FC<LeaderboardScreenProps> = ({
                   isYearEnd
                     ? latestYearEndAward && recipients.length > 0
                       ? `Hasil ${latestYearEndAward.year} • #${badgeItem.targetValue}`
-                      : `31 Des • Tampil 1 Jan`
+                      : `Akumulasi s/d 31 Des`
                     : badgeItem.category === 'streak'
                     ? `${badgeItem.targetValue} Hari`
                     : badgeItem.category === 'xp'

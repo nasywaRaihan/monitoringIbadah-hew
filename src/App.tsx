@@ -1776,7 +1776,12 @@ export default function App() {
     const members = registeredUsers.filter((u) => u && u.role === 'member' && u.id);
     if (members.length === 0) return;
 
-    const winners = computeYearEndTop3Winners(members, prevYear, appBadgesList);
+    const winners = computeYearEndTop3Winners(
+      members,
+      prevYear,
+      appBadgesList,
+      attendanceSessions
+    );
     if (winners.length === 0) return;
 
     finalizingYearEndRef.current.add(prevYear);
@@ -1864,7 +1869,8 @@ export default function App() {
     currentLocalYear,
     registeredUsers,
     appBadgesList,
-    yearEndAwardsStore
+    yearEndAwardsStore,
+    attendanceSessions
   ]);
 
   // Compute current active member's global ranking (to display temporary live position)

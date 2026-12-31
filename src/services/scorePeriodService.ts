@@ -507,6 +507,42 @@ export function getUserCurrentYearXp(user: ActiveUser, now: Date = new Date()): 
   return ensureUserYearlyScoreCycle(user, now).user.totalXp || 0;
 }
 
+/**
+ * Computes a user's full accumulated XP for `targetYear` through December 31
+ * (BEFORE the January 1 00:00 annual reset).
+ */
+export function getUserPreResetYearXp(
+  user: ActiveUser,
+  targetYear: number,
+  attendanceSessions: HalaqahAttendanceSession[] = []
+): number {
+  const yearStr = String(targetYear);
+  const storedRaw = user.yearlyXpHistory?.[yearStr];
+  const storedYearXp = typeof storedRaw === 'number' ? roundXp(storedRaw) : 0;
+  const hasDecrementInYear = Boolean(user.lastScoreDecrementAt?.startsWith(`${yearStr}-`));
+
+  if (hasDecrementInYear) {
+    if (user.scoreYear === targetYear && typeof user.totalXp === 'number') {
+      return roundXp(user.totalXp);
+    }
+    if (typeof storedRaw === 'number') {
+      return storedYearXp;
+    }
+  }
+
+  const monthlySum = getCurrentYearMonthlyXpSum(
+    sanitizeNumberRecord(user.monthlyXpHistory),
+    targetYear
+  );
+  const logXp = computeUserLogXpForPrefix(user, `${yearStr}-`, attendanceSessions);
+  const unrolledTotalXp =
+    user.scoreYear === targetYear || !user.scoreYear
+      ? roundXp(Number(user.totalXp) || 0)
+      : 0;
+
+  return roundXp(Math.max(storedYearXp, monthlySum, logXp, unrolledTotalXp));
+}
+
 export function getUserLifetimeXp(
   user: ActiveUser,
   attendanceSessions: HalaqahAttendanceSession[] = [],

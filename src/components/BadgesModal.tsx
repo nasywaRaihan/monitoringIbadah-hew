@@ -104,7 +104,7 @@ export const BadgesModal: React.FC<BadgesModalProps> = ({
               let requirementText = '';
 
               if (isYearEnd) {
-                requirementText = `1 Pemenang #${badge.targetValue} Global (31 Des 24:00)`;
+                requirementText = `1 Pemenang #${badge.targetValue} Global (Akumulasi s/d 31 Des)`;
                 progressText = isHxMonitoring
                   ? `${recipients.length} Karyawan`
                   : unlocked

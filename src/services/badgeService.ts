@@ -1,5 +1,5 @@
-import { ActiveUser } from '../types';
-import { getUserCurrentYearXp, getUserXpForPeriod } from './scorePeriodService';
+import { ActiveUser, HalaqahAttendanceSession } from '../types';
+import { getUserCurrentYearXp, getUserPreResetYearXp } from './scorePeriodService';
 
 export interface AchievementBadge {
   id: string;
@@ -26,7 +26,7 @@ export const DEFAULT_ACHIEVEMENT_BADGES: AchievementBadge[] = [
   {
     id: 'badge-top2-yearly',
     title: 'Juara 2 Global (Mujahid Teladan)',
-    description: 'Apresiasi prestisius akhir tahun untuk Karyawan Peringkat 2 Global atas kesungguhan istiqomah ibadah tertinggi kedua nasional.',
+    description: 'Apresiasi prestisius akhir tahun untuk Karyawan Peringkat 2 Global atas kesungguhan istiqomah ibadah tertinggi kedua global.',
     icon: 'military_tech',
     category: 'year-end-top3',
     targetValue: 2,
@@ -144,24 +144,31 @@ export interface YearEndAwardsStore {
 }
 
 export function getLatestYearEndAward(
-  store?: YearEndAwardsStore | null
+  store?: YearEndAwardsStore | null,
+  now: Date = new Date()
 ): YearEndAwardRecord | undefined {
   if (!store?.awards) return undefined;
-  if (store.latestAwardedYear && store.awards[String(store.latestAwardedYear)]) {
+  const currentYear = now.getFullYear();
+  const eligibleYears = Object.keys(store.awards)
+    .map((y) => Number(y))
+    .filter((y) => Number.isFinite(y) && y < currentYear && Boolean(store.awards?.[String(y)]))
+    .sort((a, b) => b - a);
+  if (eligibleYears.length === 0) return undefined;
+  if (
+    store.latestAwardedYear &&
+    store.latestAwardedYear < currentYear &&
+    store.awards[String(store.latestAwardedYear)]
+  ) {
     return store.awards[String(store.latestAwardedYear)];
   }
-  const years = Object.keys(store.awards)
-    .map((y) => Number(y))
-    .filter((y) => Number.isFinite(y))
-    .sort((a, b) => b - a);
-  if (years.length === 0) return undefined;
-  return store.awards[String(years[0])];
+  return store.awards[String(eligibleYears[0])];
 }
 
 export function computeYearEndTop3Winners(
   employees: ActiveUser[],
   targetYear: number,
-  badges: AchievementBadge[]
+  badges: AchievementBadge[],
+  attendanceSessions: HalaqahAttendanceSession[] = []
 ): Array<{
   rank: 1 | 2 | 3;
   badge: AchievementBadge;
@@ -172,7 +179,7 @@ export function computeYearEndTop3Winners(
   const ranked = members
     .map((u) => ({
       user: u,
-      xp: getUserXpForPeriod(u, `year:${targetYear}`)
+      xp: getUserPreResetYearXp(u, targetYear, attendanceSessions)
     }))
     .filter((entry) => entry.xp > 0)
     .sort((a, b) => {
@@ -231,15 +238,10 @@ export function checkUserUnlockedBadge(
   if (badge.category === 'year-end-top3') {
     const rankKey = String(badge.targetValue) as '1' | '2' | '3';
     const latestAward = getLatestYearEndAward(yearEndAwardsStore);
-    if (latestAward) {
-      return latestAward.winners?.[rankKey]?.userId === user.id;
-    }
-    // Jika data resmi yearEndAwards sudah dimuat dan belum ada penetapan akhir tahun,
-    // pastikan tidak ada pemenang prematur dari bug tengah tahun sebelumnya.
-    if (yearEndAwardsStore !== undefined && yearEndAwardsStore !== null) {
+    if (!latestAward) {
       return false;
     }
-    return Boolean(user.monthlyAmalanCounts?.__specialBadges?.[badge.id]);
+    return latestAward.winners?.[rankKey]?.userId === user.id;
   }
 
   // 2. Jika sudah tercatat permanen di profil pengguna (lencana reguler)
@@ -391,31 +393,29 @@ export function getBadgeRecipients(
   if (badge.category === 'year-end-top3') {
     const latestAward = getLatestYearEndAward(yearEndAwardsStore);
     const rankKey = String(badge.targetValue) as '1' | '2' | '3';
-    if (latestAward) {
-      const winner = latestAward.winners?.[rankKey];
-      if (!winner?.userId) return [];
-      const matchedUser =
-        employees.find((emp) => emp.id === winner.userId) ||
-        ({
-          id: winner.userId,
-          name: winner.name,
-          halaqah: winner.halaqah || 'Tanpa Halaqah',
-          role: 'member',
-          totalXp: 0,
-          streakDays: 0
-        } as ActiveUser);
-      return [
-        {
-          user: matchedUser,
-          unlockDate: latestAward.awardedAt || `${latestAward.year}-12-31T23:59:59`,
-          unlockXp: winner.xp,
-          globalRank: badge.targetValue
-        }
-      ];
-    }
-    if (yearEndAwardsStore !== undefined && yearEndAwardsStore !== null) {
+    if (!latestAward) {
       return [];
     }
+    const winner = latestAward.winners?.[rankKey];
+    if (!winner?.userId) return [];
+    const matchedUser =
+      employees.find((emp) => emp.id === winner.userId) ||
+      ({
+        id: winner.userId,
+        name: winner.name,
+        halaqah: winner.halaqah || 'Tanpa Halaqah',
+        role: 'member',
+        totalXp: 0,
+        streakDays: 0
+      } as ActiveUser);
+    return [
+      {
+        user: matchedUser,
+        unlockDate: latestAward.awardedAt || `${latestAward.year}-12-31T23:59:59`,
+        unlockXp: winner.xp,
+        globalRank: badge.targetValue
+      }
+    ];
   }
 
   const recipients: BadgeRecipient[] = [];
@@ -437,7 +437,7 @@ export function getBadgeRecipients(
     if (xpDiff !== 0) return xpDiff;
     return (a.user.name || '').localeCompare(b.user.name || '', 'id');
   });
-  return badge.category === 'year-end-top3' ? sorted.slice(0, 1) : sorted;
+  return sorted;
 }
 
 /**
