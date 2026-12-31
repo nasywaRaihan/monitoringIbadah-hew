@@ -160,151 +160,300 @@ async function startServer() {
         `b64=${cleanBase64.length}`,
       ];
 
-      // Stage 1: Blind Speech Transcription
-      // - Dept HX prioritizes gemini-3.5-transcribe (25/day), automatically switching to flash-lite -> hydrogen on quota/error
-      // - Non-HX roles (employees/ustadz) go directly to flash-lite -> hydrogen to preserve HX's 3.5-transcribe daily quota
-      let sttText = '';
-      let sttSucceeded = false;
-      let sttErrMsg = '';
-      let sttHitQuota = false;
-      let sttSwitchedDueToDailyLimit = false;
-      const cleanBrowserTranscript = String(browserTranscript || '').trim();
+      // For long surah ranges (>120 words), use fast STT transcription + deterministic sequential word-by-word evaluation
+      if (!isIqroMode && targetWords.length > 120) {
+        let sttText = '';
+        let sttSucceeded = false;
+        let sttErrMsg = '';
+        let sttHitQuota = false;
+        let sttSwitchedDueToDailyLimit = false;
+        const cleanBrowserTranscript = String(browserTranscript || '').trim();
 
-      const sttPrompt35 = isIqroMode
-        ? 'Audio ini adalah latihan membaca Iqro (bisa berupa huruf hijaiyah tunggal seperti أَ بَ تَ، suku kata pendek, atau kata Arab dasar). Transkripsikan hanya huruf/kata Arab beserta harakat (fathah, kasrah, dhammah, tanwin, sukun, tasydid) yang BENAR-BENAR terdengar diucapkan secara berurutan, pisahkan dengan spasi. DILARANG mengoreksi otomatis atau mengubahnya menjadi ayat Al-Qur\'an/kata baku. Jika terdengar salah harakat (misal "bi" padahal target "ba", atau "qalu" padahal "qul"), WAJIB tulis harakat salah tersebut apa adanya. Jika hening atau hanya noise, kembalikan string kosong.'
-        : 'Transkripsikan hanya kata-kata bahasa Arab beserta HARAKAT LENGKAP (fathah َ, kasrah ِ, dhammah ُ, fathatain ً, kasratain ٍ, dhammatain ٌ, sukun ْ, tasydid ّ) yang BENAR-BENAR terdengar diucapkan dalam rekaman audio ini. DILARANG KERAS mengoreksi otomatis ke ejaan mushaf baku atau mengubah harakat yang salah ucap menjadi benar. Jika pembicara mengucapkan vokal "a/i/u" yang berbeda atau menyukunkan harakat hidup atau menghilangkan tasydid, tulis persis sesuai bunyi yang terdengar. Jika audio hening, hanya noise, atau tidak ada ucapan bahasa Arab yang jelas, kembalikan string kosong.';
+        const sttPromptLong =
+          'Transkripsikan kata-kata bahasa Arab yang benar-benar diucapkan dalam audio ini lengkap dengan harakatnya apa adanya tanpa auto-correct. Jika audio hanya hening atau noise, kembalikan string kosong "". Keluarkan hanya teks Arab.';
 
-      const sttPromptGeneral = isIqroMode
-        ? 'Audio ini berisi latihan bacaan Iqro (huruf hijaiyah tunggal, suku kata berharakat, mad, tanwin, sukun, atau tasydid). Transkripsikan persis huruf atau kata Arab beserta harakat lengkapnya yang benar-benar terdengar diucapkan secara berurutan (dipisah spasi) apa adanya tanpa auto-correct atau mengarang menjadi ayat Al-Qur\'an. Jika hening/noise, kembalikan string kosong "". Keluarkan hanya teks Arab.'
-        : 'Transkripsikan kata-kata bahasa Arab yang benar-benar diucapkan dalam audio ini LENGKAP DENGAN HARAKATNYA apa adanya sesuai bunyi aktual tanpa auto-correct ke ejaan Al-Qur\'an standar. Jika ada vokal/harakat yang salah ucap (misal fathah dibaca kasrah atau dhammah), tulis harakat yang benar-benar terdengar. Jika audio hanya hening atau noise tanpa ucapan manusia yang jelas, kembalikan string kosong "". Keluarkan hanya teks Arab.';
+        const allSttAttempts: Array<{
+          key: string;
+          client: GoogleGenAI;
+          model: string;
+          useThinking: boolean;
+          timeoutMs: number;
+          promptText: string;
+        }> = [
+          {
+            key: 'stt-3.5',
+            client: aiBeta,
+            model: 'gemini-3.5-transcribe',
+            useThinking: false,
+            timeoutMs: 11000,
+            promptText: sttPromptLong,
+          },
+          {
+            key: 'stt-lite',
+            client: aiV1,
+            model: 'gemini-3.1-flash-lite',
+            useThinking: false,
+            timeoutMs: 13000,
+            promptText: sttPromptLong,
+          },
+          {
+            key: 'stt-hydrogen',
+            client: aiV1,
+            model: 'gemini-4-hydrogen',
+            useThinking: true,
+            timeoutMs: 14000,
+            promptText: sttPromptLong,
+          },
+        ];
 
-      const allSttAttempts: Array<{
-        key: string;
-        client: GoogleGenAI;
-        model: string;
-        useThinking: boolean;
-        timeoutMs: number;
-        promptText: string;
-      }> = [
-        {
-          key: 'stt-3.5',
-          client: aiBeta,
-          model: 'gemini-3.5-transcribe',
-          useThinking: false,
-          timeoutMs: 9000,
-          promptText: sttPrompt35,
-        },
-        {
-          key: 'stt-lite',
-          client: aiV1,
-          model: 'gemini-3.1-flash-lite',
-          useThinking: false,
-          timeoutMs: 11000,
-          promptText: sttPromptGeneral,
-        },
-        {
-          key: 'stt-hydrogen',
-          client: aiV1,
-          model: 'gemini-4-hydrogen',
-          useThinking: true,
-          timeoutMs: 12000,
-          promptText: sttPromptGeneral,
-        },
-      ];
+        const sttAttempts = isHxPriority
+          ? allSttAttempts
+          : allSttAttempts.filter((a) => a.model !== 'gemini-3.5-transcribe');
 
-      const sttAttempts = isHxPriority
-        ? allSttAttempts
-        : allSttAttempts.filter((a) => a.model !== 'gemini-3.5-transcribe');
-
-      for (const attempt of sttAttempts) {
-        if (isModelInCooldown(attempt.model)) {
-          if (attempt.model === 'gemini-3.5-transcribe') {
-            sttSwitchedDueToDailyLimit = true;
+        for (const attempt of sttAttempts) {
+          if (isModelInCooldown(attempt.model)) {
+            if (attempt.model === 'gemini-3.5-transcribe') sttSwitchedDueToDailyLimit = true;
+            traceLog.push(`${attempt.key}:cooldown`);
+            continue;
           }
-          traceLog.push(`${attempt.key}:cooldown`);
-          continue;
-        }
-        const tAttempt = Date.now();
-        try {
-          const sttResp = await withTimeout(
-            attempt.client.models.generateContent({
-              model: attempt.model,
-              contents: {
-                parts: [audioInlinePart, { text: attempt.promptText }],
-              },
-              ...(attempt.useThinking
-                ? { config: { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } }
-                : { config: { temperature: 0 } }),
-            }),
-            attempt.timeoutMs,
-            attempt.key
-          );
-          sttText = (sttResp.text ?? '').trim();
-          sttSucceeded = true;
-          traceLog.push(`${attempt.key}:ok(${Date.now() - tAttempt}ms,len=${sttText.length})`);
-          break;
-        } catch (err: any) {
-          const msg = err?.message || String(err);
-          const isQuota = markModelCooldownIfQuota(attempt.model, msg);
-          if (isQuota) {
-            sttHitQuota = true;
-            if (attempt.model === 'gemini-3.5-transcribe') {
-              sttSwitchedDueToDailyLimit = true;
+          const tAttempt = Date.now();
+          try {
+            const sttResp = await withTimeout(
+              attempt.client.models.generateContent({
+                model: attempt.model,
+                contents: { parts: [audioInlinePart, { text: attempt.promptText }] },
+                ...(attempt.useThinking
+                  ? { config: { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } }
+                  : { config: { temperature: 0 } }),
+              }),
+              attempt.timeoutMs,
+              attempt.key
+            );
+            sttText = (sttResp.text ?? '').trim();
+            sttSucceeded = true;
+            traceLog.push(`${attempt.key}:ok(${Date.now() - tAttempt}ms,len=${sttText.length})`);
+            break;
+          } catch (err: any) {
+            const msg = err?.message || String(err);
+            const isQuota = markModelCooldownIfQuota(attempt.model, msg);
+            if (isQuota) {
+              sttHitQuota = true;
+              if (attempt.model === 'gemini-3.5-transcribe') sttSwitchedDueToDailyLimit = true;
             }
-          }
-          sttErrMsg = msg;
-          traceLog.push(`${attempt.key}:${isQuota ? '429' : 'err'}(${Date.now() - tAttempt}ms)`);
-          if (!isQuota) {
-            console.warn(`[Tilawah ${attempt.key} Warning]:`, msg);
+            sttErrMsg = msg;
+            traceLog.push(`${attempt.key}:${isQuota ? '429' : 'err'}(${Date.now() - tAttempt}ms)`);
           }
         }
-      }
 
-      const modeInfo = sttSwitchedDueToDailyLimit
-        ? {
-            engineTier: 'backup' as const,
-            usedFallbackModel: true,
-            fallbackReason: 'daily_quota_switched' as const,
-            userNotice:
-              'Batas pemakaian mesin pengenal suara utama hari ini (25 kali) sudah tercapai, sehingga bacaan ini otomatis diperiksa menggunakan mesin cadangan. Penilaian harakat, makhraj, dan tajwid tetap berjalan akurat.',
-          }
-        : {
-            engineTier: isHxPriority ? ('primary' as const) : ('standard' as const),
-            usedFallbackModel: false,
-            userNotice: '',
-          };
+        const modeInfo = sttSwitchedDueToDailyLimit
+          ? {
+              engineTier: 'backup' as const,
+              usedFallbackModel: true,
+              fallbackReason: 'daily_quota_switched' as const,
+              userNotice:
+                'Batas pemakaian mesin pengenal suara utama hari ini (25 kali) sudah tercapai, sehingga bacaan ini otomatis diperiksa menggunakan mesin cadangan.',
+            }
+          : {
+              engineTier: isHxPriority ? ('primary' as const) : ('standard' as const),
+              usedFallbackModel: false,
+              userNotice: '',
+            };
 
-      if (sttSucceeded && !sttText && !cleanBrowserTranscript) {
-        res.setHeader('X-Tilawah-Trace', traceLog.join(' | '));
-        res.status(200).json({
-          transcribedText: '',
-          useLocalAlignmentWithTranscript: true,
-          modeInfo,
-        });
-        return;
-      }
-
-      if (!sttSucceeded && !cleanBrowserTranscript) {
-        res.setHeader('X-Tilawah-Trace', traceLog.join(' | '));
-        if (sttHitQuota) {
-          res.status(429).json({
-            error:
-              'Batas pemakaian pemeriksaan suara otomatis untuk hari ini sudah penuh. Rekaman suara Anda masih tersimpan aman—silakan coba tekan tombol "Analisis Ulang Rekaman Ini" beberapa saat lagi atau lanjutkan kembali esok hari saat batas harian pulih.',
+        if (!sttSucceeded && !cleanBrowserTranscript) {
+          res.setHeader('X-Tilawah-Trace', traceLog.join(' | '));
+          res.status(sttHitQuota ? 429 : 500).json({
+            error: sttHitQuota
+              ? 'Batas pemakaian pemeriksaan suara otomatis untuk hari ini sudah penuh. Rekaman Anda aman—silakan coba beberapa saat lagi.'
+              : sttErrMsg || 'Gagal memproses rekaman audio di server.',
             fallbackToLocal: true,
-            isQuotaExhausted: true,
+            ...(sttHitQuota ? { isQuotaExhausted: true } : {}),
           });
           return;
         }
-        res.status(500).json({
-          error: sttErrMsg || 'Gagal memproses rekaman audio di server.',
-          fallbackToLocal: true,
+
+        res.setHeader('X-Tilawah-Trace', traceLog.join(' | '));
+        res.status(200).json({
+          transcribedText: sttText || cleanBrowserTranscript,
+          useLocalAlignmentWithTranscript: true,
+          modeInfo,
         });
         return;
       }
 
-      const effectiveSpokenAnchor = sttText || cleanBrowserTranscript;
+      // =========================================================================
+      // PASS 1: TRUE BLIND ACOUSTIC PHONETIC LISTENER (NO ARABIC SCRIPT!)
+      // CRITICAL: Zero target text, zero Quran/Iqro framing, zero Arabic output!
+      // Asking the model to emit Arabic script in Pass 1 re-activates its
+      // memorized Quran prior and auto-corrects "bas-mal" -> "بِسْمِ".
+      // Pure non-lexical Latin/IPA vowel audit eliminates that bias completely.
+      // =========================================================================
+      const blindPrompt = `You are an acoustic phonetician performing a STRICT NON-LEXICAL vowel audit on an audio recording.
+CRITICAL RULES:
+1. DO NOT recognize, identify, normalize, or auto-correct this speech to ANY known language word, prayer, song, or memorized phrase. Treat EVERY sound strictly as unknown nonsense syllables.
+2. Output ONLY pure Latin phonetic symbols using these EXACT vowel letters (NO English spelling like "ee", "oo", "ay", "uh"):
+   - "a" = open vowel like "a" in "father" (short) or "aa" (long ~2 beats)
+   - "i" = close front vowel like "i" in "machine" (short) or "ii" (long ~2 beats)
+   - "u" = close back vowel like "u" in "flute" (short) or "uu" (long ~2 beats)
+   - "an", "in", "un" = vowel followed by nasal /n/ at the end of a syllable
+   - Double consonant (e.g. "bb", "mm", "nn", "rr", "ll") when audibly held longer.
+   - Closed syllable with no trailing vowel when consonant ends cleanly (e.g. "dak", "dik", "duk", "tak", "tik").
+3. Do NOT output any Arabic script anywhere.
+4. Before writing the full stream, carefully inspect the VERY FIRST 3 syllables physically heard in the waveform and record their exact pure vowel ("a", "i", or "u") in "first_three_vowels".
+5. Record every spoken syllable sequentially in "raw_phonetic_stream" using hyphenated lowercase Latin syllables separated by spaces for pauses/breath breaks.
+6. Also output "vowel_sequence": an ordered list of the exact pure vowel sound ("a", "i", "u", "aa", "ii", "uu", "an", "in", "un") heard in every syllable from start to finish.
+7. If the audio is completely silent or pure background noise with no clear human speech, set "is_silence": true and leave strings empty / arrays empty.`;
 
-      if (!effectiveSpokenAnchor) {
+      const blindSchema = {
+        type: Type.OBJECT,
+        properties: {
+          is_silence: { type: Type.BOOLEAN },
+          first_three_vowels: {
+            type: Type.ARRAY,
+            items: { type: Type.STRING },
+            description: 'Exact pure vowels (a, i, u, aa, ii, uu) heard in the first 1-3 spoken syllables.',
+          },
+          raw_phonetic_stream: {
+            type: Type.STRING,
+            description:
+              'Exact hyphenated lowercase Latin syllables physically heard (pure a/i/u vowels, NO Arabic script, NO auto-correction).',
+          },
+          vowel_sequence: {
+            type: Type.ARRAY,
+            items: { type: Type.STRING },
+            description: 'Ordered list of pure vowels heard in each syllable from start to end.',
+          },
+        },
+        required: ['is_silence', 'first_three_vowels', 'raw_phonetic_stream', 'vowel_sequence'],
+      };
+
+      const blindAttempts: Array<{
+        client: GoogleGenAI;
+        model: string;
+        useThinking: boolean;
+        thinkingLevel?: ThinkingLevel;
+        timeoutMs: number;
+        label: string;
+      }> = isHxPriority
+        ? [
+            {
+              client: aiV1,
+              model: 'gemini-4-hydrogen',
+              useThinking: true,
+              thinkingLevel: ThinkingLevel.MEDIUM,
+              timeoutMs: 18000,
+              label: 'blind:hydrogen-med',
+            },
+            {
+              client: aiV1,
+              model: 'gemini-4-hydrogen',
+              useThinking: true,
+              thinkingLevel: ThinkingLevel.LOW,
+              timeoutMs: 14000,
+              label: 'blind:hydrogen-low',
+            },
+            {
+              client: aiV1,
+              model: 'gemini-3.5-flash-lite',
+              useThinking: false,
+              timeoutMs: 12000,
+              label: 'blind:3.5-lite',
+            },
+          ]
+        : [
+            {
+              client: aiV1,
+              model: 'gemini-4-hydrogen',
+              useThinking: true,
+              thinkingLevel: ThinkingLevel.LOW,
+              timeoutMs: 14000,
+              label: 'blind:hydrogen-low',
+            },
+            {
+              client: aiV1,
+              model: 'gemini-3.5-flash-lite',
+              useThinking: false,
+              timeoutMs: 12000,
+              label: 'blind:3.5-lite',
+            },
+            {
+              client: aiV1,
+              model: 'gemini-3.1-flash-lite',
+              useThinking: false,
+              timeoutMs: 12000,
+              label: 'blind:3.1-lite',
+            },
+          ];
+
+      let blindResult: {
+        is_silence: boolean;
+        first_three_vowels: string[];
+        raw_phonetic_stream: string;
+        vowel_sequence: string[];
+      } | null = null;
+      let blindErrMsg = '';
+      let blindHitQuota = false;
+
+      for (const attempt of blindAttempts) {
+        if (isModelInCooldown(attempt.model)) {
+          traceLog.push(`${attempt.label}:cooldown`);
+          continue;
+        }
+        const tBlind = Date.now();
+        try {
+          const resp = await withTimeout(
+            attempt.client.models.generateContent({
+              model: attempt.model,
+              contents: { parts: [audioInlinePart, { text: blindPrompt }] },
+              config: {
+                ...(attempt.useThinking
+                  ? { thinkingConfig: { thinkingLevel: attempt.thinkingLevel || ThinkingLevel.LOW } }
+                  : { temperature: 0 }),
+                responseMimeType: 'application/json',
+                responseSchema: blindSchema,
+              },
+            }),
+            attempt.timeoutMs,
+            attempt.label
+          );
+          const parsed = JSON.parse((resp.text ?? '{}').trim());
+          if (typeof parsed?.is_silence === 'boolean') {
+            blindResult = {
+              is_silence: Boolean(parsed.is_silence),
+              first_three_vowels: Array.isArray(parsed.first_three_vowels)
+                ? parsed.first_three_vowels.map((v: any) => String(v || '').trim())
+                : [],
+              raw_phonetic_stream: String(parsed.raw_phonetic_stream || '').trim(),
+              vowel_sequence: Array.isArray(parsed.vowel_sequence)
+                ? parsed.vowel_sequence.map((v: any) => String(v || '').trim())
+                : [],
+            };
+            traceLog.push(
+              `${attempt.label}:ok(${Date.now() - tBlind}ms,len=${blindResult.raw_phonetic_stream.length})`
+            );
+            break;
+          }
+          traceLog.push(`${attempt.label}:empty(${Date.now() - tBlind}ms)`);
+        } catch (err: any) {
+          const msg = err?.message || String(err);
+          const isQuota = markModelCooldownIfQuota(attempt.model, msg);
+          if (isQuota) blindHitQuota = true;
+          blindErrMsg = msg;
+          traceLog.push(`${attempt.label}:${isQuota ? '429' : 'err'}(${Date.now() - tBlind}ms)`);
+          if (!isQuota) {
+            console.warn(`[Tilawah ${attempt.label} Warning]:`, msg);
+          }
+        }
+      }
+
+      const modeInfo = {
+        engineTier: isHxPriority ? ('primary' as const) : ('standard' as const),
+        usedFallbackModel: false,
+        userNotice: '',
+      };
+
+      const cleanBrowserTranscript = String(browserTranscript || '').trim();
+
+      if (blindResult && blindResult.is_silence && !blindResult.raw_phonetic_stream && !cleanBrowserTranscript) {
         res.setHeader('X-Tilawah-Trace', traceLog.join(' | '));
         res.status(200).json({
           transcribedText: '',
@@ -314,75 +463,85 @@ async function startServer() {
         return;
       }
 
-      // For long surah ranges (>120 words), return verified transcript directly for deterministic sequential word-by-word evaluation
-      if (!isIqroMode && targetWords.length > 120) {
+      // If Pass 1 failed completely, fall back gracefully to browser transcript
+      if (!blindResult || !blindResult.raw_phonetic_stream) {
+        if (cleanBrowserTranscript) {
+          traceLog.push('fallback:browser-transcript');
+          res.setHeader('X-Tilawah-Trace', traceLog.join(' | '));
+          res.status(200).json({
+            transcribedText: cleanBrowserTranscript,
+            useLocalAlignmentWithTranscript: true,
+            modeInfo,
+          });
+          return;
+        }
         res.setHeader('X-Tilawah-Trace', traceLog.join(' | '));
-        res.status(200).json({
-          transcribedText: effectiveSpokenAnchor,
-          useLocalAlignmentWithTranscript: true,
-          modeInfo,
+        res.status(blindHitQuota ? 429 : 500).json({
+          error: blindHitQuota
+            ? 'Batas pemakaian pemeriksaan suara otomatis untuk hari ini sudah penuh. Rekaman Anda aman—silakan coba beberapa saat lagi.'
+            : blindErrMsg || 'Gagal memproses rekaman audio di server.',
+          fallbackToLocal: true,
+          ...(blindHitQuota ? { isQuotaExhausted: true } : {}),
         });
         return;
       }
 
-      // Stage 2: Audio-First Acoustic Harakat & Tajwid Evaluator
-      // Prioritizes gemini-4-hydrogen (thinking) for Dept HX to accurately catch subtle harakat slips (a/i/u, tanwin, sukun, tasydid, mad)
-      // instead of confirmation-biasing toward the target mushaf text.
+      // Normalize any accidental English vowel spelling ("ee" -> "ii", "oo" -> "uu") in raw phonetic stream
+      const normalizedPhoneticStream = blindResult.raw_phonetic_stream
+        .replace(/ee/gi, 'ii')
+        .replace(/oo/gi, 'uu');
+      const normalizedFirstThree = blindResult.first_three_vowels.join(', ');
+      const normalizedVowelSeq = blindResult.vowel_sequence.join(', ');
+
+      // =========================================================================
+      // PASS 2: STRICT TEXT-ONLY PHONETIC COMPARATOR
+      // Compares target words strictly against Pass 1's pure Latin blind audio.
+      // Never auto-corrects Pass 1's vowels; properly allows Arabic washal/Alif-Lam!
+      // =========================================================================
       const targetIndexedList = targetWords
         .map((w: string, i: number) => `${i + 1}. "${w}"`)
         .join('\n');
 
-      const prompt = isIqroMode
-        ? `Anda adalah evaluator bacaan Iqro (huruf hijaiyah, makhraj dasar, harakat, mad pendek/panjang, tanwin, sukun, dan tasydid) yang SANGAT TELITI, OBJEKTIF, dan DILARANG AUTO-CORRECT.
+      const comparatorPrompt = `Anda adalah auditor ketat perbandingan fonetik bacaan ${isIqroMode ? 'Iqro' : "Al-Qur'an"}.
+Anda diberi BUKTI AKUSTIK BUTA (hasil pendengaran murni tanpa konteks teks target) dari rekaman audio pengguna.
 
-PERINGATAN KRITIS:
-Teks target dan transkripsi kasar STT di bawah dapat menyesatkan jika Anda menebak! Mesin STT sering menghilangkan harakat atau mengoreksi otomatis bacaan yang salah menjadi benar.
-SUMBER KEBENARAN UTAMA UNTUK HARAKAT, VOKAL (a/i/u), TANWIN, SUKUN, TASYDID, DAN PANJANG-PENDEK ADALAH REKAMAN AUDIO ITU SENDIRI.
+BUKTI AKUSTIK BUTA (SUMBER KEBENARAN MUTLAK — DILARANG DIUBAH / DILARANG AUTO-CORRECT):
+- Vokal 3 Suku Kata Pertama: [${normalizedFirstThree}]
+- Transkripsi Suku Kata Latin Mentah: "${normalizedPhoneticStream}"
+- Urutan Vokal Lengkap: [${normalizedVowelSeq}]
 
-Target Materi Iqro (${surahName}):
+DAFTAR TARGET ${isIqroMode ? 'IQRO' : 'AYAT'} (${surahName}, tepat ${targetWords.length} butir):
 ${targetIndexedList}
 
-Transkripsi Kasar Referensi Urutan Kata (hanya untuk membantu mendeteksi butir yang terlewat, JANGAN percaya harakatnya!):
-"${effectiveSpokenAnchor}"
-
-PROSEDUR WAJIB UNTUK SETIAP BUTIR (1 s.d. ${targetWords.length}):
-1. Dengarkan rekaman audio secara langsung pada posisi butir tersebut.
-2. JIKA butir tersebut TIDAK diucapkan dalam rekaman audio (dilewati/terpotong di tengah atau akhir), WAJIB isi "bunyi_terdengar_latin": "-", "kata_terbaca": "-", dan "status": "terlewat"!
-3. Jika butir diucapkan, isi "bunyi_target_latin" (ejaan vokal baku target, misal "ba", "baa", "ma-li-ki", "in-na").
-4. SEBELUM melihat apakah itu benar atau salah, WAJIB tulis "bunyi_terdengar_latin" sesuai bunyi vokal dan konsonan yang BENAR-BENAR Anda dengar di audio (gunakan "a" untuk fathah, "i" untuk kasrah, "u" untuk dhammah, "an/in/un" untuk tanwin, "aa/ii/uu" untuk mad panjang 2 harakat, konsonan dobel untuk tasydid, tanpa vokal untuk sukun). Contoh: jika target "ka-ta-ba" tapi suara di audio terdengar "ka-ti-ba" atau "ka-ta-bu", WAJIB tulis "ka-ti-ba" atau "ka-ta-bu"!
-5. Bandingkan "bunyi_target_latin" dengan "bunyi_terdengar_latin" serta makhraj hurufnya:
-   - Periksa perbedaan Fathah (a) vs Kasrah (i) vs Dhammah (u).
-   - Periksa perbedaan Tanwin (an/in/un) vs bukan Tanwin (a/i/u).
-   - Periksa huruf mati (Sukun) vs harakat hidup, dan Tasydid (dobel/tekan) vs tidak bertasydid.
-   - Periksa panjang mad (aa/ii/uu) vs pendek (a/i/u).
-   - Periksa ketepatan makhraj huruf berdekatan (أ vs ع, ح vs خ vs هـ, س vs ش vs ص, ذ vs ز vs ظ, ت vs ط, د vs ض, ق vs ك).
-   - ${iqroAllowsEndWaqaf ? 'Materi ini melatih waqaf: jika butir terakhir diakhiri sukun waqaf yang tepat, nilai "benar".' : 'Pada latihan Iqro ini, semua butir (termasuk butir terakhir) harus dibaca sesuai harakat tertulisnya (jangan disukunkan jika berharakat hidup).'}
-6. Tulis "kata_terbaca" dengan huruf dan harakat Arab YANG PERSIS COCOK dengan "bunyi_terdengar_latin" (DILARANG menyalin mentah kata_target jika vokalnya berbeda!).
-7. Jika ada 1 saja salah harakat, salah tanwin/sukun/tasydid, salah panjang-pendek, atau salah makhraj, WAJIB beri "status": "salah" dan tulis "catatan_kesalahan" dalam bahasa Indonesia yang santun, spesifik, dan menyebut huruf serta harakat yang tertukar (kosongkan "" jika "benar").
-8. Array "detail_kata" HARUS memiliki tepat ${targetWords.length} item berurutan dari nomor 1 hingga ${targetWords.length}.`
-        : `Anda adalah sistem evaluator bacaan Al-Qur'an (Tartil, Makhraj & Harakat) yang SANGAT TELITI, OBJEKTIF, dan DILARANG AUTO-CORRECT.
-
-PERINGATAN KRITIS ANTI-AUTO-CORRECT:
-Pengguna pada sesi pengujian ini mungkin SENGAJA menyalahkan harakat pada beberapa kata (misalnya mengubah fathah "a" menjadi kasrah "i" atau dhammah "u", menghilangkan tasydid, mengubah tanwin, atau menyukunkan harakat hidup di tengah ayat).
-Transkripsi kasar STT di bawah sering kali mengoreksi otomatis bacaan salah menjadi ejaan mushaf baku atau menghapus harakat. Oleh karena itu, AUDIO ADALAH SATU-SATUNYA SUMBER KEBENARAN untuk menilai ketepatan harakat dan makhraj! JANGAN PERNAH menganggap benar sebuah kata hanya karena terlihat mirip dengan teks target.
-
-Target Bacaan (${surahName}):
-${targetIndexedList}
-
-Transkripsi Kasar Referensi Urutan Kata (HANYA bantu cek apakah ada kata yang terlewat, DILARANG percaya harakatnya!):
-"${effectiveSpokenAnchor}"
-
-PROSEDUR WAJIB UNTUK SETIAP KATA (1 s.d. ${targetWords.length}):
-1. Dengarkan rekaman audio secara langsung pada posisi kata tersebut.
-2. JIKA kata tersebut TIDAK terdengar pada audio (terutama kata di tengah atau akhir yang dilewati pengguna), WAJIB isi "bunyi_terdengar_latin": "-", "kata_terbaca": "-", dan "status": "terlewat"!
-3. Jika kata terdengar diucapkan, isi "bunyi_target_latin" (transliterasi vokal suku kata asli, gunakan a=fathah, i=kasrah, u=dhammah, an/in/un=tanwin, aa/ii/uu=mad panjang, dobel huruf=tasydid).
-4. Dengarkan dengan teliti setiap suku kata pada audio (terutama huruf tengah dan huruf akhir kata!) lalu tulis "bunyi_terdengar_latin" APA ADANYA sesuai bunyi yang benar-benar keluar dari mulut pembaca! Contoh: jika target "ma-li-ki" namun audio terdengar "ma-la-ki" atau "ma-li-ku", WAJIB tulis "ma-la-ki" / "ma-li-ku". Jika target "ra-bbil" namun dibaca tanpa tasydid "ra-bil", WAJIB tulis "ra-bil".
-5. Bandingkan "bunyi_target_latin" vs "bunyi_terdengar_latin" secara ketat:
-   - Jika ada 1 saja perubahan vokal hidup (a <-> i <-> u), perubahan tanwin (an/in/un <-> a/i/u), harakat hidup yang disukunkan di bukan tempat waqaf, atau huruf yang tertukar makhrajnya: WAJIB beri "status": "salah"!
-   - Tulis "kata_terbaca" dalam huruf Arab lengkap dengan harakat yang mencerminkan "bunyi_terdengar_latin" (DILARANG menyalin mentah harakat kata_target jika bunyi di audio berbeda!).
-   - Pengecualian Waqaf: Jika kata berada di akhir ayat dan pembaca berhenti dengan harakat sukun sesuai kaidah waqaf (misal النَّاسِ -> النَّاسْ atau Fathatain menjadi Mad 'Iwadh), itu "benar". Namun jika huruf sebelum akhir salah harakat atau akhir ayat diberi vokal hidup yang salah (misal kasrah "i" dibaca dhammah "u" atau fathah "a"), WAJIB nilai "salah".
-6. Berikan "catatan_kesalahan" dalam bahasa Indonesia yang santun, ringkas, dan jelas menyebut huruf + harakat target vs yang terdengar (kosongkan "" jika "benar").
-7. Array "detail_kata" HARUS memiliki tepat ${targetWords.length} item berurutan dari nomor 1 hingga ${targetWords.length}.`;
+ATURAN AUDIT KETAT (WAJIB DIPATUHI):
+1. Bandingkan setiap butir target (1 s.d. ${targetWords.length}) secara berurutan terhadap BUKTI AKUSTIK BUTA di atas.
+   - Salin vokal dari BUKTI AKUSTIK BUTA apa adanya: JANGAN memperbaiki vokal yang salah, dan JANGAN pula mengarang kesalahan jika vokal pada BUKTI AKUSTIK BUTA sudah cocok dengan target!
+2. Pada bacaan sambung Arab (washal), pecah suku kata sesuai batas kata TANPA mengubah vokalnya sedikit pun!
+   - Contoh SALAH harakat: jika bukti akustik berbunyi "bas-mal-laa-hir" atau "bas-ma-laa-hi" (vokal awal = [a, a]) sedangkan target #1 adalah "بِسْمِ" (bis-mi, vokal [i, i]), maka WAJIB:
+     - "bunyi_target_latin": "bis-mi"
+     - "bunyi_terdengar_latin": "bas-ma" (atau "bas-mal") — DILARANG mengubah "a" menjadi "i"!
+     - "kata_terbaca": "بَسْمَ" (atau "بَسْمَلْ")
+     - "status": "salah"
+     - "catatan_kesalahan": "Salah harakat pada huruf ب (dan م): seharusnya Kasrah (i, 'bis-mi'), tetapi terdengar Fathah (a, 'bas-ma')."
+3. Jika sebuah butir target TIDAK muncul dalam BUKTI AKUSTIK BUTA (dilewati di tengah atau akhir), WAJIB isi "bunyi_terdengar_latin": "-", "kata_terbaca": "-", dan "status": "terlewat"!
+4. ATURAN KETAT HARAKAT (YANG WAJIB "salah"):
+   - Fathah (a) ≠ Kasrah (i) ≠ Dhammah (u). Jika berbeda 1 vokal saja (misal "bis-mi" vs "bas-mi"/"bas-ma"/"bus-mu", "ka-ta-ba" vs "ka-ta-bu", "a-ba-ta" vs "a-bi-ta"), WAJIB "status": "salah"!
+   - Tanwin (an/in/un) ≠ vokal biasa (a/i/u). Jika berbeda, WAJIB "status": "salah"!
+   - Harakat hidup ≠ Sukun (kecuali ${isIqroMode && !iqroAllowsEndWaqaf ? 'TIDAK ADA pengecualian waqaf di latihan Iqro ini; semua butir wajib berharakat penuh!' : 'waqaf di akhir ayat, misal r-ra-hiim / ra-hii-m untuk الرَّحِيمِ atau Mad Iwadh an->aa'}).
+   - Perbedaan panjang-pendek (aa/ii/uu vs a/i/u) pada Iqro -> WAJIB "status": "salah"!
+   - Perbedaan konsonan jelas (s/sh/ts, h/kh, d/dh, t/th, z/dz/zh, q/k, '/a) -> WAJIB "status": "salah"!
+5. ATURAN WAJIB WASHAL & ALIF LAM (JANGAN SALAHKAN BACAAN YANG BENAR!):
+   - Dalam bacaan Al-Qur'an bersambung (washal), Hamzatul Washl (ٱ) dan Lam Syamsiyah bersifat lebur/menyatu dengan kata sebelumnya!
+   - Oleh karena itu, transkripsi seperti "laa-hi", "la-hi", atau "l-laa-hi" setelah "bis-mi"/"bis-mil" untuk "ٱللَّهِ" adalah **BENAR** (bukan "terlewat alif awal"!).
+   - Transkripsi seperti "rah-maa-ni", "rah-ma-ni", atau "r-rah-maa-ni" setelah kata sebelumnya untuk "ٱلرَّحْمَٰنِ" adalah **BENAR** (bukan "terlewat alif-lam syamsiyah"!).
+   - Transkripsi seperti "ra-hiim", "ra-hii-mi", atau "r-ra-hiim" di akhir ayat untuk "ٱلرَّحِيمِ" adalah **BENAR**!
+   - Konsonan ganda ("ll", "rr") yang ditulis satu huruf ("l", "r") oleh transkripsi fonetik kasar di awal kata washal tetap dianggap **BENAR** asalkan vokalnya cocok.
+   - Ejaan Latin "o"/"e" karena tafkhim Indonesia pada huruf isti'la (ص ض ط ظ ق غ خ ر) masih dianggap sama dengan Fathah ("a").
+   - Untuk butir yang "benar": WAJIB tulis "kata_terbaca" menggunakan ejaan Arab penuh dari "kata_target" TANPA menempelkan konsonan sambung kata berikutnya (jangan tulis "بِسْمِلْ" untuk "بِسْمِ", jangan tulis "لَاهِرْ" untuk "ٱللَّهِ", jangan tulis "رَحْمَٰنِرْ" untuk "ٱلرَّحْمَٰنِ", dan jangan menghilangkan awalan "ٱل" pada "ٱللَّهِ"/"ٱلرَّحْمَٰنِ"/"ٱلرَّحِيمِ"!). Khusus kata terakhir ayat yang dibaca waqaf sukun, boleh ditulis dengan sukun (misal "ٱلرَّحِيمْ").
+   - Untuk butir yang "salah": WAJIB tulis "kata_terbaca" dengan batas huruf kata tersebut saja (tanpa menempelkan konsonan kata berikutnya) lengkap dengan harakat Arab yang PERSIS mencerminkan vokal salah di "bunyi_terdengar_latin" (contoh: "بَسْمَ" untuk "بِسْمِ" yang terdengar "bas-ma").
+   - Untuk "bunyi_target_latin" dan "bunyi_terdengar_latin", jangan ikutkan konsonan washal kata berikutnya (contoh: untuk #1 tulis "bis-mi" vs "bas-ma", bukan "bis-mil" vs "bas-mal").
+6. Juga isi "transkripsi_berharakat" dengan kalimat Arab berharakat lengkap yang PERSIS mencerminkan bukti akustik buta (contoh jika bukti berkata "bas-mal-laa-hir", tulis "بَسْمَلْ لَاهِ الرَّحْمَٰنِ الرَّحِيمْ", bukan "بِسْمِ").
+7. "detail_kata" WAJIB berisi tepat ${targetWords.length} item berurutan. Berikan "catatan_kesalahan" dalam bahasa Indonesia yang santun dan jelas (kosongkan "" jika "benar").`;
 
       const responseSchema = {
         type: Type.OBJECT,
@@ -390,7 +549,7 @@ PROSEDUR WAJIB UNTUK SETIAP KATA (1 s.d. ${targetWords.length}):
           transkripsi_berharakat: {
             type: Type.STRING,
             description:
-              'Transkripsi bahasa Arab lengkap dengan harakat persis seperti yang terdengar diucapkan dalam audio (tanpa auto-correct ke mushaf).',
+              'Kalimat Arab lengkap berharakat yang mencerminkan bukti akustik buta secara jujur tanpa auto-correct.',
           },
           detail_kata: {
             type: Type.ARRAY,
@@ -398,21 +557,9 @@ PROSEDUR WAJIB UNTUK SETIAP KATA (1 s.d. ${targetWords.length}):
               type: Type.OBJECT,
               properties: {
                 kata_target: { type: Type.STRING },
-                bunyi_target_latin: {
-                  type: Type.STRING,
-                  description:
-                    'Ejaan vokal suku kata asli target (a=fathah, i=kasrah, u=dhammah, an/in/un=tanwin, aa/ii/uu=mad, dobel konsonan=tasydid).',
-                },
-                bunyi_terdengar_latin: {
-                  type: Type.STRING,
-                  description:
-                    'Ejaan vokal suku kata yang BENAR-BENAR terdengar dari rekaman audio tanpa auto-correct. Isi "-" jika terlewat.',
-                },
-                kata_terbaca: {
-                  type: Type.STRING,
-                  description:
-                    'Huruf & harakat Arab persis sesuai bunyi_terdengar_latin. Isi "-" jika terlewat.',
-                },
+                bunyi_target_latin: { type: Type.STRING },
+                bunyi_terdengar_latin: { type: Type.STRING },
+                kata_terbaca: { type: Type.STRING },
                 status: { type: Type.STRING },
                 catatan_kesalahan: { type: Type.STRING },
               },
@@ -441,55 +588,30 @@ PROSEDUR WAJIB UNTUK SETIAP KATA (1 s.d. ${targetWords.length}):
         thinkingLevel?: ThinkingLevel;
         timeoutMs: number;
         label: string;
-      }> = isHxPriority
-        ? [
-            {
-              client: aiV1,
-              model: 'gemini-4-hydrogen',
-              useThinking: true,
-              thinkingLevel: ThinkingLevel.MEDIUM,
-              timeoutMs: 18000,
-              label: 'v1:hydrogen-med',
-            },
-            {
-              client: aiV1,
-              model: 'gemini-3.1-flash-lite',
-              useThinking: false,
-              timeoutMs: 13000,
-              label: 'v1:flash-lite',
-            },
-            {
-              client: aiBeta,
-              model: 'gemini-3.1-flash-lite',
-              useThinking: false,
-              timeoutMs: 12000,
-              label: 'v1beta:flash-lite',
-            },
-          ]
-        : [
-            {
-              client: aiV1,
-              model: 'gemini-3.1-flash-lite',
-              useThinking: false,
-              timeoutMs: 14000,
-              label: 'v1:flash-lite',
-            },
-            {
-              client: aiV1,
-              model: 'gemini-4-hydrogen',
-              useThinking: true,
-              thinkingLevel: ThinkingLevel.LOW,
-              timeoutMs: 15000,
-              label: 'v1:hydrogen-low',
-            },
-            {
-              client: aiBeta,
-              model: 'gemini-3.1-flash-lite',
-              useThinking: false,
-              timeoutMs: 12000,
-              label: 'v1beta:flash-lite',
-            },
-          ];
+      }> = [
+        {
+          client: aiV1,
+          model: 'gemini-3.5-flash-lite',
+          useThinking: false,
+          timeoutMs: 12000,
+          label: 'cmp:3.5-lite',
+        },
+        {
+          client: aiV1,
+          model: 'gemini-4-hydrogen',
+          useThinking: true,
+          thinkingLevel: ThinkingLevel.LOW,
+          timeoutMs: 14000,
+          label: 'cmp:hydrogen-low',
+        },
+        {
+          client: aiV1,
+          model: 'gemini-3.1-flash-lite',
+          useThinking: false,
+          timeoutMs: 12000,
+          label: 'cmp:3.1-lite',
+        },
+      ];
 
       for (const attempt of evalAttempts) {
         if (isModelInCooldown(attempt.model)) {
@@ -501,9 +623,7 @@ PROSEDUR WAJIB UNTUK SETIAP KATA (1 s.d. ${targetWords.length}):
           const response = await withTimeout(
             attempt.client.models.generateContent({
               model: attempt.model,
-              contents: {
-                parts: [audioInlinePart, { text: prompt }],
-              },
+              contents: comparatorPrompt,
               config: {
                 ...(attempt.useThinking
                   ? { thinkingConfig: { thinkingLevel: attempt.thinkingLevel || ThinkingLevel.LOW } }
@@ -523,7 +643,9 @@ PROSEDUR WAJIB UNTUK SETIAP KATA (1 s.d. ${targetWords.length}):
             res.setHeader('X-Tilawah-Trace', traceLog.join(' | '));
             res.status(200).json({
               ...parsed,
-              sttAnchorText: effectiveSpokenAnchor,
+              blindPhoneticStream: normalizedPhoneticStream,
+              firstThreeVowels: blindResult.first_three_vowels,
+              sttAnchorText: parsed.transkripsi_berharakat || normalizedPhoneticStream,
               modeInfo,
             });
             return;
@@ -539,11 +661,11 @@ PROSEDUR WAJIB UNTUK SETIAP KATA (1 s.d. ${targetWords.length}):
         }
       }
 
-      // Graceful guaranteed fallback: we already have verified Arabic STT transcript from Stage 1
-      traceLog.push('fallback:stt-alignment');
+      // Guaranteed fallback: return blind phonetic stream
+      traceLog.push('fallback:blind-stream-alignment');
       res.setHeader('X-Tilawah-Trace', traceLog.join(' | '));
       res.status(200).json({
-        transcribedText: effectiveSpokenAnchor,
+        transcribedText: normalizedPhoneticStream,
         useLocalAlignmentWithTranscript: true,
         modeInfo,
       });

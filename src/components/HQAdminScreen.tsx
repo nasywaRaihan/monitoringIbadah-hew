@@ -35,7 +35,8 @@ import {
   doc,
   collection,
   onSnapshot,
-  deleteDoc
+  deleteDoc,
+  deleteField
 } from 'firebase/firestore';
 import {
   db,
@@ -72,6 +73,8 @@ import {
 } from '../services/amalanExportService';
 import {
   AchievementBadge,
+  YearEndAwardWinner,
+  computeYearEndTop3Winners,
   DEFAULT_ACHIEVEMENT_BADGES,
   getStoredBadges,
   saveStoredBadges,
@@ -1775,54 +1778,86 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
   }, [registeredUsers, deletedStudentIds, userHalaqahOverrides, deletedHalaqahNames, halaqahList]);
 
   const handleAwardYearEndTop3 = async () => {
+    const now = new Date();
+    const currentYear = getCurrentCalendarYear(now);
+    const prevYear = currentYear - 1;
+    const isDec31FinalHour = now.getMonth() === 11 && now.getDate() === 31;
+    const isJanuary = now.getMonth() === 0;
+
     const members = allStudentsList.filter((s: any) => s.role === 'member');
     if (members.length === 0) {
       onShowToast('Belum ada karyawan terdaftar untuk penetapan Top 3 Global.');
       return;
     }
-    const ranked = [...members]
-      .map((u: any) => ({
-        user: u,
-        xp: getUserCurrentYearXp(u)
-      }))
-      .sort((a, b) => {
-        const xpDiff = b.xp - a.xp;
-        if (xpDiff !== 0) return xpDiff;
-        const streakDiff = (b.user.streakDays || 0) - (a.user.streakDays || 0);
-        if (streakDiff !== 0) return streakDiff;
-        return (a.user.name || '').localeCompare(b.user.name || '', 'id');
-      })
-      .slice(0, 3);
 
-    const awardedAtIso = new Date().toISOString();
+    const prevYearHasXp = members.some(
+      (u: any) => getUserXpForPeriod(u, `year:${prevYear}`) > 0
+    );
+
+    if (!isDec31FinalHour && !(isJanuary && prevYearHasXp)) {
+      onShowToast(
+        '⏳ Lencana Juara 1, 2, dan 3 Global hanya ditetapkan pada akhir tahun (31 Desember pukul 24:00) dan muncul otomatis pada 1 Januari untuk hasil tahun sebelumnya.'
+      );
+      return;
+    }
+
+    const targetYear = isJanuary && prevYearHasXp ? prevYear : currentYear;
+    const winners = computeYearEndTop3Winners(members, targetYear, badgesList);
+    if (winners.length === 0) {
+      onShowToast(`Belum ada perolehan XP pada tahun ${targetYear} untuk menetapkan Top 3 Global.`);
+      return;
+    }
+
+    const awardedAtIso = `${targetYear}-12-31T23:59:59`;
+    const winnerIdsByBadge = new Map<string, string>();
+    const winnersPayload: Record<'1' | '2' | '3', YearEndAwardWinner | undefined> = {
+      '1': undefined,
+      '2': undefined,
+      '3': undefined
+    };
     const awardedSummary: string[] = [];
 
-    for (let i = 0; i < ranked.length; i++) {
-      const rank = i + 1;
-      const { user: winner, xp: winnerXp } = ranked[i];
-      const targetBadge = badgesList.find(
-        (b) => b.category === 'year-end-top3' && b.targetValue === rank
-      );
-      if (!targetBadge || !winner?.id) continue;
-
-      const nextUnlockedBadges = {
-        ...(winner.unlockedBadges || {}),
-        [targetBadge.id]: awardedAtIso
+    winners.forEach((w) => {
+      winnerIdsByBadge.set(w.badge.id, w.user.id);
+      winnersPayload[String(w.rank) as '1' | '2' | '3'] = {
+        userId: w.user.id,
+        name: w.user.name,
+        halaqah: w.user.halaqah || 'Tanpa Halaqah',
+        xp: w.xp
       };
-      const nextUnlockedBadgeXp = {
-        ...(winner.unlockedBadgeXp || {}),
-        [targetBadge.id]: winnerXp
-      };
+      awardedSummary.push(`#${w.rank} ${w.user.name} (${formatBadgeXp(w.xp)})`);
+    });
 
-      awardedSummary.push(`#${rank} ${winner.name} (${formatBadgeXp(winnerXp)})`);
+    // Clear any stale holders of these 3 badges so strictly 1 person holds each rank
+    const top3Badges = badgesList.filter((b) => b.category === 'year-end-top3');
+    for (const member of members) {
+      if (!member?.id) continue;
+      const removePatch: Record<string, any> = {};
+      top3Badges.forEach((b) => {
+        if (
+          winnerIdsByBadge.get(b.id) !== member.id &&
+          (member.unlockedBadges?.[b.id] || member.unlockedBadgeXp?.[b.id] !== undefined)
+        ) {
+          removePatch[`unlockedBadges.${b.id}`] = deleteField();
+          removePatch[`unlockedBadgeXp.${b.id}`] = deleteField();
+        }
+      });
+      if (Object.keys(removePatch).length > 0) {
+        await safeFirestoreWrite(
+          () => setDoc(doc(db, 'users', member.id), removePatch, { merge: true }),
+          { force: true }
+        );
+      }
+    }
 
+    for (const w of winners) {
       await safeFirestoreWrite(
         () =>
           setDoc(
-            doc(db, 'users', winner.id),
+            doc(db, 'users', w.user.id),
             {
-              unlockedBadges: nextUnlockedBadges,
-              unlockedBadgeXp: nextUnlockedBadgeXp
+              unlockedBadges: { [w.badge.id]: awardedAtIso },
+              unlockedBadgeXp: { [w.badge.id]: w.xp }
             },
             { merge: true }
           ),
@@ -1830,11 +1865,26 @@ export const HQAdminScreen: React.FC<HQAdminScreenProps> = ({
       );
     }
 
-    if (awardedSummary.length > 0) {
-      onShowToast(`🏆 Top 3 Global ditetapkan & XP tercatat: ${awardedSummary.join(' • ')}`);
-    } else {
-      onShowToast('Lencana Top 3 Global belum tersedia. Pastikan kategori Top 3 sudah dibuat.');
-    }
+    await safeFirestoreWrite(
+      () =>
+        setDoc(
+          doc(db, 'systemSettings', 'yearEndAwards'),
+          {
+            latestAwardedYear: targetYear,
+            awards: {
+              [String(targetYear)]: {
+                year: targetYear,
+                awardedAt: awardedAtIso,
+                winners: winnersPayload
+              }
+            }
+          },
+          { merge: true }
+        ),
+      { force: true }
+    );
+
+    onShowToast(`🏆 Top 3 Global Tahun ${targetYear} ditetapkan (1 orang/juara): ${awardedSummary.join(' • ')}`);
   };
 
   const halaqahGroups = useMemo(() => {

@@ -28,7 +28,8 @@ import {
   isCurrentTimeAfterDzuhur,
   evaluateHaidTaskTimeLock,
   evaluatePostHaidTaskLock,
-  getCurrentPrayerPeriod
+  getCurrentPrayerPeriod,
+  getHaidDayNumber
 } from '../services/amalanPaten';
 import { MuraqabahConfirmModal } from './MuraqabahConfirmModal';
 import { FastingSelectionModal } from './FastingSelectionModal';
@@ -376,6 +377,13 @@ export const WorshipScreen: React.FC<WorshipScreenProps> = ({
               lockReason: haidLock.lockReason || 'Waktu Ibadah Telah Terlewat'
             };
           }
+          if (t.isLocked && t.lockReason?.startsWith('Terlewat (Haid')) {
+            return {
+              ...t,
+              isLocked: false,
+              lockReason: undefined
+            };
+          }
         } else if (!t.completed && endedHaidToday) {
           const postHaidLock = evaluatePostHaidTaskLock(
             t,
@@ -423,6 +431,11 @@ export const WorshipScreen: React.FC<WorshipScreenProps> = ({
         visibleTasks.some((t) => Boolean(t.isHaidTask) || t.id.startsWith('haid-')))
     );
   }, [isFemaleByUstadzah, activeUser.isHaidMode, visibleTasks]);
+
+  const haidDayNumber = useMemo(() => {
+    if (!isHaidActive) return null;
+    return getHaidDayNumber(activeUser.haidStartedAt, currentTime);
+  }, [isHaidActive, activeUser.haidStartedAt, currentMinuteKey]);
 
   const hasCheckedHaidTaskToday = useMemo(() => {
     const d = new Date();
@@ -1300,7 +1313,11 @@ export const WorshipScreen: React.FC<WorshipScreenProps> = ({
                   <span>Mode Mutabaah Haid Aktif (Khusus Karyawan Perempuan • {resolvedSupervisorName})</span>
                 </div>
                 <span className="px-2 py-0.5 rounded-full bg-rose-100 text-rose-800 text-[10px] font-bold border border-rose-200">
-                  Patokan: {currentPeriodInfo.periodLabel} • 8 Amalan (100 XP)
+                  {haidDayNumber && haidDayNumber >= 2
+                    ? `Hari ke-${haidDayNumber} • Semua Amalan Terbuka • 8 Amalan (100 XP)`
+                    : haidDayNumber === 1
+                    ? `Hari ke-1 • Patokan: ${currentPeriodInfo.periodLabel} • 8 Amalan (100 XP)`
+                    : 'Semua Amalan Terbuka • 8 Amalan (100 XP)'}
                 </span>
               </div>
               {hasCheckedHaidTaskToday ? (

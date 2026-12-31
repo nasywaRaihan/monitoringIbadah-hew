@@ -1,5 +1,5 @@
 import { ActiveUser } from '../types';
-import { getUserCurrentYearXp } from './scorePeriodService';
+import { getUserCurrentYearXp, getUserXpForPeriod } from './scorePeriodService';
 
 export interface AchievementBadge {
   id: string;
@@ -121,24 +121,130 @@ export function saveStoredBadges(badges: AchievementBadge[]): void {
   } catch {}
 }
 
+export interface YearEndAwardWinner {
+  userId: string;
+  name: string;
+  halaqah?: string;
+  xp: number;
+}
+
+export interface YearEndAwardRecord {
+  year: number;
+  awardedAt: string; // `${year}-12-31T23:59:59`
+  winners: {
+    '1'?: YearEndAwardWinner;
+    '2'?: YearEndAwardWinner;
+    '3'?: YearEndAwardWinner;
+  };
+}
+
+export interface YearEndAwardsStore {
+  latestAwardedYear?: number;
+  awards?: Record<string, YearEndAwardRecord>;
+}
+
+export function getLatestYearEndAward(
+  store?: YearEndAwardsStore | null
+): YearEndAwardRecord | undefined {
+  if (!store?.awards) return undefined;
+  if (store.latestAwardedYear && store.awards[String(store.latestAwardedYear)]) {
+    return store.awards[String(store.latestAwardedYear)];
+  }
+  const years = Object.keys(store.awards)
+    .map((y) => Number(y))
+    .filter((y) => Number.isFinite(y))
+    .sort((a, b) => b - a);
+  if (years.length === 0) return undefined;
+  return store.awards[String(years[0])];
+}
+
+export function computeYearEndTop3Winners(
+  employees: ActiveUser[],
+  targetYear: number,
+  badges: AchievementBadge[]
+): Array<{
+  rank: 1 | 2 | 3;
+  badge: AchievementBadge;
+  user: ActiveUser;
+  xp: number;
+}> {
+  const members = employees.filter((u) => u && u.role === 'member' && u.id);
+  const ranked = members
+    .map((u) => ({
+      user: u,
+      xp: getUserXpForPeriod(u, `year:${targetYear}`)
+    }))
+    .filter((entry) => entry.xp > 0)
+    .sort((a, b) => {
+      const xpDiff = b.xp - a.xp;
+      if (xpDiff !== 0) return xpDiff;
+      const streakDiff = (b.user.streakDays || 0) - (a.user.streakDays || 0);
+      if (streakDiff !== 0) return streakDiff;
+      return (a.user.name || '').localeCompare(b.user.name || '', 'id');
+    })
+    .slice(0, 3);
+
+  const results: Array<{
+    rank: 1 | 2 | 3;
+    badge: AchievementBadge;
+    user: ActiveUser;
+    xp: number;
+  }> = [];
+
+  ranked.forEach((entry, idx) => {
+    const rank = (idx + 1) as 1 | 2 | 3;
+    const badge = badges.find(
+      (b) => b.category === 'year-end-top3' && b.targetValue === rank
+    );
+    if (badge) {
+      results.push({
+        rank,
+        badge,
+        user: entry.user,
+        xp: Math.round(entry.xp * 100) / 100
+      });
+    }
+  });
+
+  return results;
+}
+
+export function getYearEndPopupKey(badge: AchievementBadge, year?: number): string {
+  if (badge.category === 'year-end-top3' && year) {
+    return `${badge.id}@${year}`;
+  }
+  return badge.id;
+}
+
 export function checkUserUnlockedBadge(
   user: ActiveUser,
   badge: AchievementBadge,
-  globalRank?: number
+  _globalRank?: number,
+  yearEndAwardsStore?: YearEndAwardsStore | null
 ): boolean {
   if (!user) return false;
 
-  // 1. Jika sudah tercatat permanen di profil pengguna
-  if (user.unlockedBadges && user.unlockedBadges[badge.id]) {
-    return true;
-  }
-
-  // 2. Evaluasi lencana eksklusif akhir tahun untuk Top 3 Global
+  // 1. Lencana eksklusif akhir tahun Top 3 Global:
+  // HANYA diberikan di akhir tahun (31 Des pukul 24:00) & tampil mulai 1 Januari
+  // sebagai hasil resmi tahun sebelumnya — tepat 1 orang per peringkat (#1, #2, #3).
+  // DILARANG auto-unlock dari peringkat sementara di tengah tahun!
   if (badge.category === 'year-end-top3') {
-    if (typeof globalRank === 'number' && globalRank > 0) {
-      return globalRank === badge.targetValue;
+    const rankKey = String(badge.targetValue) as '1' | '2' | '3';
+    const latestAward = getLatestYearEndAward(yearEndAwardsStore);
+    if (latestAward) {
+      return latestAward.winners?.[rankKey]?.userId === user.id;
+    }
+    // Jika data resmi yearEndAwards sudah dimuat dan belum ada penetapan akhir tahun,
+    // pastikan tidak ada pemenang prematur dari bug tengah tahun sebelumnya.
+    if (yearEndAwardsStore !== undefined && yearEndAwardsStore !== null) {
+      return false;
     }
     return Boolean(user.monthlyAmalanCounts?.__specialBadges?.[badge.id]);
+  }
+
+  // 2. Jika sudah tercatat permanen di profil pengguna (lencana reguler)
+  if (user.unlockedBadges && user.unlockedBadges[badge.id]) {
+    return true;
   }
 
   // 3. Evaluasi streak
@@ -178,13 +284,25 @@ export function checkUserUnlockedBadge(
 export function getUserBadgeUnlockDate(
   user: ActiveUser,
   badge: AchievementBadge,
-  globalRank?: number
+  globalRank?: number,
+  yearEndAwardsStore?: YearEndAwardsStore | null
 ): string | undefined {
   if (!user) return undefined;
+  if (badge.category === 'year-end-top3') {
+    const latestAward = getLatestYearEndAward(yearEndAwardsStore);
+    const rankKey = String(badge.targetValue) as '1' | '2' | '3';
+    if (latestAward && latestAward.winners?.[rankKey]?.userId === user.id) {
+      return latestAward.awardedAt || `${latestAward.year}-12-31T23:59:59`;
+    }
+    if (checkUserUnlockedBadge(user, badge, globalRank, yearEndAwardsStore)) {
+      return user.unlockedBadges?.[badge.id];
+    }
+    return undefined;
+  }
   if (user.unlockedBadges && user.unlockedBadges[badge.id]) {
     return user.unlockedBadges[badge.id];
   }
-  if (checkUserUnlockedBadge(user, badge, globalRank)) {
+  if (checkUserUnlockedBadge(user, badge, globalRank, yearEndAwardsStore)) {
     return user.lastActiveDate || new Date().toISOString().slice(0, 10);
   }
   return undefined;
@@ -194,14 +312,25 @@ export function getUserBadgeUnlockXp(
   user: ActiveUser,
   badge: AchievementBadge,
   globalRank?: number,
-  xpSnapshotOverride?: number
+  xpSnapshotOverride?: number,
+  yearEndAwardsStore?: YearEndAwardsStore | null
 ): number | undefined {
   if (!user) return undefined;
+  if (badge.category === 'year-end-top3') {
+    const latestAward = getLatestYearEndAward(yearEndAwardsStore);
+    const rankKey = String(badge.targetValue) as '1' | '2' | '3';
+    if (latestAward && latestAward.winners?.[rankKey]?.userId === user.id) {
+      return latestAward.winners[rankKey]?.xp;
+    }
+    if (!checkUserUnlockedBadge(user, badge, globalRank, yearEndAwardsStore)) {
+      return undefined;
+    }
+  }
   const recorded = user.unlockedBadgeXp?.[badge.id];
   if (typeof recorded === 'number' && Number.isFinite(recorded) && recorded >= 0) {
     return recorded;
   }
-  if (checkUserUnlockedBadge(user, badge, globalRank)) {
+  if (checkUserUnlockedBadge(user, badge, globalRank, yearEndAwardsStore)) {
     if (typeof xpSnapshotOverride === 'number' && Number.isFinite(xpSnapshotOverride) && xpSnapshotOverride >= 0) {
       return Math.round(xpSnapshotOverride * 100) / 100;
     }
@@ -245,6 +374,72 @@ function parseBadgeTimestamp(dateStr?: string): number {
   return Number.isFinite(parsed) ? parsed : 0;
 }
 
+export interface BadgeRecipient {
+  user: ActiveUser;
+  unlockDate?: string;
+  unlockXp?: number;
+  globalRank?: number;
+}
+
+export function getBadgeRecipients(
+  badge: AchievementBadge,
+  employees: ActiveUser[],
+  globalRankMap?: Map<string, number>,
+  yearEndAwardsStore?: YearEndAwardsStore | null
+): BadgeRecipient[] {
+  // Untuk 3 lencana eksklusif akhir tahun, pastikan tepat 1 pemenang resmi per peringkat
+  if (badge.category === 'year-end-top3') {
+    const latestAward = getLatestYearEndAward(yearEndAwardsStore);
+    const rankKey = String(badge.targetValue) as '1' | '2' | '3';
+    if (latestAward) {
+      const winner = latestAward.winners?.[rankKey];
+      if (!winner?.userId) return [];
+      const matchedUser =
+        employees.find((emp) => emp.id === winner.userId) ||
+        ({
+          id: winner.userId,
+          name: winner.name,
+          halaqah: winner.halaqah || 'Tanpa Halaqah',
+          role: 'member',
+          totalXp: 0,
+          streakDays: 0
+        } as ActiveUser);
+      return [
+        {
+          user: matchedUser,
+          unlockDate: latestAward.awardedAt || `${latestAward.year}-12-31T23:59:59`,
+          unlockXp: winner.xp,
+          globalRank: badge.targetValue
+        }
+      ];
+    }
+    if (yearEndAwardsStore !== undefined && yearEndAwardsStore !== null) {
+      return [];
+    }
+  }
+
+  const recipients: BadgeRecipient[] = [];
+  employees.forEach((emp) => {
+    const rank = globalRankMap?.get(emp.id);
+    if (checkUserUnlockedBadge(emp, badge, rank, yearEndAwardsStore)) {
+      recipients.push({
+        user: emp,
+        unlockDate: getUserBadgeUnlockDate(emp, badge, rank, yearEndAwardsStore),
+        unlockXp: getUserBadgeUnlockXp(emp, badge, rank, undefined, yearEndAwardsStore),
+        globalRank: rank
+      });
+    }
+  });
+  const sorted = recipients.sort((a, b) => {
+    const dateDiff = parseBadgeTimestamp(b.unlockDate) - parseBadgeTimestamp(a.unlockDate);
+    if (dateDiff !== 0) return dateDiff;
+    const xpDiff = (b.unlockXp || 0) - (a.unlockXp || 0);
+    if (xpDiff !== 0) return xpDiff;
+    return (a.user.name || '').localeCompare(b.user.name || '', 'id');
+  });
+  return badge.category === 'year-end-top3' ? sorted.slice(0, 1) : sorted;
+}
+
 /**
  * Sorts badges for display:
  * - When approaching the year-end reset (H-14 to 31 Dec), Top 1, 2, and 3 Global badges
@@ -256,7 +451,8 @@ export function sortBadgesForDisplay(
   badges: AchievementBadge[],
   isNearReset: boolean,
   user?: ActiveUser | null,
-  globalRank?: number
+  globalRank?: number,
+  yearEndAwardsStore?: YearEndAwardsStore | null
 ): AchievementBadge[] {
   const pinnedTop3 = isNearReset
     ? badges
@@ -274,8 +470,10 @@ export function sortBadgesForDisplay(
   const locked: AchievementBadge[] = [];
 
   remaining.forEach((badge, idx) => {
-    if (checkUserUnlockedBadge(user, badge, globalRank)) {
-      const dateStr = user.unlockedBadges?.[badge.id] || getUserBadgeUnlockDate(user, badge, globalRank);
+    if (checkUserUnlockedBadge(user, badge, globalRank, yearEndAwardsStore)) {
+      const dateStr =
+        getUserBadgeUnlockDate(user, badge, globalRank, yearEndAwardsStore) ||
+        user.unlockedBadges?.[badge.id];
       unlocked.push({ badge, ts: parseBadgeTimestamp(dateStr), idx });
     } else {
       locked.push(badge);
@@ -317,19 +515,27 @@ export function saveLocalSeenBadgeIds(userId: string, ids: string[]): void {
 export function getUnseenUnlockedBadges(
   user: ActiveUser,
   badges: AchievementBadge[],
-  globalRank?: number
+  globalRank?: number,
+  yearEndAwardsStore?: YearEndAwardsStore | null
 ): AchievementBadge[] {
   if (!user || !user.id) return [];
+  const latestAward = getLatestYearEndAward(yearEndAwardsStore);
   const seenSet = new Set([
     ...getLocalSeenBadgeIds(user.id),
     ...(Array.isArray(user.seenBadgePopups) ? user.seenBadgePopups : [])
   ]);
 
   const unseen = badges
-    .filter((badge) => checkUserUnlockedBadge(user, badge, globalRank) && !seenSet.has(badge.id))
+    .filter((badge) => {
+      if (!checkUserUnlockedBadge(user, badge, globalRank, yearEndAwardsStore)) return false;
+      const popupKey = getYearEndPopupKey(badge, latestAward?.year);
+      return !seenSet.has(popupKey);
+    })
     .map((badge) => ({
       badge,
-      ts: parseBadgeTimestamp(getUserBadgeUnlockDate(user, badge, globalRank))
+      ts: parseBadgeTimestamp(
+        getUserBadgeUnlockDate(user, badge, globalRank, yearEndAwardsStore)
+      )
     }));
 
   unseen.sort((a, b) => b.ts - a.ts);
@@ -355,6 +561,12 @@ export function syncUserBadges(
   let changed = false;
 
   badges.forEach((badge) => {
+    // Jangan pernah auto-berikan lencana Top 3 Global saat mengerjakan amalan harian!
+    // Lencana tersebut hanya diberikan otomatis pada akhir tahun (31 Des 24:00 -> tampil 1 Jan).
+    if (badge.category === 'year-end-top3') {
+      return;
+    }
+
     if (!currentMap[badge.id]) {
       if (checkUserUnlockedBadge(user, badge, globalRank)) {
         // Store full ISO timestamp so badges unlocked on the same day sort newest-first accurately

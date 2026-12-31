@@ -8,11 +8,15 @@ import { BadgesModal } from './BadgesModal';
 import { BadgeDetailModal } from './BadgeDetailModal';
 import {
   AchievementBadge,
+  BadgeRecipient,
+  YearEndAwardsStore,
+  getLatestYearEndAward,
   DEFAULT_ACHIEVEMENT_BADGES,
   getStoredBadges,
   checkUserUnlockedBadge,
   getUserBadgeUnlockDate,
   getUserBadgeUnlockXp,
+  getBadgeRecipients,
   formatBadgeDate,
   formatBadgeXp,
   sortBadgesForDisplay
@@ -45,6 +49,7 @@ interface LeaderboardScreenProps {
   onOpenAuth?: () => void;
   registeredUsers?: ActiveUser[];
   attendanceSessions?: HalaqahAttendanceSession[];
+  yearEndAwardsStore?: YearEndAwardsStore | null;
 }
 
 const BASE_EMPLOYEES_ROSTER: ActiveUser[] = [];
@@ -67,7 +72,8 @@ export const LeaderboardScreen: React.FC<LeaderboardScreenProps> = ({
   activeUser,
   onOpenAuth,
   registeredUsers,
-  attendanceSessions = []
+  attendanceSessions = [],
+  yearEndAwardsStore
 }) => {
   const isDeptHX = activeUser?.role === 'dept-hx' || activeUser?.role === 'hq-admin';
   const [isBadgesModalOpen, setIsBadgesModalOpen] = useState(false);
@@ -404,12 +410,51 @@ export const LeaderboardScreen: React.FC<LeaderboardScreenProps> = ({
     return rankIndex >= 0 ? rankIndex + 1 : undefined;
   }, [nationalLeaderboard, activeUser]);
 
-  // Year-end reset window check & badge ordering (Top 1-3 pinned near reset, newest unlocked first)
+  // Year-end reset window check & badge ordering (Top 1-3 pinned near reset, newest unlocked first for employees)
   const resetNotice = useMemo(() => getYearlyResetNoticeInfo(activeUser), [activeUser]);
-  const sortedBadgesList = useMemo(
-    () => sortBadgesForDisplay(badgesList, resetNotice.isNearReset, activeUser, userGlobalRank),
-    [badgesList, resetNotice.isNearReset, activeUser, userGlobalRank]
+  const latestYearEndAward = useMemo(
+    () => getLatestYearEndAward(yearEndAwardsStore),
+    [yearEndAwardsStore]
   );
+  const sortedBadgesList = useMemo(
+    () =>
+      sortBadgesForDisplay(
+        badgesList,
+        resetNotice.isNearReset,
+        isDeptHX ? undefined : activeUser,
+        isDeptHX ? undefined : userGlobalRank,
+        yearEndAwardsStore
+      ),
+    [badgesList, resetNotice.isNearReset, isDeptHX, activeUser, userGlobalRank, yearEndAwardsStore]
+  );
+
+  // Current-year global rank map for accurate badge recipient computation (HX monitoring)
+  const employeeGlobalRankMap = useMemo(() => {
+    const map = new Map<string, number>();
+    const sorted = [...allEmployees].sort((a, b) => {
+      const xpDiff = getUserCurrentYearXp(b) - getUserCurrentYearXp(a);
+      if (xpDiff !== 0) return xpDiff;
+      const streakDiff = (b.streakDays || 0) - (a.streakDays || 0);
+      if (streakDiff !== 0) return streakDiff;
+      return (a.name || '').localeCompare(b.name || '', 'id');
+    });
+    sorted.forEach((emp, idx) => {
+      map.set(emp.id, idx + 1);
+    });
+    return map;
+  }, [allEmployees]);
+
+  const badgeRecipientsMap = useMemo(() => {
+    const map = new Map<string, BadgeRecipient[]>();
+    if (!isDeptHX) return map;
+    sortedBadgesList.forEach((badge) => {
+      map.set(
+        badge.id,
+        getBadgeRecipients(badge, allEmployees, employeeGlobalRankMap, yearEndAwardsStore)
+      );
+    });
+    return map;
+  }, [isDeptHX, sortedBadgesList, allEmployees, employeeGlobalRankMap, yearEndAwardsStore]);
 
   // Halaqah-specific ranking for current view
   // If Dept HX & specific halaqah chosen: use that. If member: use activeUser's halaqah
@@ -1335,9 +1380,15 @@ export const LeaderboardScreen: React.FC<LeaderboardScreenProps> = ({
                   military_tech
                 </span>
                 <h3 className="text-sm font-bold text-[#141b2b]">Lencana Capaian Ibadah</h3>
-                <span className="px-2 py-0.5 rounded-full bg-[#e9fbf2] text-[#00452c] text-[10px] font-bold">
-                  {sortedBadgesList.filter((b) => (activeUser ? checkUserUnlockedBadge(activeUser, b, userGlobalRank) : false)).length} / {sortedBadgesList.length} Diraih
-                </span>
+                {isDeptHX ? (
+                  <span className="px-2 py-0.5 rounded-full bg-[#f1f3ff] text-[#012d1d] border border-[#1b4332]/15 text-[10px] font-bold">
+                    Monitoring HX • {sortedBadgesList.length} Lencana
+                  </span>
+                ) : (
+                  <span className="px-2 py-0.5 rounded-full bg-[#e9fbf2] text-[#00452c] text-[10px] font-bold">
+                    {sortedBadgesList.filter((b) => (activeUser ? checkUserUnlockedBadge(activeUser, b, userGlobalRank, yearEndAwardsStore) : false)).length} / {sortedBadgesList.length} Diraih
+                  </span>
+                )}
                 {resetNotice.isNearReset && (
                   <span className="px-2 py-0.5 rounded-full bg-[#fff3d1] border border-[#d4af37]/50 text-[#785a1a] text-[10px] font-bold inline-flex items-center gap-1">
                     <span className="material-symbols-outlined text-[12px]">emoji_events</span>
@@ -1357,13 +1408,16 @@ export const LeaderboardScreen: React.FC<LeaderboardScreenProps> = ({
 
             <div className="flex gap-2.5 overflow-x-auto pb-2 pt-0.5 -mx-4 px-4 md:mx-0 md:px-0 no-scrollbar snap-x snap-mandatory">
               {sortedBadgesList.map((badgeItem) => {
-                const unlocked = activeUser ? checkUserUnlockedBadge(activeUser, badgeItem, userGlobalRank) : false;
-                const unlockDate = activeUser ? getUserBadgeUnlockDate(activeUser, badgeItem, userGlobalRank) : undefined;
-                const unlockXp = activeUser ? getUserBadgeUnlockXp(activeUser, badgeItem, userGlobalRank) : undefined;
+                const recipients = isDeptHX ? badgeRecipientsMap.get(badgeItem.id) || [] : [];
+                const unlocked = !isDeptHX && activeUser ? checkUserUnlockedBadge(activeUser, badgeItem, userGlobalRank, yearEndAwardsStore) : false;
+                const unlockDate = !isDeptHX && activeUser ? getUserBadgeUnlockDate(activeUser, badgeItem, userGlobalRank, yearEndAwardsStore) : undefined;
+                const unlockXp = !isDeptHX && activeUser ? getUserBadgeUnlockXp(activeUser, badgeItem, userGlobalRank, undefined, yearEndAwardsStore) : undefined;
                 const isYearEnd = badgeItem.category === 'year-end-top3';
                 const shortTarget =
                   isYearEnd
-                    ? `Top #${badgeItem.targetValue} Global`
+                    ? latestYearEndAward && recipients.length > 0
+                      ? `Hasil ${latestYearEndAward.year} • #${badgeItem.targetValue}`
+                      : `31 Des • Tampil 1 Jan`
                     : badgeItem.category === 'streak'
                     ? `${badgeItem.targetValue} Hari`
                     : badgeItem.category === 'xp'
@@ -1377,7 +1431,11 @@ export const LeaderboardScreen: React.FC<LeaderboardScreenProps> = ({
                     key={badgeItem.id}
                     onClick={() => setSelectedBadgeForDetail(badgeItem)}
                     className={`w-[136px] sm:w-[148px] shrink-0 snap-start p-3 rounded-2xl flex flex-col items-center text-center shadow-xs border cursor-pointer select-none transition-all duration-200 hover:-translate-y-0.5 hover:shadow-md relative overflow-hidden ${
-                      unlocked
+                      isDeptHX
+                        ? isYearEnd
+                          ? 'bg-gradient-to-b from-[#fffdf4] to-[#fff8e6] border-[#fed488] hover:border-[#d4af37]'
+                          : 'bg-white border-[#1b4332]/15 hover:border-[#00452c]/40'
+                        : unlocked
                         ? isYearEnd
                           ? 'bg-gradient-to-b from-[#fffdf4] to-[#fff4d6] border-[#d4af37] hover:border-[#785a1a]'
                           : 'bg-gradient-to-b from-[#effcf5] to-white border-[#00452c]/25 hover:border-[#00452c]'
@@ -1385,7 +1443,7 @@ export const LeaderboardScreen: React.FC<LeaderboardScreenProps> = ({
                         ? 'bg-gradient-to-b from-[#fffcf5] to-[#f8f9ff] border-[#fed488]/60 hover:border-[#d4af37]'
                         : 'bg-[#f4f6fc] border-[#1b4332]/10 hover:bg-white hover:border-[#1b4332]/25'
                     }`}
-                    title="Klik untuk melihat detail lencana ini"
+                    title={isDeptHX ? 'Klik untuk melihat nama karyawan yang meraih lencana ini' : 'Klik untuk melihat detail lencana ini'}
                   >
                     {/* Top accent bar for exclusive year-end badges */}
                     {isYearEnd && (
@@ -1396,7 +1454,11 @@ export const LeaderboardScreen: React.FC<LeaderboardScreenProps> = ({
                     <div className="relative mt-0.5 mb-2.5">
                       <div
                         className={`w-12 h-12 rounded-2xl flex items-center justify-center shadow-xs transition-transform ${
-                          unlocked
+                          isDeptHX
+                            ? isYearEnd
+                              ? 'bg-gradient-to-br from-[#fed488] via-[#d4af37] to-[#785a1a] text-white ring-2 ring-[#fed488]/40'
+                              : 'bg-[#012d1d] text-[#fed488] ring-2 ring-[#012d1d]/10'
+                            : unlocked
                             ? isYearEnd
                               ? 'bg-gradient-to-br from-[#fed488] via-[#d4af37] to-[#785a1a] text-white ring-2 ring-[#fed488]/50'
                               : 'bg-[#012d1d] text-[#fed488] ring-2 ring-[#00452c]/15'
@@ -1404,11 +1466,11 @@ export const LeaderboardScreen: React.FC<LeaderboardScreenProps> = ({
                             ? 'bg-[#f7ebd0] text-[#9a7424]'
                             : 'bg-[#e3e7f5] text-[#717973]'
                         }`}
-                        style={unlocked && badgeItem.badgeColor && !isYearEnd ? { backgroundColor: badgeItem.badgeColor } : undefined}
+                        style={(isDeptHX || unlocked) && badgeItem.badgeColor && !isYearEnd ? { backgroundColor: badgeItem.badgeColor } : undefined}
                       >
                         <span
                           className="material-symbols-outlined text-[24px]"
-                          style={{ fontVariationSettings: unlocked ? "'FILL' 1" : "'FILL' 0" }}
+                          style={{ fontVariationSettings: isDeptHX || unlocked ? "'FILL' 1" : "'FILL' 0" }}
                         >
                           {badgeItem.icon || 'military_tech'}
                         </span>
@@ -1416,7 +1478,11 @@ export const LeaderboardScreen: React.FC<LeaderboardScreenProps> = ({
 
                       <span
                         className={`absolute -bottom-1 -right-1 w-5 h-5 rounded-full flex items-center justify-center border-2 border-white shadow-xs ${
-                          unlocked
+                          isDeptHX
+                            ? isYearEnd
+                              ? 'bg-[#fff3d1] text-[#785a1a]'
+                              : 'bg-[#e9edff] text-[#012d1d]'
+                            : unlocked
                             ? isYearEnd
                               ? 'bg-[#d4af37] text-white'
                               : 'bg-[#00452c] text-[#92f7c3]'
@@ -1425,40 +1491,59 @@ export const LeaderboardScreen: React.FC<LeaderboardScreenProps> = ({
                       >
                         <span
                           className="material-symbols-outlined text-[11px]"
-                          style={{ fontVariationSettings: unlocked ? "'FILL' 1" : "'FILL' 0" }}
+                          style={{ fontVariationSettings: !isDeptHX && unlocked ? "'FILL' 1" : "'FILL' 0" }}
                         >
-                          {unlocked ? 'verified' : 'lock'}
+                          {isDeptHX ? 'groups' : unlocked ? 'verified' : 'lock'}
                         </span>
                       </span>
                     </div>
 
                     {/* Title (max 2 lines) */}
                     <div className={`text-[11px] font-bold leading-snug line-clamp-2 min-h-[2.1em] ${
-                      unlocked ? 'text-[#141b2b]' : 'text-[#414844]'
+                      isDeptHX || unlocked ? 'text-[#141b2b]' : 'text-[#414844]'
                     }`}>
                       {badgeItem.title}
                     </div>
 
-                    {/* Compact Footer Chip (Date + XP when unlocked) */}
-                    <div
-                      className={`mt-2 px-2 py-0.5 rounded-full text-[9.5px] font-semibold max-w-full truncate ${
-                        unlocked
-                          ? isYearEnd
-                            ? 'bg-[#fed488]/60 text-[#6e4f0e]'
-                            : 'bg-[#e3f7ec] text-[#00452c]'
-                          : isYearEnd
-                          ? 'bg-[#fdf1d4] text-[#785a1a]'
-                          : 'bg-white text-[#717973] border border-[#1b4332]/10'
-                      }`}
-                    >
-                      {unlocked && unlockDate ? formatBadgeDate(unlockDate) : shortTarget}
-                    </div>
-                    {unlocked && typeof unlockXp === 'number' && (
-                      <div className={`mt-1 text-[9.5px] font-extrabold tabular-nums ${
-                        isYearEnd ? 'text-[#785a1a]' : 'text-[#00452c]'
-                      }`}>
-                        {formatBadgeXp(unlockXp)}
-                      </div>
+                    {/* Compact Footer Chip */}
+                    {isDeptHX ? (
+                      <>
+                        <div
+                          className={`mt-2 px-2 py-0.5 rounded-full text-[9.5px] font-bold max-w-full truncate ${
+                            isYearEnd
+                              ? 'bg-[#fff3d1] text-[#785a1a]'
+                              : 'bg-[#f1f3ff] text-[#012d1d]'
+                          }`}
+                        >
+                          {recipients.length} Karyawan
+                        </div>
+                        <div className="mt-1 text-[9.5px] font-semibold text-[#717973] max-w-full truncate">
+                          {shortTarget}
+                        </div>
+                      </>
+                    ) : (
+                      <>
+                        <div
+                          className={`mt-2 px-2 py-0.5 rounded-full text-[9.5px] font-semibold max-w-full truncate ${
+                            unlocked
+                              ? isYearEnd
+                                ? 'bg-[#fed488]/60 text-[#6e4f0e]'
+                                : 'bg-[#e3f7ec] text-[#00452c]'
+                              : isYearEnd
+                              ? 'bg-[#fdf1d4] text-[#785a1a]'
+                              : 'bg-white text-[#717973] border border-[#1b4332]/10'
+                          }`}
+                        >
+                          {unlocked && unlockDate ? formatBadgeDate(unlockDate) : shortTarget}
+                        </div>
+                        {unlocked && typeof unlockXp === 'number' && (
+                          <div className={`mt-1 text-[9.5px] font-extrabold tabular-nums ${
+                            isYearEnd ? 'text-[#785a1a]' : 'text-[#00452c]'
+                          }`}>
+                            {formatBadgeXp(unlockXp)}
+                          </div>
+                        )}
+                      </>
                     )}
                   </div>
                 );
@@ -1724,8 +1809,15 @@ export const LeaderboardScreen: React.FC<LeaderboardScreenProps> = ({
         badge={selectedBadgeForDetail}
         isOpen={Boolean(selectedBadgeForDetail)}
         onClose={() => setSelectedBadgeForDetail(null)}
-        user={activeUser}
-        globalRank={userGlobalRank}
+        user={isDeptHX ? undefined : activeUser}
+        globalRank={isDeptHX ? undefined : userGlobalRank}
+        isHxMonitoring={isDeptHX}
+        yearEndAwardsStore={yearEndAwardsStore}
+        recipients={
+          isDeptHX && selectedBadgeForDetail
+            ? badgeRecipientsMap.get(selectedBadgeForDetail.id) || []
+            : undefined
+        }
       />
 
       {/* Koleksi Semua Lencana (Dibuka via 'Lihat Semua') */}
@@ -1734,6 +1826,11 @@ export const LeaderboardScreen: React.FC<LeaderboardScreenProps> = ({
         onClose={() => setIsBadgesModalOpen(false)}
         user={activeUser}
         globalRank={userGlobalRank}
+        isHxMonitoring={isDeptHX}
+        employees={isDeptHX ? allEmployees : undefined}
+        badgesOverride={badgesList}
+        globalRankMap={isDeptHX ? employeeGlobalRankMap : undefined}
+        yearEndAwardsStore={yearEndAwardsStore}
       />
     </div>
   );

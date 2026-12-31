@@ -716,10 +716,36 @@ export function isCurrentTimeAfterDzuhur(
 }
 
 /**
+ * Computes which day of Haid the user is currently on based on local calendar days
+ * since `haidStartedAtIso` (1 = first day of Haid, 2 = second day, etc.).
+ * Returns null if `haidStartedAtIso` is missing or invalid.
+ */
+export function getHaidDayNumber(
+  haidStartedAtIso?: string,
+  now: Date = new Date()
+): number | null {
+  if (!haidStartedAtIso) return null;
+  const startDate = new Date(haidStartedAtIso);
+  if (Number.isNaN(startDate.getTime())) return null;
+  const startLocalDayUtc = Date.UTC(
+    startDate.getFullYear(),
+    startDate.getMonth(),
+    startDate.getDate()
+  );
+  const nowLocalDayUtc = Date.UTC(now.getFullYear(), now.getMonth(), now.getDate());
+  const diffDays = Math.round((nowLocalDayUtc - startLocalDayUtc) / (24 * 60 * 60 * 1000));
+  return diffDays >= 0 ? diffDays + 1 : 1;
+}
+
+/**
  * Evaluates whether a Mutaba'ah Haid task is locked because Haid started / current time
  * has already passed that worship window, using the actual active prayer period as benchmark
  * (e.g., if now/start is Ashar -> Patokan Waktu Ashar locks Dzikir Pagi;
  * if now/start is Maghrib/Isya -> Patokan Waktu Maghrib/Isya locks passed dhikr).
+ *
+ * IMPORTANT: Pursuant to the active rule, this lock ONLY applies on Day 1 of Haid.
+ * Starting Day 2 and onward (or if no Day-1 start timestamp exists), all Mutaba'ah Haid
+ * tasks MUST remain unlocked regardless of current time.
  */
 export function evaluateHaidTaskTimeLock(
   task?: {
@@ -737,6 +763,14 @@ export function evaluateHaidTaskTimeLock(
   periodInfo?: PrayerPeriodInfo;
 } {
   if (!task) return { isLocked: false };
+
+  const haidDayNumber = getHaidDayNumber(haidStartedAtIso, now);
+  if (haidDayNumber !== 1) {
+    return {
+      isLocked: false,
+      periodInfo: getCurrentPrayerPeriod(now, region)
+    };
+  }
 
   const times = calculatePrayerTimes(region.lat, region.lng, region.timezone, now);
   const zhuhur = times.find((t) => t.id === 'zhuhur');

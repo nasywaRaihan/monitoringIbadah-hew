@@ -2,6 +2,7 @@ import React from 'react';
 import { ActiveUser } from '../types';
 import {
   AchievementBadge,
+  YearEndAwardsStore,
   getUserBadgeUnlockDate,
   getUserBadgeUnlockXp,
   formatBadgeDate,
@@ -13,6 +14,7 @@ interface BadgeUnlockedModalProps {
   badges: AchievementBadge[];
   user?: ActiveUser | null;
   globalRank?: number;
+  yearEndAwardsStore?: YearEndAwardsStore | null;
   onClose: () => void;
   onViewLeaderboard?: () => void;
 }
@@ -22,6 +24,7 @@ export const BadgeUnlockedModal: React.FC<BadgeUnlockedModalProps> = ({
   badges,
   user,
   globalRank,
+  yearEndAwardsStore,
   onClose,
   onViewLeaderboard
 }) => {
@@ -114,8 +117,8 @@ export const BadgeUnlockedModal: React.FC<BadgeUnlockedModalProps> = ({
         <div className="p-5 space-y-3 max-h-[48vh] overflow-y-auto">
           {badges.map((badge) => {
             const isYearEnd = badge.category === 'year-end-top3';
-            const unlockDate = getUserBadgeUnlockDate(user, badge, globalRank);
-            const unlockXp = getUserBadgeUnlockXp(user, badge, globalRank);
+            const unlockDate = getUserBadgeUnlockDate(user, badge, globalRank, yearEndAwardsStore);
+            const unlockXp = getUserBadgeUnlockXp(user, badge, globalRank, undefined, yearEndAwardsStore);
 
             return (
               <div

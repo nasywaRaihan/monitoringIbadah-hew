@@ -2,10 +2,12 @@ import React, { useState } from 'react';
 import { ActiveUser } from '../types';
 import {
   AchievementBadge,
+  YearEndAwardsStore,
   getStoredBadges,
   checkUserUnlockedBadge,
   getUserBadgeUnlockDate,
   getUserBadgeUnlockXp,
+  getBadgeRecipients,
   formatBadgeDate,
   formatBadgeXp,
   sortBadgesForDisplay
@@ -18,26 +20,40 @@ interface BadgesModalProps {
   onClose: () => void;
   user?: ActiveUser | null;
   globalRank?: number;
+  isHxMonitoring?: boolean;
+  employees?: ActiveUser[];
+  badgesOverride?: AchievementBadge[];
+  globalRankMap?: Map<string, number>;
+  yearEndAwardsStore?: YearEndAwardsStore | null;
 }
 
 export const BadgesModal: React.FC<BadgesModalProps> = ({
   isOpen,
   onClose,
   user,
-  globalRank
+  globalRank,
+  isHxMonitoring = false,
+  employees = [],
+  badgesOverride,
+  globalRankMap,
+  yearEndAwardsStore
 }) => {
   const [selectedBadgeForDetail, setSelectedBadgeForDetail] = useState<AchievementBadge | null>(null);
 
-  if (!isOpen || !user) return null;
+  if (!isOpen || (!user && !isHxMonitoring)) return null;
 
-  const resetNotice = getYearlyResetNoticeInfo(user);
+  const resetNotice = getYearlyResetNoticeInfo(user || undefined);
+  const sourceBadges = badgesOverride && badgesOverride.length > 0 ? badgesOverride : getStoredBadges();
   const badges: AchievementBadge[] = sortBadgesForDisplay(
-    getStoredBadges(),
+    sourceBadges,
     resetNotice.isNearReset,
-    user,
-    globalRank
+    isHxMonitoring ? undefined : user,
+    isHxMonitoring ? undefined : globalRank,
+    yearEndAwardsStore
   );
-  const unlockedCount = badges.filter((b) => checkUserUnlockedBadge(user, b, globalRank)).length;
+  const unlockedCount = !isHxMonitoring && user
+    ? badges.filter((b) => checkUserUnlockedBadge(user, b, globalRank, yearEndAwardsStore)).length
+    : 0;
 
   return (
     <>
@@ -56,7 +72,9 @@ export const BadgesModal: React.FC<BadgesModalProps> = ({
                   Lencana Pencapaian &amp; Penghargaan
                 </h3>
                 <p className="text-xs text-[#414844]">
-                  Koleksi lencana istiqomah &amp; prestasi ibadah Anda ({unlockedCount} dari {badges.length} Diraih)
+                  {isHxMonitoring
+                    ? `Monitoring peraih lencana karyawan (${badges.length} lencana aktif)`
+                    : `Koleksi lencana istiqomah & prestasi ibadah Anda (${unlockedCount} dari ${badges.length} Diraih)`}
                 </p>
               </div>
             </div>
@@ -72,41 +90,56 @@ export const BadgesModal: React.FC<BadgesModalProps> = ({
           {/* Badge Grid */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5 pt-1">
             {badges.map((badge) => {
-              const unlocked = checkUserUnlockedBadge(user, badge, globalRank);
-              const unlockDate = getUserBadgeUnlockDate(user, badge, globalRank);
-              const unlockXp = getUserBadgeUnlockXp(user, badge, globalRank);
+              const recipients = isHxMonitoring
+                ? getBadgeRecipients(badge, employees, globalRankMap, yearEndAwardsStore)
+                : [];
+              const unlocked = !isHxMonitoring && user ? checkUserUnlockedBadge(user, badge, globalRank, yearEndAwardsStore) : false;
+              const unlockDate = !isHxMonitoring && user ? getUserBadgeUnlockDate(user, badge, globalRank, yearEndAwardsStore) : undefined;
+              const unlockXp = !isHxMonitoring && user ? getUserBadgeUnlockXp(user, badge, globalRank, undefined, yearEndAwardsStore) : undefined;
               const isYearEnd = badge.category === 'year-end-top3';
-              const streak = user.streakDays || 0;
-              const xp = getUserCurrentYearXp(user);
+              const streak = user?.streakDays || 0;
+              const xp = user ? getUserCurrentYearXp(user) : 0;
 
               let progressText = '';
               let requirementText = '';
 
               if (isYearEnd) {
-                requirementText = `Peringkat #${badge.targetValue} Global Akhir Tahun`;
-                progressText = unlocked
+                requirementText = `1 Pemenang #${badge.targetValue} Global (31 Des 24:00)`;
+                progressText = isHxMonitoring
+                  ? `${recipients.length} Karyawan`
+                  : unlocked
                   ? 'Diraih 🏆'
                   : globalRank
-                  ? `Posisi #${globalRank}`
-                  : 'Belum masuk';
+                  ? `Sementara #${globalRank}`
+                  : 'Tampil 1 Jan';
               } else if (badge.category === 'streak') {
                 requirementText = `${badge.targetValue} Hari Streak`;
-                progressText = `${streak} / ${badge.targetValue} Hari`;
+                progressText = isHxMonitoring ? `${recipients.length} Karyawan` : `${streak} / ${badge.targetValue} Hari`;
               } else if (badge.category === 'xp') {
                 requirementText = `${badge.targetValue.toLocaleString('id-ID')} XP`;
-                progressText = `${xp.toLocaleString('id-ID')} / ${badge.targetValue.toLocaleString('id-ID')} XP`;
+                progressText = isHxMonitoring
+                  ? `${recipients.length} Karyawan`
+                  : `${xp.toLocaleString('id-ID')} / ${badge.targetValue.toLocaleString('id-ID')} XP`;
               } else if (badge.category === 'amalan') {
                 requirementText = `${badge.targetValue}x Pengerjaan`;
-                let total = 0;
-                if (badge.targetAmalanId && user.monthlyAmalanCounts) {
-                  Object.values(user.monthlyAmalanCounts).forEach((m) => {
-                    total += Number(m[badge.targetAmalanId!]) || 0;
-                  });
+                if (isHxMonitoring) {
+                  progressText = `${recipients.length} Karyawan`;
+                } else {
+                  let total = 0;
+                  if (badge.targetAmalanId && user?.monthlyAmalanCounts) {
+                    Object.values(user.monthlyAmalanCounts).forEach((m) => {
+                      total += Number(m[badge.targetAmalanId!]) || 0;
+                    });
+                  }
+                  progressText = `${total} / ${badge.targetValue} Kali`;
                 }
-                progressText = `${total} / ${badge.targetValue} Kali`;
               } else {
                 requirementText = 'Apresiasi Khusus';
-                progressText = unlocked ? 'Dianugerahi' : 'Terkunci';
+                progressText = isHxMonitoring
+                  ? `${recipients.length} Karyawan`
+                  : unlocked
+                  ? 'Dianugerahi'
+                  : 'Terkunci';
               }
 
               return (
@@ -114,27 +147,31 @@ export const BadgesModal: React.FC<BadgesModalProps> = ({
                   key={badge.id}
                   onClick={() => setSelectedBadgeForDetail(badge)}
                   className={`p-4 rounded-2xl border transition-all flex items-start gap-3.5 relative overflow-hidden cursor-pointer select-none hover:shadow-md ${
-                    unlocked
+                    isHxMonitoring
+                      ? isYearEnd
+                        ? 'bg-gradient-to-br from-[#fffdf8] to-[#fff8eb] border-[#fed488] shadow-xs hover:border-[#785a1a]'
+                        : 'bg-white border-[#1b4332]/15 shadow-xs hover:border-[#00452c]'
+                      : unlocked
                       ? isYearEnd
                         ? 'bg-gradient-to-br from-[#fffdf8] to-[#fff8eb] border-[#fed488] shadow-sm hover:border-[#785a1a]'
                         : 'bg-gradient-to-br from-[#e9fbf2]/80 to-white border-[#00452c]/30 shadow-sm hover:border-[#00452c]'
                       : 'bg-[#fafafc] border-[#1b4332]/10 opacity-75 hover:opacity-100 hover:border-[#1b4332]/30'
                   }`}
-                  title="Klik untuk melihat detail lencana ini"
+                  title={isHxMonitoring ? 'Klik untuk melihat daftar karyawan peraih lencana ini' : 'Klik untuk melihat detail lencana ini'}
                 >
                   <div
                     className={`w-12 h-12 rounded-2xl flex items-center justify-center shrink-0 shadow-xs ${
-                      unlocked
+                      isHxMonitoring || unlocked
                         ? isYearEnd
                           ? 'bg-gradient-to-br from-[#fed488] to-[#785a1a] text-white'
                           : 'bg-[#012d1d] text-[#fed488]'
                         : 'bg-[#e4e6ed] text-[#717973]'
                     }`}
-                    style={unlocked && badge.badgeColor && !isYearEnd ? { backgroundColor: badge.badgeColor } : undefined}
+                    style={(isHxMonitoring || unlocked) && badge.badgeColor && !isYearEnd ? { backgroundColor: badge.badgeColor } : undefined}
                   >
                     <span
                       className="material-symbols-outlined text-[26px]"
-                      style={{ fontVariationSettings: unlocked ? "'FILL' 1" : "'FILL' 0" }}
+                      style={{ fontVariationSettings: isHxMonitoring || unlocked ? "'FILL' 1" : "'FILL' 0" }}
                     >
                       {badge.icon || 'military_tech'}
                     </span>
@@ -147,14 +184,24 @@ export const BadgesModal: React.FC<BadgesModalProps> = ({
                       </h4>
                       <span
                         className={`px-2 py-0.5 rounded-full text-[10px] font-bold shrink-0 ${
-                          unlocked
+                          isHxMonitoring
+                            ? isYearEnd
+                              ? 'bg-[#fff3d1] text-[#785a1a] border border-[#d4af37]/40'
+                              : 'bg-[#f1f3ff] text-[#012d1d]'
+                            : unlocked
                             ? isYearEnd
                               ? 'bg-[#fed488] text-[#785a1a]'
                               : 'bg-[#00452c] text-[#92f7c3]'
                             : 'bg-[#f1f3ff] text-[#717973]'
                         }`}
                       >
-                        {unlocked ? (isYearEnd ? '🏆 Eksklusif' : 'Diraih 🌟') : 'Terkunci'}
+                        {isHxMonitoring
+                          ? `${recipients.length} Peraih`
+                          : unlocked
+                          ? isYearEnd
+                            ? '🏆 Eksklusif'
+                            : 'Diraih 🌟'
+                          : 'Terkunci'}
                       </span>
                     </div>
 
@@ -164,12 +211,12 @@ export const BadgesModal: React.FC<BadgesModalProps> = ({
 
                     <div className="flex items-center justify-between text-[10px] font-semibold pt-2 border-t border-[#1b4332]/10 text-[#717973]">
                       <span>Syarat: {requirementText}</span>
-                      <span className={unlocked ? 'text-[#00452c] font-bold' : 'text-[#717973]'}>
+                      <span className={isHxMonitoring ? 'text-[#012d1d] font-bold' : unlocked ? 'text-[#00452c] font-bold' : 'text-[#717973]'}>
                         {progressText}
                       </span>
                     </div>
 
-                    {unlocked && (unlockDate || typeof unlockXp === 'number') && (
+                    {!isHxMonitoring && unlocked && (unlockDate || typeof unlockXp === 'number') && (
                       <div
                         className={`flex flex-wrap items-center justify-between gap-1.5 text-[10px] font-bold mt-2 px-2.5 py-1.5 rounded-xl border ${
                           isYearEnd
@@ -199,7 +246,9 @@ export const BadgesModal: React.FC<BadgesModalProps> = ({
           <div className="p-3 rounded-2xl bg-[#fed488]/20 border border-[#775a19]/20 text-[11px] text-[#775a19] flex items-center gap-2">
             <span className="material-symbols-outlined text-[18px] shrink-0">info</span>
             <span>
-              Klik salah satu lencana untuk membuka rincian lengkap, syarat target, dan progres perolehan Anda.
+              {isHxMonitoring
+                ? 'Klik salah satu lencana untuk melihat daftar nama karyawan yang telah meraih lencana tersebut.'
+                : 'Klik salah satu lencana untuk membuka rincian lengkap, syarat target, dan progres perolehan Anda.'}
             </span>
           </div>
         </div>
@@ -211,8 +260,15 @@ export const BadgesModal: React.FC<BadgesModalProps> = ({
           badge={selectedBadgeForDetail}
           isOpen={Boolean(selectedBadgeForDetail)}
           onClose={() => setSelectedBadgeForDetail(null)}
-          user={user}
-          globalRank={globalRank}
+          user={isHxMonitoring ? undefined : user}
+          globalRank={isHxMonitoring ? undefined : globalRank}
+          isHxMonitoring={isHxMonitoring}
+          yearEndAwardsStore={yearEndAwardsStore}
+          recipients={
+            isHxMonitoring
+              ? getBadgeRecipients(selectedBadgeForDetail, employees, globalRankMap, yearEndAwardsStore)
+              : undefined
+          }
         />
       )}
     </>

@@ -1,7 +1,10 @@
-import React from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { ActiveUser } from '../types';
 import {
   AchievementBadge,
+  BadgeRecipient,
+  YearEndAwardsStore,
+  getLatestYearEndAward,
   checkUserUnlockedBadge,
   getUserBadgeUnlockDate,
   getUserBadgeUnlockXp,
@@ -9,6 +12,7 @@ import {
   formatBadgeXp
 } from '../services/badgeService';
 import { getUserCurrentYearXp } from '../services/scorePeriodService';
+import { PremiumInitialAvatar } from './PremiumInitialAvatar';
 
 interface BadgeDetailModalProps {
   badge: AchievementBadge | null;
@@ -16,6 +20,9 @@ interface BadgeDetailModalProps {
   onClose: () => void;
   user?: ActiveUser | null;
   globalRank?: number;
+  isHxMonitoring?: boolean;
+  recipients?: BadgeRecipient[];
+  yearEndAwardsStore?: YearEndAwardsStore | null;
 }
 
 export const BadgeDetailModal: React.FC<BadgeDetailModalProps> = ({
@@ -23,14 +30,34 @@ export const BadgeDetailModal: React.FC<BadgeDetailModalProps> = ({
   isOpen,
   onClose,
   user,
-  globalRank
+  globalRank,
+  isHxMonitoring = false,
+  recipients = [],
+  yearEndAwardsStore
 }) => {
+  const [searchQuery, setSearchQuery] = useState('');
+
+  useEffect(() => {
+    setSearchQuery('');
+  }, [badge?.id, isOpen]);
+
+  const filteredRecipients = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return recipients;
+    return recipients.filter(
+      (r) =>
+        (r.user.name || '').toLowerCase().includes(q) ||
+        (r.user.halaqah || '').toLowerCase().includes(q)
+    );
+  }, [recipients, searchQuery]);
+
   if (!isOpen || !badge) return null;
 
-  const unlocked = user ? checkUserUnlockedBadge(user, badge, globalRank) : false;
-  const unlockDate = user ? getUserBadgeUnlockDate(user, badge, globalRank) : undefined;
-  const unlockXp = user ? getUserBadgeUnlockXp(user, badge, globalRank) : undefined;
+  const unlocked = !isHxMonitoring && user ? checkUserUnlockedBadge(user, badge, globalRank, yearEndAwardsStore) : false;
+  const unlockDate = user ? getUserBadgeUnlockDate(user, badge, globalRank, yearEndAwardsStore) : undefined;
+  const unlockXp = user ? getUserBadgeUnlockXp(user, badge, globalRank, undefined, yearEndAwardsStore) : undefined;
   const isYearEnd = badge.category === 'year-end-top3';
+  const latestYearEndAward = isYearEnd ? getLatestYearEndAward(yearEndAwardsStore) : undefined;
 
   // Calculate user progress
   const streak = user?.streakDays || 0;
@@ -47,13 +74,15 @@ export const BadgeDetailModal: React.FC<BadgeDetailModalProps> = ({
   let requirementLabel = '';
 
   if (isYearEnd) {
-    requirementLabel = `Peringkat #${badge.targetValue} Tertinggi Global (Akhir Tahun)`;
+    requirementLabel = `1 Pemenang #${badge.targetValue} Global (Ditetapkan 31 Des 24:00, tampil 1 Jan)`;
     if (unlocked) {
       progressPercentage = 100;
-      progressLabel = `Peringkat #${badge.targetValue} Global (Terpenuhi)`;
+      progressLabel = latestYearEndAward
+        ? `Juara #${badge.targetValue} Global Tahun ${latestYearEndAward.year} (Resmi)`
+        : `Juara #${badge.targetValue} Global (Resmi)`;
     } else if (globalRank) {
       progressPercentage = globalRank <= badge.targetValue ? 100 : Math.max(10, Math.round((badge.targetValue / globalRank) * 100));
-      progressLabel = `Peringkat #${globalRank} Global saat ini`;
+      progressLabel = `Posisi sementara: #${globalRank} Global (belum final)`;
     } else {
       progressPercentage = 0;
       progressLabel = 'Belum masuk klasemen global';
@@ -159,17 +188,21 @@ export const BadgeDetailModal: React.FC<BadgeDetailModalProps> = ({
           <div className="relative mb-3">
             <div
               className={`w-20 h-20 sm:w-24 sm:h-24 rounded-3xl flex items-center justify-center shadow-lg transition-transform ${
-                unlocked
+                isHxMonitoring
+                  ? isYearEnd
+                    ? 'bg-gradient-to-br from-[#fed488] via-[#d4af37] to-[#785a1a] text-white ring-4 ring-[#fed488]/40'
+                    : 'bg-[#012d1d] text-[#fed488] ring-4 ring-[#012d1d]/15'
+                  : unlocked
                   ? isYearEnd
                     ? 'bg-gradient-to-br from-[#fed488] via-[#d4af37] to-[#785a1a] text-white ring-4 ring-[#fed488]/40'
                     : 'bg-[#012d1d] text-[#fed488] ring-4 ring-[#012d1d]/15'
                   : 'bg-[#e4e6ed] text-[#717973]'
               }`}
-              style={unlocked && badge.badgeColor && !isYearEnd ? { backgroundColor: badge.badgeColor } : undefined}
+              style={(isHxMonitoring || unlocked) && badge.badgeColor && !isYearEnd ? { backgroundColor: badge.badgeColor } : undefined}
             >
               <span
                 className="material-symbols-outlined text-[42px] sm:text-[48px]"
-                style={{ fontVariationSettings: unlocked ? "'FILL' 1" : "'FILL' 0" }}
+                style={{ fontVariationSettings: isHxMonitoring || unlocked ? "'FILL' 1" : "'FILL' 0" }}
               >
                 {badge.icon || 'military_tech'}
               </span>
@@ -178,18 +211,22 @@ export const BadgeDetailModal: React.FC<BadgeDetailModalProps> = ({
             {/* Floating Status Emblem */}
             <div
               className={`absolute -bottom-2 -right-2 px-2.5 py-0.5 rounded-full text-[10px] font-extrabold flex items-center gap-1 shadow-md border ${
-                unlocked
+                isHxMonitoring
+                  ? isYearEnd
+                    ? 'bg-[#fff8eb] text-[#785a1a] border-[#d4af37]/60'
+                    : 'bg-white text-[#012d1d] border-[#1b4332]/20'
+                  : unlocked
                   ? 'bg-[#00452c] text-[#92f7c3] border-[#00452c]'
                   : 'bg-white text-[#717973] border-gray-200'
               }`}
             >
               <span
                 className="material-symbols-outlined text-[12px]"
-                style={{ fontVariationSettings: unlocked ? "'FILL' 1" : "'FILL' 0" }}
+                style={{ fontVariationSettings: !isHxMonitoring && unlocked ? "'FILL' 1" : "'FILL' 0" }}
               >
-                {unlocked ? 'verified' : 'lock'}
+                {isHxMonitoring ? 'groups' : unlocked ? 'verified' : 'lock'}
               </span>
-              <span>{unlocked ? 'Diraih' : 'Terkunci'}</span>
+              <span>{isHxMonitoring ? `${recipients.length} Peraih` : unlocked ? 'Diraih' : 'Terkunci'}</span>
             </div>
           </div>
 
@@ -202,95 +239,195 @@ export const BadgeDetailModal: React.FC<BadgeDetailModalProps> = ({
           </p>
         </div>
 
-        {/* Date Acquired & XP Snapshot Banner (if unlocked) */}
-        {unlocked && (
-          <div
-            className={`p-3 rounded-2xl border space-y-2 text-xs ${
-              isYearEnd
-                ? 'bg-[#fff8eb] border-[#d4af37]/50'
-                : 'bg-[#e9fbf2] border-[#00452c]/20'
-            }`}
-          >
-            <div className="flex items-center justify-between gap-2">
-              <div className={`flex items-center gap-2 font-bold ${isYearEnd ? 'text-[#785a1a]' : 'text-[#00452c]'}`}>
-                <span className="material-symbols-outlined text-[18px]">event_available</span>
-                <span>Tanggal Diraih</span>
-              </div>
-              <span className="font-extrabold text-[#012d1d] tabular-nums">
-                {formatBadgeDate(unlockDate)}
-              </span>
+        {isHxMonitoring ? (
+          <>
+            {/* Concise Requirement Row for HX */}
+            <div className="px-3.5 py-2.5 rounded-2xl bg-[#f8f9ff] border border-[#1b4332]/10 flex items-center justify-between gap-2 text-xs">
+              <span className="text-[#717973] font-semibold">Syarat Lencana:</span>
+              <span className="font-bold text-[#141b2b] text-right">{requirementLabel}</span>
             </div>
-            {typeof unlockXp === 'number' && (
-              <div
-                className={`flex items-center justify-between gap-2 pt-2 border-t ${
-                  isYearEnd ? 'border-[#d4af37]/25' : 'border-[#00452c]/15'
-                }`}
-              >
-                <div className={`flex items-center gap-2 font-bold ${isYearEnd ? 'text-[#785a1a]' : 'text-[#00452c]'}`}>
-                  <span className="material-symbols-outlined text-[18px]">stars</span>
-                  <span>{isYearEnd ? 'Poin XP Tercatat' : 'XP Saat Meraih'}</span>
+
+            {/* Recipient Employees List (HX Only) */}
+            <div className="space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-xs font-bold text-[#012d1d]">
+                  <span className="material-symbols-outlined text-[17px] text-[#00452c]">groups</span>
+                  <span>Karyawan Peraih Lencana</span>
                 </div>
-                <span className="font-extrabold text-[#012d1d] tabular-nums">
-                  {formatBadgeXp(unlockXp)}
+                <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold tabular-nums ${
+                  isYearEnd ? 'bg-[#fff3d1] text-[#785a1a] border border-[#d4af37]/40' : 'bg-[#e9fbf2] text-[#00452c]'
+                }`}>
+                  {recipients.length} Karyawan
                 </span>
               </div>
-            )}
-          </div>
-        )}
 
-        {/* Requirements & Realtime Progress Card */}
-        <div className="p-4 rounded-2xl bg-[#f8f9ff] border border-[#1b4332]/10 space-y-2.5 text-xs">
-          <div className="flex items-center justify-between">
-            <span className="text-[#717973] font-semibold">Syarat Memperoleh:</span>
-            <span className="font-bold text-[#141b2b] text-right">{requirementLabel}</span>
-          </div>
+              {recipients.length > 5 && (
+                <div className="relative">
+                  <span className="material-symbols-outlined text-[16px] text-[#717973] absolute left-3 top-1/2 -translate-y-1/2">
+                    search
+                  </span>
+                  <input
+                    type="text"
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    placeholder="Cari nama karyawan atau halaqah..."
+                    className="w-full pl-9 pr-3 py-2 rounded-xl bg-[#f8f9ff] border border-[#1b4332]/15 text-xs text-[#141b2b] placeholder:text-[#717973] focus:outline-none focus:ring-2 focus:ring-[#00452c]/20"
+                  />
+                </div>
+              )}
 
-          <div className="space-y-1 pt-1">
-            <div className="flex items-center justify-between text-[11px]">
-              <span className="text-[#414844] font-medium">Progres Anda:</span>
-              <span className={`font-bold tabular-nums ${unlocked ? 'text-[#00452c]' : 'text-[#775a19]'}`}>
-                {progressLabel}
-              </span>
+              {filteredRecipients.length === 0 ? (
+                <div className="p-5 rounded-2xl bg-[#f8f9ff] border border-dashed border-[#1b4332]/15 text-center space-y-1">
+                  <span className="material-symbols-outlined text-[28px] text-[#9aa39d]">
+                    person_off
+                  </span>
+                  <p className="text-xs font-semibold text-[#414844]">
+                    {recipients.length === 0
+                      ? isYearEnd
+                        ? `Belum ditetapkan. Lencana ini diberikan otomatis pada 31 Desember pukul 24:00 (tampil 1 Januari) khusus untuk 1 pemenang peringkat #${badge.targetValue} Global tahun sebelumnya.`
+                        : 'Belum ada karyawan yang meraih lencana ini.'
+                      : 'Tidak ada nama karyawan yang sesuai pencarian.'}
+                  </p>
+                </div>
+              ) : (
+                <div className="max-h-60 overflow-y-auto space-y-1.5 pr-0.5">
+                  {filteredRecipients.map((recipient, idx) => (
+                    <div
+                      key={recipient.user.id || `${recipient.user.name}-${idx}`}
+                      className={`p-2.5 rounded-2xl border flex items-center justify-between gap-2.5 ${
+                        isYearEnd
+                          ? 'bg-[#fffcf5] border-[#fed488]/50'
+                          : 'bg-[#f8f9ff] border-[#1b4332]/10'
+                      }`}
+                    >
+                      <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                        <PremiumInitialAvatar
+                          name={recipient.user.name}
+                          role={recipient.user.role}
+                          className="w-9 h-9 rounded-full shrink-0 shadow-2xs"
+                        />
+                        <div className="min-w-0 flex-1">
+                          <div className="text-xs font-bold text-[#141b2b] truncate">
+                            {recipient.user.name}
+                          </div>
+                          <div className="text-[10px] text-[#414844] truncate">
+                            {recipient.user.halaqah || 'Tanpa Halaqah'}
+                          </div>
+                        </div>
+                      </div>
+                      <div className="text-right shrink-0">
+                        {recipient.unlockDate && (
+                          <div className="text-[10px] font-semibold text-[#414844] whitespace-nowrap">
+                            {formatBadgeDate(recipient.unlockDate)}
+                          </div>
+                        )}
+                        {typeof recipient.unlockXp === 'number' && (
+                          <div className={`text-[10px] font-extrabold tabular-nums whitespace-nowrap ${
+                            isYearEnd ? 'text-[#785a1a]' : 'text-[#00452c]'
+                          }`}>
+                            {formatBadgeXp(recipient.unlockXp)}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
-
-            {/* Progress Bar */}
-            <div className="w-full h-2 rounded-full bg-[#e4e7ff] overflow-hidden">
+          </>
+        ) : (
+          <>
+            {/* Date Acquired & XP Snapshot Banner (if unlocked) */}
+            {unlocked && (
               <div
-                className={`h-full transition-all duration-500 rounded-full ${
-                  unlocked
-                    ? 'bg-[#00452c]'
-                    : isYearEnd
-                    ? 'bg-[#fed488]'
-                    : 'bg-[#775a19]'
+                className={`p-3 rounded-2xl border space-y-2 text-xs ${
+                  isYearEnd
+                    ? 'bg-[#fff8eb] border-[#d4af37]/50'
+                    : 'bg-[#e9fbf2] border-[#00452c]/20'
                 }`}
-                style={{ width: `${Math.min(100, Math.max(0, progressPercentage))}%` }}
-              />
-            </div>
-          </div>
-        </div>
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className={`flex items-center gap-2 font-bold ${isYearEnd ? 'text-[#785a1a]' : 'text-[#00452c]'}`}>
+                    <span className="material-symbols-outlined text-[18px]">event_available</span>
+                    <span>Tanggal Diraih</span>
+                  </div>
+                  <span className="font-extrabold text-[#012d1d] tabular-nums">
+                    {formatBadgeDate(unlockDate)}
+                  </span>
+                </div>
+                {typeof unlockXp === 'number' && (
+                  <div
+                    className={`flex items-center justify-between gap-2 pt-2 border-t ${
+                      isYearEnd ? 'border-[#d4af37]/25' : 'border-[#00452c]/15'
+                    }`}
+                  >
+                    <div className={`flex items-center gap-2 font-bold ${isYearEnd ? 'text-[#785a1a]' : 'text-[#00452c]'}`}>
+                      <span className="material-symbols-outlined text-[18px]">stars</span>
+                      <span>{isYearEnd ? 'Poin XP Tercatat' : 'XP Saat Meraih'}</span>
+                    </div>
+                    <span className="font-extrabold text-[#012d1d] tabular-nums">
+                      {formatBadgeXp(unlockXp)}
+                    </span>
+                  </div>
+                )}
+              </div>
+            )}
 
-        {/* Exclusive Tips / Hikmah Note */}
-        <div
-          className={`p-3 rounded-2xl text-[11px] leading-relaxed flex items-start gap-2.5 ${
-            isYearEnd
-              ? 'bg-[#fff8ef] border border-[#fed488]/80 text-[#785a1a]'
-              : 'bg-emerald-50/70 border border-emerald-200/60 text-emerald-950'
-          }`}
-        >
-          <span className="material-symbols-outlined text-[18px] shrink-0 mt-0.5">
-            {isYearEnd ? 'emoji_events' : 'lightbulb'}
-          </span>
-          <div>
-            <strong className="block font-bold mb-0.5">
-              {isYearEnd ? 'Prestasi Eksklusif Akhir Tahun:' : 'Kunci Istiqomah:'}
-            </strong>
-            <span>
-              {isYearEnd
-                ? 'Lencana ini merupakan penghargaan tertinggi tahunan bagi 3 karyawan terbaik nasional. Terus tingkatkan amalan harian, presensi tepat waktu, dan tilawah untuk mempertahankan posisi podium global Anda hingga pergantian tahun!'
-                : 'Istiqomah dalam amal yang sedikit namun berkelanjutan lebih dicintai Allah SWT. Jadikan mutabaah harian sebagai sarana mendekatkan diri dan Fastabiqul Khairat.'}
-            </span>
-          </div>
-        </div>
+            {/* Requirements & Realtime Progress Card */}
+            <div className="p-4 rounded-2xl bg-[#f8f9ff] border border-[#1b4332]/10 space-y-2.5 text-xs">
+              <div className="flex items-center justify-between">
+                <span className="text-[#717973] font-semibold">Syarat Memperoleh:</span>
+                <span className="font-bold text-[#141b2b] text-right">{requirementLabel}</span>
+              </div>
+
+              <div className="space-y-1 pt-1">
+                <div className="flex items-center justify-between text-[11px]">
+                  <span className="text-[#414844] font-medium">Progres Anda:</span>
+                  <span className={`font-bold tabular-nums ${unlocked ? 'text-[#00452c]' : 'text-[#775a19]'}`}>
+                    {progressLabel}
+                  </span>
+                </div>
+
+                {/* Progress Bar */}
+                <div className="w-full h-2 rounded-full bg-[#e4e7ff] overflow-hidden">
+                  <div
+                    className={`h-full transition-all duration-500 rounded-full ${
+                      unlocked
+                        ? 'bg-[#00452c]'
+                        : isYearEnd
+                        ? 'bg-[#fed488]'
+                        : 'bg-[#775a19]'
+                    }`}
+                    style={{ width: `${Math.min(100, Math.max(0, progressPercentage))}%` }}
+                  />
+                </div>
+              </div>
+            </div>
+
+            {/* Exclusive Tips / Hikmah Note */}
+            <div
+              className={`p-3 rounded-2xl text-[11px] leading-relaxed flex items-start gap-2.5 ${
+                isYearEnd
+                  ? 'bg-[#fff8ef] border border-[#fed488]/80 text-[#785a1a]'
+                  : 'bg-emerald-50/70 border border-emerald-200/60 text-emerald-950'
+              }`}
+            >
+              <span className="material-symbols-outlined text-[18px] shrink-0 mt-0.5">
+                {isYearEnd ? 'emoji_events' : 'lightbulb'}
+              </span>
+              <div>
+                <strong className="block font-bold mb-0.5">
+                  {isYearEnd ? 'Prestasi Eksklusif Akhir Tahun:' : 'Kunci Istiqomah:'}
+                </strong>
+                <span>
+                  {isYearEnd
+                    ? 'Lencana ini diberikan tepat pada akhir tahun (31 Desember pukul 24:00) dan muncul pada 1 Januari sebagai hasil tahun sebelumnya. Masing-masing peringkat (#1, #2, dan #3 Global) hanya diraih oleh tepat 1 orang karyawan terbaik nasional.'
+                    : 'Istiqomah dalam amal yang sedikit namun berkelanjutan lebih dicintai Allah SWT. Jadikan mutabaah harian sebagai sarana mendekatkan diri dan Fastabiqul Khairat.'}
+                </span>
+              </div>
+            </div>
+          </>
+        )}
 
         {/* Action Button */}
         <button

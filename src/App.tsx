@@ -13,7 +13,8 @@ import {
   Timestamp,
   arrayUnion,
   getDoc,
-  writeBatch
+  writeBatch,
+  deleteField
 } from 'firebase/firestore';
 import {
   db,
@@ -124,10 +125,15 @@ import { pushNotification } from './services/notificationService';
 import { BadgeUnlockedModal } from './components/BadgeUnlockedModal';
 import {
   AchievementBadge,
+  YearEndAwardsStore,
+  YearEndAwardWinner,
   DEFAULT_ACHIEVEMENT_BADGES,
   syncUserBadges,
   getStoredBadges,
   saveStoredBadges,
+  getLatestYearEndAward,
+  getYearEndPopupKey,
+  computeYearEndTop3Winners,
   getUnseenUnlockedBadges,
   getLocalSeenBadgeIds,
   saveLocalSeenBadgeIds
@@ -512,6 +518,7 @@ export default function App() {
           syncedUserIdsRef.current.add(docSnap.id);
           firestoreUsers.push({ id: docSnap.id, ...docSnap.data() } as ActiveUser);
         });
+        setHasLoadedCloudUsers(true);
 
         let deletedIdsSet = new Set<string>();
         try {
@@ -1710,9 +1717,13 @@ export default function App() {
     }
   }, [activeUser?.id, activeUser?.role, activeUser?.scoreYear, currentLocalTodayStr, currentLocalYear, isLoggedIn]);
 
-  // Live Achievement Badges list synced with Firestore (for accurate popup detection on login)
+  // Live Achievement Badges list & authoritative year-end Top 3 awards synced with Firestore
   const [appBadgesList, setAppBadgesList] = useState<AchievementBadge[]>(() => getStoredBadges());
   const [pendingBadgePopups, setPendingBadgePopups] = useState<AchievementBadge[]>([]);
+  const [yearEndAwardsStore, setYearEndAwardsStore] = useState<YearEndAwardsStore | null>(null);
+  const [hasLoadedYearEndAwards, setHasLoadedYearEndAwards] = useState<boolean>(false);
+  const [hasLoadedCloudUsers, setHasLoadedCloudUsers] = useState<boolean>(false);
+  const finalizingYearEndRef = useRef<Set<number>>(new Set());
 
   useEffect(() => {
     const unsub = onSnapshot(
@@ -1736,7 +1747,127 @@ export default function App() {
     return () => unsub();
   }, []);
 
-  // Compute current active member's global ranking (to detect Top 3 year-end badges)
+  useEffect(() => {
+    const unsub = onSnapshot(
+      doc(db, 'systemSettings', 'yearEndAwards'),
+      (snap) => {
+        if (snap.exists()) {
+          setYearEndAwardsStore(snap.data() as YearEndAwardsStore);
+        } else {
+          setYearEndAwardsStore({});
+        }
+        setHasLoadedYearEndAwards(true);
+      },
+      () => {
+        setHasLoadedYearEndAwards(true);
+      }
+    );
+    return () => unsub();
+  }, []);
+
+  // Automatic year-end finalization at Dec 31 24:00 (executed cleanly starting Jan 1 00:00).
+  // Awards exactly 1 winner for #1, 1 winner for #2, and 1 winner for #3 Global based on prevYear XP.
+  useEffect(() => {
+    if (!hasLoadedCloudUsers || !hasLoadedYearEndAwards || appBadgesList.length === 0) return;
+    const prevYear = currentLocalYear - 1;
+    if (yearEndAwardsStore?.awards?.[String(prevYear)]) return;
+    if (finalizingYearEndRef.current.has(prevYear)) return;
+
+    const members = registeredUsers.filter((u) => u && u.role === 'member' && u.id);
+    if (members.length === 0) return;
+
+    const winners = computeYearEndTop3Winners(members, prevYear, appBadgesList);
+    if (winners.length === 0) return;
+
+    finalizingYearEndRef.current.add(prevYear);
+
+    const finalize = async () => {
+      try {
+        const awardedAtIso = `${prevYear}-12-31T23:59:59`;
+        const winnerIdsByBadge = new Map<string, string>();
+        const winnersPayload: Record<'1' | '2' | '3', YearEndAwardWinner | undefined> = {
+          '1': undefined,
+          '2': undefined,
+          '3': undefined
+        };
+
+        winners.forEach((w) => {
+          winnerIdsByBadge.set(w.badge.id, w.user.id);
+          winnersPayload[String(w.rank) as '1' | '2' | '3'] = {
+            userId: w.user.id,
+            name: w.user.name,
+            halaqah: w.user.halaqah || 'Tanpa Halaqah',
+            xp: w.xp
+          };
+        });
+
+        await safeFirestoreWrite(
+          () =>
+            setDoc(
+              doc(db, 'systemSettings', 'yearEndAwards'),
+              {
+                latestAwardedYear: prevYear,
+                awards: {
+                  [String(prevYear)]: {
+                    year: prevYear,
+                    awardedAt: awardedAtIso,
+                    winners: winnersPayload
+                  }
+                }
+              },
+              { merge: true }
+            ),
+          { force: true }
+        );
+
+        const top3Badges = appBadgesList.filter((b) => b.category === 'year-end-top3');
+        for (const member of members) {
+          const removePatch: Record<string, any> = {};
+          top3Badges.forEach((b) => {
+            if (
+              winnerIdsByBadge.get(b.id) !== member.id &&
+              (member.unlockedBadges?.[b.id] || member.unlockedBadgeXp?.[b.id] !== undefined)
+            ) {
+              removePatch[`unlockedBadges.${b.id}`] = deleteField();
+              removePatch[`unlockedBadgeXp.${b.id}`] = deleteField();
+            }
+          });
+          if (Object.keys(removePatch).length > 0) {
+            await safeFirestoreWrite(() =>
+              setDoc(doc(db, 'users', member.id), removePatch, { merge: true })
+            );
+          }
+        }
+
+        for (const w of winners) {
+          await safeFirestoreWrite(() =>
+            setDoc(
+              doc(db, 'users', w.user.id),
+              {
+                unlockedBadges: { [w.badge.id]: awardedAtIso },
+                unlockedBadgeXp: { [w.badge.id]: w.xp }
+              },
+              { merge: true }
+            )
+          );
+        }
+      } catch (err) {
+        finalizingYearEndRef.current.delete(prevYear);
+        console.warn('[YearEndAwards] Failed to finalize previous year top 3:', err);
+      }
+    };
+
+    finalize();
+  }, [
+    hasLoadedCloudUsers,
+    hasLoadedYearEndAwards,
+    currentLocalYear,
+    registeredUsers,
+    appBadgesList,
+    yearEndAwardsStore
+  ]);
+
+  // Compute current active member's global ranking (to display temporary live position)
   const activeUserGlobalRank = useMemo(() => {
     if (!activeUser || activeUser.role !== 'member') return undefined;
     const members = registeredUsers.filter((u) => u.role === 'member');
@@ -1761,9 +1892,14 @@ export default function App() {
     if (isSplashVisible || !isLoggedIn || !activeUser?.id || activeUser.role !== 'member') {
       return;
     }
-    if (appBadgesList.length === 0) return;
+    if (appBadgesList.length === 0 || !hasLoadedYearEndAwards) return;
 
-    const unseen = getUnseenUnlockedBadges(activeUser, appBadgesList, activeUserGlobalRank);
+    const unseen = getUnseenUnlockedBadges(
+      activeUser,
+      appBadgesList,
+      activeUserGlobalRank,
+      yearEndAwardsStore
+    );
     if (unseen.length > 0) {
       setPendingBadgePopups((prev) => {
         const prevIds = new Set(prev.map((b) => b.id));
@@ -1782,6 +1918,8 @@ export default function App() {
   }, [
     isSplashVisible,
     isLoggedIn,
+    hasLoadedYearEndAwards,
+    yearEndAwardsStore,
     activeUser?.id,
     activeUser?.role,
     activeUser?.totalXp,
@@ -1794,7 +1932,8 @@ export default function App() {
   ]);
 
   const handleDismissBadgePopups = async (goToLeaderboard: boolean = false) => {
-    const shownIds = pendingBadgePopups.map((b) => b.id);
+    const latestAward = getLatestYearEndAward(yearEndAwardsStore);
+    const shownIds = pendingBadgePopups.map((b) => getYearEndPopupKey(b, latestAward?.year));
     setPendingBadgePopups([]);
     if (!activeUser?.id || shownIds.length === 0) {
       if (goToLeaderboard) setCurrentTab('leaderboard');
@@ -3394,12 +3533,14 @@ export default function App() {
                   : mode === 'cancel_haid'
                   ? {
                       isHaidMode: false,
+                      haidStartedAt: '',
                       haidEndedAt: '',
                       haidLockedForDate: '',
                       haidEndedAfterDzuhurDate: ''
                     }
                   : {
                       isHaidMode: false,
+                      haidStartedAt: '',
                       haidEndedAt: nowIso,
                       haidEndedAfterDzuhurDate: hasPassedPriorWorship ? localTodayStr : ''
                     };
@@ -3461,7 +3602,7 @@ export default function App() {
           />
         )}
         {currentTab === 'recitation' && <RecitationScreen onBack={() => { if (currentRole === 'admin') setCurrentTab('admin'); else if (currentRole === 'dept-hx' || currentRole === 'hq-admin') setCurrentTab('dept-hx'); else setCurrentTab('worship'); }} onSubmitRecitation={handleSubmitRecitation} onShowToast={showToast} currentRole={currentRole} activeUser={activeUser} registeredUsers={registeredUsers} googleToken={googleToken} spreadsheetId={spreadsheet?.id} />}
-        {currentTab === 'leaderboard' && <LeaderboardScreen userXp={totalXp} userStreak={streakDays} onShowToast={showToast} activeUser={activeUser} onOpenAuth={() => setIsAuthOpen(true)} registeredUsers={registeredUsers} attendanceSessions={attendanceSessions} />}
+        {currentTab === 'leaderboard' && <LeaderboardScreen userXp={totalXp} userStreak={streakDays} onShowToast={showToast} activeUser={activeUser} onOpenAuth={() => setIsAuthOpen(true)} registeredUsers={registeredUsers} attendanceSessions={attendanceSessions} yearEndAwardsStore={yearEndAwardsStore} />}
         {currentTab === 'admin' && <AdminScreen onShowToast={showToast} onOpenSheets={() => setIsSheetsModalOpen(true)} isSheetsConnected={!!googleToken && !!spreadsheet} onOpenAuth={() => setIsAuthOpen(true)} onAddHalaqahTask={handleAddTask} activeUser={activeUser} registeredUsers={registeredUsers} ibadahDirectives={ibadahDirectives} setIbadahDirectives={setIbadahDirectives} attendanceSessions={attendanceSessions} onSaveAttendanceSession={handleSaveAttendanceSession} onDeleteAttendanceSession={handleDeleteAttendanceSession} />}
         {currentTab === 'students' && <HalaqahStudentsScreen activeUser={activeUser} registeredUsers={registeredUsers} attendanceSessions={attendanceSessions} onShowToast={showToast} />}
         {(currentTab === 'dept-hx' || currentTab === 'hq-admin') && ((isDeptHXUnlocked || currentRole === 'dept-hx' || currentRole === 'hq-admin') ? <HQAdminScreen ibadahDirectives={ibadahDirectives} onShowToast={showToast} onOpenSheets={() => setIsSheetsModalOpen(true)} isSheetsConnected={!!googleToken && !!spreadsheet} registeredUsers={registeredUsers} onOpenRegister={() => setIsAuthOpen(true)} onRegisterSantri={handleRegisterSantriByDeptHX} onDeleteSantri={handleDeleteSantriByDeptHX} onUpdateUserHalaqah={handleUpdateUserHalaqah} onUpdateUserProfile={handleUpdateUserProfileByDeptHX} onRenameHalaqahForAll={handleRenameHalaqahForAll} onLockDeptHX={() => { setIsDeptHXUnlocked(false); setCurrentTab('leaderboard'); showToast('Akses Dept HX telah dikunci kembali.'); }} attendanceSessions={attendanceSessions} onSaveAttendanceSession={handleSaveAttendanceSession} onDeleteAttendanceSession={handleDeleteAttendanceSession} onUpdateUserPasscode={handleUpdateUserPasscode} /> : (
@@ -3496,6 +3637,7 @@ export default function App() {
         badges={pendingBadgePopups}
         user={activeUser}
         globalRank={activeUserGlobalRank}
+        yearEndAwardsStore={yearEndAwardsStore}
         onClose={() => handleDismissBadgePopups(false)}
         onViewLeaderboard={() => handleDismissBadgePopups(true)}
       />
